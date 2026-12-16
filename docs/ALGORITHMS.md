@@ -77,10 +77,12 @@ computed before the line that listens to it, so a chain of eight lines adds no b
 The original has 32 768 samples of memory per band at 44.1 kHz and keeps 2 048 of them free. The engine keeps those
 proportions in milliseconds, whatever the sample rate:
 
-$$T_{seg} = \frac{32768}{44.1}\ \text{ms} = 743.04\ \text{ms}, \qquad T_{margin} = \frac{2048}{44.1}\ \text{ms} = 46.44\ \text{ms}$$
+```math
+T_{seg} = \frac{32768}{44.1}\ \text{ms} = 743.04\ \text{ms}, \qquad T_{margin} = \frac{2048}{44.1}\ \text{ms} = 46.44\ \text{ms}
+```
 
-A line on its own can be delayed by up to $T_{seg} - T_{margin} \approx 696$ ms. **GROUP** joins neighbouring lines
-into one delay memory made of their segments; a group of $n$ lines reaches $n \cdot T_{seg} - T_{margin}$: about 1.4 s
+A line on its own can be delayed by up to $`T_{seg} - T_{margin} \approx 696`$ ms. **GROUP** joins neighbouring lines
+into one delay memory made of their segments; a group of $`n`$ lines reaches $`n \cdot T_{seg} - T_{margin}`$: about 1.4 s
 for two lines and 5.9 s for all eight. The first line of a group (the head) owns the shared settings - time, filters,
 feedback, source and input switch. Every member keeps its own tap position, modulation, phase, pan and level, so one
 long memory can be read at eight places.
@@ -101,7 +103,9 @@ sound plays on throughout.
 
 A line is heard at **TAP** % of its group's time:
 
-$$t_{heard} = \frac{TAP}{100} \cdot TIME$$
+```math
+t_{heard} = \frac{TAP}{100} \cdot TIME
+```
 
 Two cases are read differently.
 
@@ -120,19 +124,23 @@ deepest sweep.
 
 The signal written into the memory is
 
-$$w = a \cdot g_{in} + g_{fb} \cdot r$$
+```math
+w = a \cdot g_{in} + g_{fb} \cdot r
+```
 
-where $a$ is what arrives from the source, $g_{in}$ the input switch (faded, not cut), $r$ what is read back at the
-loop's own read point, and $g_{fb}$ the feedback gain. The loop is read where the head line's modulation has moved its
+where $`a`$ is what arrives from the source, $`g_{in}`$ the input switch (faded, not cut), $`r`$ what is read back at the
+loop's own read point, and $`g_{fb}`$ the feedback gain. The loop is read where the head line's modulation has moved its
 TIME, so modulation also moves the feedback point, as in the original.
 
-The FEEDBACK law is linear on the original's knob scale (section 9): $g_{fb} = steps/255$, so 10.0 is exactly 1, 8.0 is
+The FEEDBACK law is linear on the original's knob scale (section 9): $`g_{fb} = steps/255`$, so 10.0 is exactly 1, 8.0 is
 0.8 and 5.0 is 127/255.
 
-After the filters, $w$ passes a soft limit that is linear up to full scale and then bends towards twice full scale:
+After the filters, $`w`$ passes a soft limit that is linear up to full scale and then bends towards twice full scale:
 
-$$y = \begin{cases} x, & |x| \le k \\ \operatorname{sign}(x)\left(k + \dfrac{(c-k)(|x|-k)}{(|x|-k)+(c-k)}\right), & |x| > k \end{cases}
-\qquad k = 1,\ c = 2$$
+```math
+y = \begin{cases} x, & |x| \le k \\ \mathrm{sign}(x)\left(k + \dfrac{(c-k)(|x|-k)}{(|x|-k)+(c-k)}\right), & |x| > k \end{cases}
+\qquad k = 1,\ c = 2
+```
 
 This keeps a loop with FEEDBACK 10 and added input bounded instead of growing without limit, and leaves normal levels
 untouched.
@@ -142,48 +150,58 @@ untouched.
 **HIGH CUT** and **LOW CUT** are one-pole filters in the loop, before the memory, so the first repeat is filtered too and
 every further repeat a little more. They are integrated with the trapezoidal rule (a topology-preserving one-pole):
 
-$$s = (x - z)\,g, \qquad y_{LP} = z + s, \qquad z \leftarrow y_{LP} + s, \qquad g = \frac{\tau}{1+\tau}$$
+```math
+s = (x - z)\,g, \qquad y_{LP} = z + s, \qquad z \leftarrow y_{LP} + s, \qquad g = \frac{\tau}{1+\tau}
+```
 
-and the high-pass of LOW CUT is $x - y_{LP}$.
+and the high-pass of LOW CUT is $`x - y_{LP}`$.
 
 Both scales are logarithmic and meet at 1 kHz at 10.0, the only point the manual gives. The ends were measured:
 
-$$f_{LC}(v) = 20 \cdot 50^{v/10}\ \text{Hz}, \qquad f_{HC}(v) = 20000 \cdot 0.05^{v/10}\ \text{Hz}, \qquad v \in [0.1, 10]$$
+```math
+f_{LC}(v) = 20 \cdot 50^{v/10}\ \text{Hz}, \qquad f_{HC}(v) = 20000 \cdot 0.05^{v/10}\ \text{Hz}, \qquad v \in [0.1, 10]
+```
 
-The measured device does not compute a tangent: it uses $\pi f / 44100$ directly. Its filter is therefore 3 dB down not
-at $f$ but at
+The measured device does not compute a tangent: it uses $`\pi f / 44100`$ directly. Its filter is therefore 3 dB down not
+at $`f`$ but at
 
-$$f_{-3\,dB} = \frac{44100}{\pi} \arctan\frac{\pi f}{44100}$$
+```math
+f_{-3\,dB} = \frac{44100}{\pi} \arctan\frac{\pi f}{44100}
+```
 
 998 Hz for 1 kHz, 9.3 kHz for 11 kHz. The engine reproduces exactly that frequency at its own sample rate:
 
-$$\tau = \tan\left(\frac{44100}{f_s} \arctan\frac{\pi f}{44100}\right)$$
+```math
+\tau = \tan\left(\frac{44100}{f_s} \arctan\frac{\pi f}{44100}\right)
+```
 
 so at 44.1 kHz it is the original's filter exactly, and at other rates the corners stay where they were.
 
 The measured high cut also brings a fixed shelf with it, at every setting: a pole at 3535.5 Hz and a zero at 5 kHz,
-which takes up to 3 dB off the top ($-1.8$ dB at 5 kHz, $-3$ dB at 20 kHz). It is implemented as
-$y = y_{LP,p} + \frac{\tau_p}{\tau_z} (x - y_{LP,p})$. With the shelf, the audible $-3$ dB point of HIGH CUT at 0.1 is
+which takes up to 3 dB off the top ($`-1.8`$ dB at 5 kHz, $`-3`$ dB at 20 kHz). It is implemented as
+$`y = y_{LP,p} + \frac{\tau_p}{\tau_z} (x - y_{LP,p})`$. With the shelf, the audible $`-3`$ dB point of HIGH CUT at 0.1 is
 7.2 kHz, not 19.4 kHz. The user guide has a chart of both filters.
 
 ## 7. Modulation
 
 **Rate.** Each line has a 32-bit phase accumulator. The original turns its modulation in steps of
-$44100 / 2^{20} \approx 0.04206$ Hz; SPEED 10.0 is 208 steps, 8.748 Hz. SPEED below 10 follows the common knob curve
+$`44100 / 2^{20} \approx 0.04206`$ Hz; SPEED 10.0 is 208 steps, 8.748 Hz. SPEED below 10 follows the common knob curve
 (section 9) and is truncated to whole steps, so SPEED up to 1.2 stands still and 1.3 is the slowest that moves (one turn
 in about 24 s). The rate is kept in double precision; a float would hold a slow rate only to a few percent.
 
 **Waves.** Every wave is 0 at the start of its turn.
-- Sine: an odd 7th-order polynomial on a quarter wave, accurate to $2 \cdot 10^{-4}$.
+- Sine: an odd 7th-order polynomial on a quarter wave, accurate to $`2 \cdot 10^{-4}`$.
 - Triangle.
 - Saw up and saw down: the measured saw does not jump back. For 31/32 of the turn the delay moves one way, and in the
   remaining 1/32 it returns, 31 times faster. A jump would click; the return sweeps the pitch instead.
 
 **Depth.** DEPTH moves the tap by a share of the delay it is heard at, not by a fixed time:
 
-$$\Delta t = 0.9872 \cdot C(DEPTH) \cdot \min\left(t_{heard} - \tfrac{1}{44.1}\text{ ms},\ 46.44\ \text{ms}\right)$$
+```math
+\Delta t = 0.9872 \cdot C(DEPTH) \cdot \min\left(t_{heard} - \tfrac{1}{44.1}\text{ ms},\ 46.44\ \text{ms}\right)
+```
 
-where $C$ is the knob curve. A sweep can therefore never reach "no delay", and a chorus on 24..48 ms with DEPTH 2.5
+where $`C`$ is the knob curve. A sweep can therefore never reach "no delay", and a chorus on 24..48 ms with DEPTH 2.5
 moves by about 3 % of its delay, 0.7..1.4 ms each way. DEPTH 10 on any delay above 46.5 ms moves by 45.8 ms.
 
 **Sync.** A line can follow another line's modulation. It then has no rate of its own: it takes the other line's phase
@@ -202,7 +220,9 @@ instead of in 0.042 Hz steps, and its phase can be aligned to the song position.
 
 **CONNECT** chooses what a line hears: the input or another line. What a line passes on is
 
-$$send = a + LEVEL \cdot tap$$
+```math
+send = a + LEVEL \cdot tap
+```
 
 the signal it received plus its own delayed tap, after its LEVEL and its PHASE. The manual describes the passed signal as
 "the original sound mixed with the delay sound", and of 24 candidate rules this is the only one that reproduces the
@@ -215,9 +235,11 @@ which then takes the input instead. The editor shows that opened link.
 
 ## 9. Levels, pan and output
 
-**The knob scale.** The original keeps each knob on a scale of 0..255 and truncates: a value $v$ in tenths becomes
+**The knob scale.** The original keeps each knob on a scale of 0..255 and truncates: a value $`v`$ in tenths becomes
 
-$$steps = \left\lfloor \frac{10v \cdot 255}{100} \right\rfloor$$
+```math
+steps = \left\lfloor \frac{10v \cdot 255}{100} \right\rfloor
+```
 
 so 5.0 is step 127, not half way, and 9.5 is step 242 (measured: FEEDBACK 9.5 repeats at 0.9490 = 242/255).
 
@@ -246,17 +268,19 @@ apply that ceiling.
 
 Every continuous value glides to its target with a one-pole step:
 
-$$v \leftarrow v + \max\left(\alpha (v_t - v),\ \varepsilon\right), \qquad \alpha = 1 - e^{-1/(T f_s)}$$
+```math
+v \leftarrow v + \max\left(\alpha (v_t - v),\ \varepsilon\right), \qquad \alpha = 1 - e^{-1/(T f_s)}
+```
 
-with a minimum step $\varepsilon$ towards the target. Without that floor a float stops short of its target for good,
+with a minimum step $`\varepsilon`$ towards the target. Without that floor a float stops short of its target for good,
 because the last steps become smaller than it can resolve; with it the value arrives exactly and in a known time. That
 matters: a bypass must become the input bit for bit, and a level must reach exactly 0 dB.
 
-| Value | $T$ | Minimum step |
+| Value | $`T`$ | Minimum step |
 |---|---|---|
-| Gains (levels, feedback, pan, input) | 5 ms | $10^{-6}$ per sample |
+| Gains (levels, feedback, pan, input) | 5 ms | $`10^{-6}`$ per sample |
 | Delay time | 40 ms | 1/16 sample per sample |
-| Modulation depth | 20 ms | $10^{-6}$ of the delay |
+| Modulation depth | 20 ms | $`10^{-6}`$ of the delay |
 
 Things that switch on and off - the wet output, the input, the direct sound - move in a straight line and are fully on
 or off after exactly 5 ms.
@@ -324,45 +348,45 @@ incoming automation never creates a step. Preset changes are navigation steps.
 (Effect, Direct, Direct Pan, Patch Level, Tempo, Host Sync, and Send mode, which forces Direct to 0). Held values are
 applied over whatever the preset brings and are never written into presets.
 
-**Macros.** A controller assigned as a macro moves a whole set of parameters. Its position $p \in [0,1]$ gives an
-offset $d = 2p - 1$, and $d = 0$ is an exact bypass: at 50 % every preset sounds as saved. The rules, all clamped to
+**Macros.** A controller assigned as a macro moves a whole set of parameters. Its position $`p \in [0,1]`$ gives an
+offset $`d = 2p - 1`$, and $`d = 0`$ is an exact bypass: at 50 % every preset sounds as saved. The rules, all clamped to
 0..10:
 
 | Macro | Rule |
 |---|---|
-| Space | every line's level $\times (1 + 0.65d)$ |
-| Delay Time | group times $\times 2^{d}$, except times set as notes |
-| Reverb Time (in tail presets) | feedback $+ 4d \cdot t/t_{max}$: long loops gain the most |
-| Offbeats | levels of odd and even lines $\pm 2d$ |
-| Modulation | depth $+ 5d$ |
-| Spread | $d>0$: pan $+ (\pm 10 - pan)\,d$ towards its own side; $d<0$: pan $\times (1+d)$ |
-| Feedback | feedback $+ 3d$, never above $\max(8.5,\ \text{current})$ |
-| Brightness | high cut $- 6d$ |
-| Rate | speed $+ 3d$, except note values and synced lines |
-| Balance | pan $+ 10d$ |
+| Space | every line's level $`\times (1 + 0.65d)`$ |
+| Delay Time | group times $`\times 2^{d}`$, except times set as notes |
+| Reverb Time (in tail presets) | feedback $`+ 4d \cdot t/t_{max}`$: long loops gain the most |
+| Offbeats | levels of odd and even lines $`\pm 2d`$ |
+| Modulation | depth $`+ 5d`$ |
+| Spread | $`d>0`$: pan $`+ (\pm 10 - pan)\,d`$ towards its own side; $`d<0`$: pan $`\times (1+d)`$ |
+| Feedback | feedback $`+ 3d`$, never above $`\max(8.5,\ \text{current})`$ |
+| Brightness | high cut $`- 6d`$ |
+| Rate | speed $`+ 3d`$, except note values and synced lines |
+| Balance | pan $`+ 10d`$ |
 
-**Expression** multiplies a per-preset recipe of macro offsets by $2e - 1$, where $e$ is the Expression parameter. The
+**Expression** multiplies a per-preset recipe of macro offsets by $`2e - 1`$, where $`e`$ is the Expression parameter. The
 25 factory patches that the original marked with an assignable controller ("Tape Speed", "Reverb Time" ...) have their
 own recipe; for any other preset the user tags the macros Expression should move.
 
 **Patterns** replace all eight paths with parallel lines from the input, TAP 100 %, no groups, feedback limited to 4.
-With span $S$ = 160, 360 or 660 ms, width $W$ = 5, 7.5 or 10 and $t = i/7$ for line $i = 0..7$:
+With span $`S`$ = 160, 360 or 660 ms, width $`W`$ = 5, 7.5 or 10 and $`t = i/7`$ for line $`i = 0..7`$:
 
 | Pattern | Time | Pan |
 |---|---|---|
-| Ping Pong | $S\,(i+1)/8$ | $\pm W$, alternating |
-| Stereo Spread / Reverse | $S\,(i+1)/8$ | $\pm W\,(2t-1)$ |
-| Rhythmic | a note grid at the current tempo, halved by octaves until the longest note fits | alternating, $W(0.5+0.5t)$ |
-| Golden Ratio | $S \cdot 0.618^{\,7-i}$ | $W\,(2\lbrace 0.618\,(i+1)\rbrace-1)$ |
-| Cluster | $S\,(0.60 + 0.12t)$ | alternating, $W(1-0.55t)$ |
+| Ping Pong | $`S\,(i+1)/8`$ | $`\pm W`$, alternating |
+| Stereo Spread / Reverse | $`S\,(i+1)/8`$ | $`\pm W\,(2t-1)`$ |
+| Rhythmic | a note grid at the current tempo, halved by octaves until the longest note fits | alternating, $`W(0.5+0.5t)`$ |
+| Golden Ratio | $`S \cdot 0.618^{\,7-i}`$ | $`W\,(2\lbrace 0.618\,(i+1)\rbrace-1)`$ |
+| Cluster | $`S\,(0.60 + 0.12t)`$ | alternating, $`W(1-0.55t)`$ |
 
-$\lbrace x\rbrace$ is the fractional part: multiples of the golden ratio fill the stereo field evenly without repeating. Levels taper
-from 7 (4.5 for Cluster) by $(1 - 0.6t)$. Rhythmic writes real note values, so a later tempo change still follows.
+$`\lbrace x\rbrace`$ is the fractional part: multiples of the golden ratio fill the stereo field evenly without repeating. Levels taper
+from 7 (4.5 for Cluster) by $`(1 - 0.6t)`$. Rhythmic writes real note values, so a later tempo change still follows.
 
 **Randomize** draws from a triangular distribution (the mean of two uniform values from a xorshift32 generator), scaled
 by 0.13, 0.38 or 0.82 for Subtle, Musical and Bold. Each parameter has its own musical rule: time is multiplied by
-$2^{0.7d}$ and snapped to the display grid, level by $2^{0.5d}$; pan moves by $8d$, tap by $24d$, the cuts by $3.2d$,
-speed by $2.5d$, depth by $3d$; feedback moves by $2.8d$ but stays below 8 and is never touched if it is already 8 or
+$`2^{0.7d}`$ and snapped to the display grid, level by $`2^{0.5d}`$; pan moves by $`8d`$, tap by $`24d`$, the cuts by $`3.2d`$,
+speed by $`2.5d`$, depth by $`3d`$; feedback moves by $`2.8d`$ but stays below 8 and is never touched if it is already 8 or
 more. A value is left alone if it is locked, set as a note, assigned to a controller, synced, shared from a group head
 (only the head is changed), or belongs only to lines that are off. Mix and routing never change.
 
@@ -370,7 +394,7 @@ more. A value is left alone if it is locked, set as a note, assigned to a contro
 interpolated on a logarithmic scale so that every step is the same musical ratio. Parameters that depend on the group
 layout blend only if both ends have the same groups; speed blends only if both ends have the same sync. The discrete
 layer - routing, groups, sync, waves, switches - is never mixed: it is taken from one end, switching at the start, the
-middle or the end, as the user chooses. A sweep follows a smoothstep curve, $u^2(3-2u)$, over 0.5, 2 or 8 seconds.
+middle or the end, as the user chooses. A sweep follows a smoothstep curve, $`u^2(3-2u)`$, over 0.5, 2 or 8 seconds.
 
 ## 13. The editor
 
@@ -381,33 +405,37 @@ code.
 **The arrival map** places each line at its pan (across) and its arrival time (up). The arrival is the sum of heard times
 along the line's chain of sources. The vertical scale is linear near zero and logarithmic above about 10 ms:
 
-$$y = \frac{\ln(1 + t/10)}{\ln(1 + t_{top}/10)}, \qquad t_{top} = \max(700\ \text{ms},\ 1.4\, t_{latest})$$
+```math
+y = \frac{\ln(1 + t/10)}{\ln(1 + t_{top}/10)}, \qquad t_{top} = \max(700\ \text{ms},\ 1.4\, t_{latest})
+```
 
 (Fit lowers the 700 ms floor for short delays.) While a circle is dragged, the frame is frozen, so that nothing moves
 under the mouse except the circle.
 
 **Overlapping circles** (`graph_spread.h`). The map must not lie about pan or time, so circles stay on their true points
 with two exceptions.
-- Lines on the same point (within 1.5 px) form a stack: one circle on the point, with a radius $r(1 + 0.28(n-2))$ for
-  $n > 2$ so that all numbers fit.
-- Two circles closer than $0.77(r_a + r_b)$ move apart along the line that joins their *true* points, symmetrically, until
+- Lines on the same point (within 1.5 px) form a stack: one circle on the point, with a radius $`r(1 + 0.28(n-2))`$ for
+  $`n > 2`$ so that all numbers fit.
+- Two circles closer than $`0.77(r_a + r_b)`$ move apart along the line that joins their *true* points, symmetrically, until
   they overlap by only a small sector. The same pan separates them vertically, the same time horizontally, a little of
   both diagonally - always the way the lines really differ. The relaxation runs pairwise for up to 32 rounds; a dragged
   circle never moves, and whatever it touches gives way.
 
 When the mouse rests 150 ms on touching circles, the group opens (Bloom): lines on one point fan out on an arc above it
 (60° apart, up to four; a ring for more; below the point near the top edge), at the distance where neighbours just get
-their gap, $d = (2r + gap) / (2 \sin(\theta/2))$. Then members move apart along the way they differ until each has its gap.
+their gap, $`d = (2r + gap) / (2 \sin(\theta/2))`$. Then members move apart along the way they differ until each has its gap.
 A dotted line leads back to each true point.
 
 **Links** into one stack would lie on top of each other, so each bends to its own side: cubic Béziers whose control
-points are pushed by $(k - (n-1)/2) \cdot 10$ px for the $k$-th of $n$ links, which straightens as the group opens.
+points are pushed by $`(k - (n-1)/2) \cdot 10`$ px for the $`k`$-th of $`n`$ links, which straightens as the group opens.
 
 **Signal-flow animation.** The audio thread records, per line, the block peak of the signal entering the line and
 publishes it through an atomic; it does no timing and no drawing. The UI turns a new peak into a pulse with strength
-$\operatorname{clamp}(1 + \log_{10}(peak)/3,\ 0,\ 1)$ (0 dB is 1, −60 dB is 0). A pulse travels along its link in
+$`\mathrm{clamp}(1 + \log_{10}(peak)/3,\ 0,\ 1)`$ (0 dB is 1, −60 dB is 0). A pulse travels along its link in
 
-$$T = \operatorname{clamp}(450 + 32\sqrt{t_{heard}},\ 460,\ 1560)\ \text{ms}$$
+```math
+T = \mathrm{clamp}(450 + 32\sqrt{t_{heard}},\ 460,\ 1560)\ \text{ms}
+```
 
 slower than real time for short delays, which would otherwise be invisible. The pulse integrates elapsed time, so a live
 speed change never moves a pulse backwards, and it stops 1.08 s after the last signal. The animation never touches the
@@ -418,9 +446,11 @@ sound.
 1.6 s.
 
 **Dragging in any direction.** A value can be dragged with any mouse movement: right or up increases, left or down
-decreases. For each movement segment $(\Delta x, \Delta y_{up})$:
+decreases. For each movement segment $`(\Delta x, \Delta y_{up})`$:
 
-$$\Delta = \operatorname{clamp}\big(2(\Delta x + \Delta y_{up}),\ -m,\ m\big), \qquad m = \max(|\Delta x|, |\Delta y_{up}|)$$
+```math
+\Delta = \mathrm{clamp}\big(2(\Delta x + \Delta y_{up}),\ -m,\ m\big), \qquad m = \max(|\Delta x|, |\Delta y_{up}|)
+```
 
 The dominant axis sets the speed; where the axes disagree, near the down-right and up-left diagonals, the change tapers
 to zero instead of flipping sign. Because each segment is judged on its own, a drag that reaches the edge of the screen
@@ -441,7 +471,7 @@ suite, which lives with the pedal's firmware and is not part of this repository;
    by block, and the display pipeline.
 2. **An independent model.** A Python program re-implements the signal path in Python from its description,
    with transfer functions instead of integrator states, and compares impulse responses with the engine's. For an
-   eight-line patch with five links, taps, feedback and both filters the difference stays below $10^{-7}$ over 16 000
+   eight-line patch with five links, taps, feedback and both filters the difference stays below $`10^{-7}`$ over 16 000
    samples.
 3. **Bit-exactness.** The same engine compiled as a normal PC program reproduces the compiler-evaluated renders bit for
    bit. The firmware is built without fused multiply-add (`-ffp-contract=off`) so that the processor computes each
