@@ -33,6 +33,58 @@ appears under Arcane Harmonics, in the Delay category. Each release also carries
 - How the engine and the plug-in work: [`docs/ALGORITHMS.md`](docs/ALGORITHMS.md)
   (in Russian: [`docs/ALGORITHMS_RU.md`](docs/ALGORITHMS_RU.md)).
 
+## How it works
+
+The owner's manual of the UD-Stomp gives only a few anchors: FEEDBACK 10 repeats for ever, LEVEL 10 is as loud as the
+direct sound, both filters cut at 1 kHz at 10. Everything between them was measured on a Yamaha MagicStomp, which has
+the same eight-band delays and the same controls: test signals were played through the device and through the engine,
+and both recordings were analysed by the same scripts. Of 116 compared lines of the two bench reports, three differ.
+The full description, with formulas, is in [`docs/ALGORITHMS.md`](docs/ALGORITHMS.md).
+
+```
+input L+R / 2 --EFFECT LEVEL--+--> every line whose source is IN
+                              |
+one line (or one GROUP of neighbouring lines sharing a delay memory):
+
+  arriving --INPUT--(+)--> HIGH CUT --> LOW CUT --> soft limit --> [ delay memory, TIME long ] --+
+                     ^                                               |            |             |
+                     +------------------- FEEDBACK <-----------------+ at TIME    |             |
+                                                                                  v at TAP % of TIME,
+                                                                                    one tap per line
+                                                       PHASE --> LEVEL --> PAN --> wet mix L / R
+
+  what the line passes to a line that listens to it = arriving + its tap at its LEVEL
+
+wet mix --output gate--(+)--> output gain --> soft ceiling --> output L / R
+                        ^
+input L / R --DIRECT LEVEL, DIRECT PAN
+```
+
+- **Delay memory** ([§3](docs/ALGORITHMS.md#3-delay-memory-groups-and-time)). The original's 32 768 samples per band at
+  44.1 kHz, kept as milliseconds at any sample rate: a line reaches 696 ms, a group of eight lines 5.9 s.
+- **Reading a tap** ([§4](docs/ALGORITHMS.md#4-reading-a-tap)). A tap that nothing moves is read on whole samples, so its
+  repeats are exact copies and FEEDBACK 10 loses nothing. A moving tap uses 4-point cubic Hermite interpolation, with
+  the modulation added to the fractional part of the position only, which keeps 1/100 000 of a sample of precision.
+- **Filters** ([§6](docs/ALGORITHMS.md#6-filters)). One-pole trapezoidal filters inside the feedback loop. The measured
+  device uses $`\pi f / 44100`$ instead of a tangent, so its corner is at
+  $`\tfrac{44100}{\pi} \arctan \tfrac{\pi f}{44100}`$; the engine puts its filters exactly there at any
+  sample rate, together with the fixed −3 dB shelf that comes with the original's high cut.
+- **Modulation** ([§7](docs/ALGORITHMS.md#7-modulation)). Rates in the original's steps of $`44100/2^{20}`$ Hz, depth as a
+  share of the delay a line is heard at (a sweep never reaches "no delay"), and a saw that returns in 1/32 of its turn
+  instead of jumping.
+- **Routing** ([§8](docs/ALGORITHMS.md#8-routing-between-lines)). A line passes on what it received plus its own tap after
+  LEVEL: of 24 candidate rules, the only one that reproduces the measured series delay. Lines are processed in
+  topological order, so a chain of eight adds no block delay.
+- **Levels** ([§9](docs/ALGORITHMS.md#9-levels-pan-and-output)). The original's knob scale of 0..255 with truncation, one
+  measured level curve (LEVEL 5.0 is −16 dB, not half) and pan as a balance.
+- **Smoothing** ([§10](docs/ALGORITHMS.md#10-smoothing-and-switching)). One-pole glides with a minimum step, so every value
+  arrives exactly: a bypass is the input bit for bit.
+- **The plug-in** ([§12](docs/ALGORITHMS.md#12-the-plug-in)). VST3 implemented directly on Steinberg's C API, without the
+  SDK; the audio thread never waits and never allocates; undo keeps whole snapshots.
+- **Verification** ([§14](docs/ALGORITHMS.md#14-verification)). Compile-time tests of the engine, an independent Python
+  model (impulse responses within $`10^{-7}`$), a bit-exact PC build, mutation testing (193 deliberate faults, all
+  caught), and `vst3_check` with over 200 checks of audio, state and window, plus Steinberg's validator and pluginval.
+
 ## Building
 
 Requirements: Windows 10 or 11 (64-bit), Windows PowerShell, git, and the
@@ -53,6 +105,11 @@ checks the pixels, the saved state and the audio. The validators are fetched on 
 The source code is published for reading; all rights are reserved. See [`LICENSE`](LICENSE). The compiled plug-in is
 freeware under its own terms, [`vst3/package/LICENSE.txt`](vst3/package/LICENSE.txt). Steinberg's VST3 C API header in
 `reference/vst3_c_api` keeps its own license.
+
+## Contact
+
+Arcane Harmonics is Peter N Kabanov. Questions and bug reports: [Issues](https://github.com/neea410-cell/atavachron/issues).
+KVR Audio: TyKKaH.
 
 ## Support
 
