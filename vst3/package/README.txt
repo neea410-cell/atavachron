@@ -1,0 +1,63 @@
+Atavachron 0.4.4 - eight-line modulation delay
+VST3 plug-in for Windows, 64-bit - by Arcane Harmonics
+
+Atavachron is a free delay with eight independent delay lines. Each line has its own time,
+feedback, level, pan, filters and modulation, and can listen to the input or to another
+line: from a simple stereo echo to dense chorus clouds and long ambient trails.
+
+INSPIRATION
+The multi-voice delay textures Allan Holdsworth used in his live sound - many short,
+detuned, panned repeats that turn one guitar into an ensemble. Atavachron is an independent
+project and is not affiliated with or endorsed by Allan Holdsworth or his estate.
+
+REQUIREMENTS
+- Windows 10 or 11, 64-bit
+- A host that loads VST3 plug-ins. Tested in Steinberg Cubase and with Steinberg's VST3
+  validator and pluginval.
+
+INSTALLATION
+1. Close your host.
+2. Copy the folder "Atavachron.vst3" from this archive to
+      C:\Program Files\Common Files\VST3\
+3. Start the host and let it scan for new plug-ins. Atavachron appears under
+   Arcane Harmonics, in the Delay category.
+To uninstall, delete that folder again. Your own presets stay where they are: in your
+projects and in the user bank, %APPDATA%\Arcane Harmonics\Atavachron\user.bank.
+
+WHAT'S INSIDE
+- Eight delay lines: time, tap, feedback, level, pan, low cut, high cut, modulation
+  (speed, depth, wave, phase); each listens to the input or to another line; lines can
+  share one delay memory as a group; times and speeds as note values, synced to the host.
+- Arrival map: every line is a circle at its true pan and arrival time. Drag to move,
+  Shift-drag to connect, double-click to switch a line on or off. Lines on the same point
+  form a stack; rest the mouse on circles that touch and they open, each with its own
+  circle and a dotted line back to its true point, so the one you want is easy to pick.
+- Five views in the View menu: Modern (sunset, mint or Atavachron palette), Expert Wide (every
+  parameter at once), Expert Compact, Matrix and Vintage (pedal style with tap tempo).
+- 90 Legacy factory presets, 12 demo performances and 90 user slots; a preset browser
+  with search, types and favourites.
+- A/B compare, undo / redo, Mix Lock (keeps your Effect / Direct balance when you change
+  presets).
+- Eight macro controls with musical names that follow the preset, automatable in the host.
+- Expression: one host parameter that plays like an expression pedal. The 25 Legacy presets
+  the original marked with an assignable controller have their own (Tape Speed, Reverb Time,
+  Tempo ...); in any other preset you tag the macros it moves. At 50 % a preset sounds as saved.
+- Patterns (Ping Pong, Stereo Spread, Rhythmic, Golden Ratio, Cluster, Reverse Spread),
+  Randomize with per-parameter locks, and Morph between two states.
+- Solo for single lines, input / output meters, tooltips (can be switched off), values
+  typed right where they stand, a resizable window (75 - 200 %).
+
+GOOD TO KNOW
+- Windows only for now.
+- No installer and no code signature: the archive holds the plug-in folder itself.
+
+USER GUIDE
+Atavachron-User-Guide-EN.pdf (Russian: Atavachron-User-Guide-RU.pdf) explains every view,
+control and feature with screenshots.
+
+SUPPORT
+Atavachron is free. If it is useful to you, you can support its development:
+https://boosty.to/a_nee/donate (also the button and QR code in the About window).
+
+LICENSE
+Free to use - see LICENSE.txt. Third-party notices: THIRD-PARTY-NOTICES.txt.

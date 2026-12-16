@@ -1,0 +1,468 @@
+/* Atavachron user guide: one stylesheet for the English and Russian editions, printed to A4 by build_guide.ps1. */
+
+@page {
+    size: A4;
+    margin: 16mm 16mm 18mm 16mm;
+    @bottom-left {
+        content: "Atavachron 0.4.4";
+        font: 8pt "Segoe UI", sans-serif;
+        color: #9a96a6;
+    }
+    @bottom-right {
+        content: counter(page);
+        font: 8pt "Segoe UI", sans-serif;
+        color: #9a96a6;
+    }
+}
+
+@page cover {
+    margin: 0;
+    @bottom-left { content: none; }
+    @bottom-right { content: none; }
+}
+
+:root {
+    --version: "0.4.4";
+    --ink: #24222c;
+    --soft: #5d5968;
+    --faint: #8e8a9a;
+    --rule: #e3e0ea;
+    --paper: #ffffff;
+    --tint: #f6f4f9;
+    --accent: #e8664a;
+    --accent-soft: #fde9e3;
+    --night: #1b1924;
+    --night-2: #262333;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+html {
+    font-family: "Segoe UI", "Segoe UI Variable Text", Arial, sans-serif;
+    font-size: 10.2pt;
+    line-height: 1.5;
+    color: var(--ink);
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+}
+
+body {
+    margin: 0;
+}
+
+/* ---- cover ---------------------------------------------------------------------------------------------------------- */
+
+.cover {
+    page: cover;
+    width: 210mm;
+    height: 297mm;
+    background: radial-gradient(ellipse at 30% 20%, #3a2a3d 0%, var(--night) 55%, #121018 100%);
+    color: #f1eef6;
+    padding: 34mm 22mm 20mm;
+    display: flex;
+    flex-direction: column;
+    break-after: page;
+}
+
+.brand {
+    display: flex;
+    align-items: center;
+    gap: 7mm;
+}
+
+.bars {
+    display: flex;
+    align-items: center;
+    gap: 2.2mm;
+    height: 22mm;
+}
+
+.bars span {
+    display: block;
+    width: 3.2mm;
+    border-radius: 1.2mm;
+    background: var(--accent);
+}
+
+.bars span:nth-child(1) { height: 10mm; }
+.bars span:nth-child(2) { height: 19mm; }
+.bars span:nth-child(3) { height: 14mm; }
+.bars span:nth-child(4) { height: 7mm; }
+
+.maker {
+    font-size: 9pt;
+    letter-spacing: 0.42em;
+    color: #b9b3c6;
+}
+
+.wordmark {
+    font-family: Constantia, Georgia, serif;
+    font-size: 44pt;
+    line-height: 1.05;
+    color: #ffffff;
+}
+
+.cover .title {
+    margin-top: 16mm;
+    font-size: 26pt;
+    font-weight: 300;
+    letter-spacing: 0.02em;
+}
+
+.cover .subtitle {
+    margin-top: 2mm;
+    font-size: 11.5pt;
+    color: #c9c3d6;
+}
+
+.cover img {
+    margin-top: 14mm;
+    width: 100%;
+    border-radius: 3mm;
+    box-shadow: 0 6mm 16mm rgba(0, 0, 0, 0.55);
+}
+
+.cover .meta {
+    margin-top: auto;
+    display: flex;
+    justify-content: space-between;
+    font-size: 9pt;
+    color: #a9a3b8;
+    border-top: 0.3mm solid #4a4458;
+    padding-top: 4mm;
+}
+
+/* ---- contents ------------------------------------------------------------------------------------------------------- */
+
+.contents {
+    break-after: page;
+}
+
+.contents ol {
+    list-style: none;
+    padding: 0;
+    margin: 6mm 0 0;
+    columns: 2;
+    column-gap: 10mm;
+}
+
+.contents li {
+    break-inside: avoid;
+    padding: 1.6mm 0;
+    border-bottom: 0.2mm solid var(--rule);
+}
+
+.contents a {
+    color: var(--ink);
+    text-decoration: none;
+}
+
+.contents .num {
+    display: inline-block;
+    width: 8mm;
+    color: var(--accent);
+    font-weight: 600;
+}
+
+.contents .sub {
+    display: block;
+    padding-left: 8mm;
+    font-size: 8.6pt;
+    color: var(--faint);
+}
+
+/* ---- text ----------------------------------------------------------------------------------------------------------- */
+
+h1 {
+    font-size: 21pt;
+    font-weight: 600;
+    margin: 0 0 4mm;
+    line-height: 1.2;
+}
+
+h2 {
+    break-before: page;
+    font-size: 17pt;
+    font-weight: 600;
+    margin: 0 0 4mm;
+    padding-bottom: 2mm;
+    border-bottom: 0.6mm solid var(--accent);
+    line-height: 1.25;
+}
+
+h2 .num {
+    color: var(--accent);
+    margin-right: 3mm;
+}
+
+h2.keep {
+    break-before: auto;
+    margin-top: 9mm;
+}
+
+h3 {
+    font-size: 12pt;
+    font-weight: 600;
+    margin: 6mm 0 2mm;
+    break-after: avoid;
+}
+
+h4 {
+    font-size: 10.4pt;
+    font-weight: 600;
+    margin: 4mm 0 1mm;
+    break-after: avoid;
+}
+
+p {
+    margin: 0 0 2.6mm;
+}
+
+ul, ol {
+    margin: 0 0 3mm;
+    padding-left: 6mm;
+}
+
+li {
+    margin: 0 0 1.1mm;
+}
+
+.lead {
+    font-size: 11.2pt;
+    color: var(--soft);
+}
+
+b, strong {
+    font-weight: 600;
+}
+
+.ui {
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+kbd {
+    display: inline-block;
+    font: 600 8.6pt "Segoe UI", sans-serif;
+    padding: 0 1.6mm;
+    border: 0.25mm solid #c9c4d4;
+    border-bottom-width: 0.6mm;
+    border-radius: 1mm;
+    background: #fbfafc;
+    line-height: 1.5;
+    white-space: nowrap;
+}
+
+.formula {
+    white-space: nowrap;
+    font-style: italic;
+}
+
+code {
+    font-family: Consolas, monospace;
+    font-size: 9pt;
+    background: var(--tint);
+    padding: 0 1mm;
+    border-radius: 0.8mm;
+}
+
+/* ---- figures -------------------------------------------------------------------------------------------------------- */
+
+figure {
+    margin: 3mm 0 5mm;
+    break-inside: avoid;
+}
+
+figure img {
+    display: block;
+    max-width: 100%;
+    max-height: 96mm;
+    width: auto;
+    border-radius: 1.6mm;
+    box-shadow: 0 0.6mm 2.4mm rgba(30, 20, 40, 0.28);
+}
+
+figure.half img {
+    max-width: 62%;
+}
+
+figure.third img {
+    max-width: 42%;
+}
+
+figure.panel img {
+    max-height: 80mm;
+}
+
+figure.w80 img {
+    max-width: 80%;
+}
+
+.pair figure img {
+    max-height: 120mm;
+}
+
+.support > figure {
+    flex: 0 0 46%;
+}
+
+.menu-pair > figure:first-child {
+    flex: 0 0 34%;
+}
+
+.narrow-first > :first-child {
+    flex: 0 0 44%;
+}
+
+.wide-first > :first-child {
+    flex: 0 0 55%;
+}
+
+.legend {
+    columns: 2;
+    column-gap: 7mm;
+    margin: 0 0 3mm;
+    font-size: 9.2pt;
+}
+
+.legend p {
+    break-inside: avoid;
+    margin: 0 0 1.8mm;
+    padding-left: 7.5mm;
+    text-indent: -7.5mm;
+}
+
+.legend .badge {
+    text-indent: 0;
+    margin-right: 1.6mm;
+}
+
+figcaption {
+    margin-top: 1.8mm;
+    font-size: 8.6pt;
+    color: var(--faint);
+}
+
+.pair {
+    display: flex;
+    gap: 5mm;
+    align-items: flex-start;
+    break-inside: avoid;
+}
+
+.pair > * {
+    flex: 1;
+    min-width: 0;
+}
+
+.pair figure {
+    margin-top: 0;
+}
+
+/* ---- boxes and tables ----------------------------------------------------------------------------------------------- */
+
+.tip {
+    break-inside: avoid;
+    margin: 3mm 0 4mm;
+    padding: 2.6mm 4mm;
+    background: var(--accent-soft);
+    border-left: 1.2mm solid var(--accent);
+    border-radius: 0 1.4mm 1.4mm 0;
+}
+
+.tip b:first-child {
+    color: #b8442c;
+}
+
+.note {
+    break-inside: avoid;
+    margin: 3mm 0 4mm;
+    padding: 2.6mm 4mm;
+    background: var(--tint);
+    border-left: 1.2mm solid #a8a2b6;
+    border-radius: 0 1.4mm 1.4mm 0;
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 2mm 0 5mm;
+    font-size: 9.2pt;
+    break-inside: auto;
+}
+
+tr {
+    break-inside: avoid;
+}
+
+th {
+    text-align: left;
+    font-weight: 600;
+    color: var(--soft);
+    border-bottom: 0.5mm solid var(--ink);
+    padding: 1.4mm 2mm;
+}
+
+td {
+    vertical-align: top;
+    border-bottom: 0.2mm solid var(--rule);
+    padding: 1.4mm 2mm;
+}
+
+tbody tr:nth-child(even) td {
+    background: #faf9fc;
+}
+
+td:first-child {
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+table.legend td:first-child {
+    width: 9mm;
+    text-align: center;
+}
+
+.badge {
+    display: inline-block;
+    width: 5.6mm;
+    height: 5.6mm;
+    line-height: 5.6mm;
+    border-radius: 50%;
+    background: #ffd60a;
+    color: #141414;
+    border: 0.35mm solid #141414;
+    font-size: 8pt;
+    font-weight: 700;
+    text-align: center;
+}
+
+.cols {
+    columns: 2;
+    column-gap: 8mm;
+}
+
+.cols > * {
+    break-inside: avoid;
+}
+
+/* ---- the signal-flow diagram ---------------------------------------------------------------------------------------- */
+
+.flow {
+    margin: 3mm 0 5mm;
+    break-inside: avoid;
+}
+
+.flow svg {
+    width: 100%;
+    height: auto;
+    font-family: "Segoe UI", sans-serif;
+}
+
+.endnote {
+    margin-top: 10mm;
+    font-size: 8.6pt;
+    color: var(--faint);
+}

@@ -1,0 +1,6 @@
+# Build output and tools fetched or unpacked locally
+vst3/build/
+toolchain/
+reference/vst3sdk/
+vst3/package/*.pdf
+__pycache__/

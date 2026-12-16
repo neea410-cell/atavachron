@@ -1,0 +1,600 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Atavachron 0.4.4 — руководство пользователя</title>
+<link rel="stylesheet" href="guide.css">
+</head>
+<body>
+
+<section class="cover">
+  <div class="brand">
+    <div class="bars"><span></span><span></span><span></span><span></span></div>
+    <div>
+      <div class="maker">ARCANE HARMONICS</div>
+      <div class="wordmark">Atavachron</div>
+    </div>
+  </div>
+  <div class="title">Руководство пользователя</div>
+  <div class="subtitle">Восьмилинейный модуляционный дилей · VST3 · Windows 64-bit</div>
+  <img src="images/cover.png" alt="Atavachron в виде Modern с палитрой Atavachron">
+  <div class="meta"><span>Версия 0.4.4</span><span>© 2026 Arcane Harmonics · бесплатная программа</span></div>
+</section>
+
+<section class="contents">
+  <h1>Содержание</h1>
+  <ol>
+    <li><a href="#welcome"><span class="num">1</span>Знакомство</a></li>
+    <li><a href="#install"><span class="num">2</span>Установка</a></li>
+    <li><a href="#quick"><span class="num">3</span>Быстрый старт</a></li>
+    <li><a href="#how"><span class="num">4</span>Как устроен Atavachron</a><span class="sub">линии, источники, группы, модуляция, темп</span></li>
+    <li><a href="#window"><span class="num">5</span>Окно плагина</a></li>
+    <li><a href="#editing"><span class="num">6</span>Изменение значений</a><span class="sub">мышь, ввод с клавиатуры, длительности нот, Solo, размер</span></li>
+    <li><a href="#modern"><span class="num">7</span>Modern и карта прихода</a></li>
+    <li><a href="#layouts"><span class="num">8</span>Другие виды</a><span class="sub">Expert Wide, Expert Compact, Matrix, Vintage</span></li>
+    <li><a href="#presets"><span class="num">9</span>Пресеты</a></li>
+    <li><a href="#compare"><span class="num">10</span>Сравнение, история и Mix Lock</a></li>
+    <li><a href="#panel"><span class="num">11</span>Панель Macros</a><span class="sub">макросы, Expression, назначения, паттерны, рандомизация, морфинг, демо</span></li>
+    <li><a href="#host"><span class="num">12</span>Автоматизация в хосте</a></li>
+    <li><a href="#reference"><span class="num">13</span>Справочник параметров</a></li>
+    <li><a href="#keys"><span class="num">14</span>Клавиатура и мышь</a></li>
+    <li><a href="#faq"><span class="num">15</span>Вопросы и ответы</a></li>
+    <li><a href="#support"><span class="num">16</span>Поддержка и лицензия</a></li>
+  </ol>
+</section>
+
+<h2 id="welcome"><span class="num">1</span>Знакомство</h2>
+<p class="lead">Atavachron — бесплатный дилей с восемью независимыми линиями задержки (в интерфейсе они называются
+<b>tap</b>). У каждой линии своё время, обратная связь, громкость, панорама, фильтры и модуляция, и каждая слушает либо
+вход, либо другую линию. Поэтому один плагин даёт и простое стерео-эхо, и плотное хорусное облако, и ритмические
+рисунки, и длинные эмбиент-шлейфы.</p>
+<p>Источник вдохновения — многоголосые дилейные фактуры Аллана Холдсворта в его концертном звуке: много коротких,
+слегка расстроенных и разведённых по панораме повторов, которые превращают одну гитару в ансамбль. Atavachron —
+независимый проект, не связанный с Алланом Холдсвортом или его наследниками и не одобренный ими.</p>
+<h3>Коротко о возможностях</h3>
+<ul>
+  <li>Восемь линий: время, точка съёма, обратная связь, громкость, панорама, срез низов и верхов, модуляция (скорость,
+      глубина, форма волны, синхронизация) и полярность. Каждая берёт сигнал со входа или с другой линии; соседние
+      линии можно объединить в группу с общей длинной памятью задержки.</li>
+  <li>Время, точка съёма и скорость модуляции задаются и длительностями нот — от темпа пресета или хоста.</li>
+  <li>Пять видов: <b>Modern</b> с интерактивной картой прихода, <b>Expert Wide</b> и <b>Expert Compact</b>, где видны все
+      параметры, светлый <b>Matrix</b> и <b>Vintage</b> в стиле педали.</li>
+  <li>90 заводских пресетов Legacy, 12 демо-композиций, 90 пользовательских ячеек и браузер с поиском, типами и избранным.</li>
+  <li>Сравнение A/B, отмена и повтор с историей, Mix Lock, Solo, индикаторы входа и выхода.</li>
+  <li>Восемь макроконтроллеров и педаль Expression для хоста, генератор паттернов, рандомизация с блокировками и морфинг.</li>
+  <li>Стерео вход и выход, нулевая задержка, любая частота дискретизации.</li>
+</ul>
+
+<h2 id="install" class="keep"><span class="num">2</span>Установка</h2>
+<h3>Требования</h3>
+<ul>
+  <li>Windows 10 или 11, 64-bit.</li>
+  <li>Хост с поддержкой VST3. Atavachron проверен в Steinberg Cubase, валидаторе VST3 от Steinberg и pluginval.</li>
+</ul>
+<h3>Установка</h3>
+<ol>
+  <li>Закройте хост.</li>
+  <li>Скопируйте папку <code>Atavachron.vst3</code> из архива в <code>C:\Program Files\Common Files\VST3\</code>.</li>
+  <li>Запустите хост и дайте ему найти новые плагины. Atavachron появится у производителя <b>Arcane Harmonics</b>,
+      в категории <b>Delay</b>.</li>
+</ol>
+<p>Чтобы удалить плагин, удалите эту папку. Пресеты останутся на месте: в ваших проектах и в пользовательском банке
+<code>%APPDATA%\Arcane Harmonics\Atavachron\user.bank</code>.</p>
+
+<h2 id="quick" class="keep"><span class="num">3</span>Быстрый старт</h2>
+<ol>
+  <li><b>Вставьте Atavachron</b> на дорожку. На FX- или send-канале откройте <span class="ui">Mix Lock</span> и выберите
+      <span class="ui">Send mode</span>, чтобы прямой звук не удваивался (глава 10).</li>
+  <li><b>Выберите звук.</b> Щёлкните имя пресета вверху — откроется браузер; или листайте пресеты кнопками
+      <span class="ui">‹ ›</span> и клавишами <kbd>↑</kbd> <kbd>↓</kbd>. Попробуйте <i>Legacy Chorus 01</i> или что-нибудь
+      из <span class="ui">Demos</span>.</li>
+  <li><b>Выберите вид.</b> Откройте <span class="ui">View</span> справа вверху и выберите <span class="ui">Modern</span>.
+      Каждый кружок на карте — линия: по горизонтали её панорама, по вертикали момент, когда вы её слышите.</li>
+  <li><b>Настройте.</b> Перетащите кружок, чтобы сдвинуть линию по панораме и времени. Справа инспектор показывает
+      Time, Tap, Feedback, Level и Pan выбранной линии; любое значение тянется мышью в любом направлении — вправо или
+      вверх увеличивает.</li>
+  <li><b>Сбалансируйте.</b> Внизу задайте <span class="ui">Effect</span> и <span class="ui">Direct</span>, вверху —
+      общий <span class="ui">Output</span>.</li>
+  <li><b>Сравните.</b> Нажмите <span class="ui">B</span>, чтобы попробовать вариант, и <span class="ui">A</span>, чтобы
+      вернуться. <kbd>Ctrl</kbd>+<kbd>Z</kbd> отменяет любой шаг.</li>
+  <li><b>Сохраните.</b> Щёлкните имя пресета правой кнопкой и выберите <span class="ui">Save as ...</span>, укажите
+      пользовательскую ячейку и имя.</li>
+</ol>
+<div class="tip"><b>Совет.</b> Задержите мышь на любом элементе — появится подсказка. Подсказки отключаются в
+<span class="ui">View → Show tooltips</span>. Логотип слева вверху открывает окно About с краткой шпаргалкой.</div>
+
+<h2 id="how"><span class="num">4</span>Как устроен Atavachron</h2>
+<div class="flow">
+<svg viewBox="0 0 740 272" xmlns="http://www.w3.org/2000/svg" role="img">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#e8664a"/>
+    </marker>
+    <marker id="grey" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8e8a9a"/>
+    </marker>
+  </defs>
+  <style>
+    .box { fill: #ffffff; stroke: #b9b3c6; stroke-width: 1.2; }
+    .key { fill: #fde9e3; stroke: #e8664a; stroke-width: 1.2; }
+    .t { font-size: 12px; font-weight: 600; fill: #24222c; text-anchor: middle; }
+    .s { font-size: 9.5px; fill: #5d5968; text-anchor: middle; }
+    .n { font-size: 9.5px; fill: #8e8a9a; text-anchor: middle; }
+    .main { stroke: #e8664a; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+    .side { stroke: #8e8a9a; stroke-width: 1.3; fill: none; marker-end: url(#grey); }
+    .dash { stroke: #8e8a9a; stroke-width: 1.2; fill: none; stroke-dasharray: 4 3; marker-end: url(#grey); }
+  </style>
+  <rect x="170" y="56" width="448" height="136" rx="10" fill="#f6f4f9" stroke="#d8d3e2"/>
+  <text x="608" y="185" class="n" style="text-anchor:end">× 8 линий</text>
+
+  <rect x="10" y="104" width="50" height="36" rx="6" class="key"/>
+  <text x="35" y="126" class="t">IN</text>
+  <rect x="78" y="104" width="76" height="36" rx="6" class="box"/>
+  <text x="116" y="126" class="t">Effect</text>
+
+  <rect x="180" y="104" width="74" height="36" rx="6" class="box"/>
+  <text x="217" y="119" class="t">Source</text>
+  <text x="217" y="132" class="s">IN · tap 1–8</text>
+  <rect x="268" y="104" width="78" height="36" rx="6" class="box"/>
+  <text x="307" y="119" class="t">Delay</text>
+  <text x="307" y="132" class="s">Time · Group</text>
+  <rect x="360" y="104" width="60" height="36" rx="6" class="box"/>
+  <text x="390" y="126" class="t">Tap %</text>
+  <rect x="434" y="104" width="78" height="36" rx="6" class="box"/>
+  <text x="473" y="119" class="t">Filters</text>
+  <text x="473" y="132" class="s">Low · High cut</text>
+  <rect x="526" y="104" width="84" height="36" rx="6" class="box"/>
+  <text x="568" y="119" class="t">Pan · Level</text>
+  <text x="568" y="132" class="s">Phase</text>
+
+  <rect x="268" y="158" width="152" height="26" rx="6" class="box"/>
+  <text x="344" y="169" class="t" style="font-size:10.5px">Modulation</text>
+  <text x="344" y="180" class="s">Speed · Depth · Wave · Sync</text>
+  <path d="M307,158 L307,142" class="side"/>
+  <text x="217" y="158" class="n">Input вкл. / выкл.</text>
+
+  <path d="M60,122 L76,122" class="main"/>
+  <path d="M154,122 L178,122" class="main"/>
+  <path d="M254,122 L266,122" class="main"/>
+  <path d="M346,122 L358,122" class="main"/>
+  <path d="M420,122 L432,122" class="main"/>
+  <path d="M512,122 L524,122" class="main"/>
+  <path d="M473,104 L473,84 L307,84 L307,102" class="side"/>
+  <text x="390" y="80" class="n">Feedback</text>
+
+  <path d="M590,104 L590,40 L217,40 L217,102" class="dash"/>
+  <text x="404" y="34" class="n">линия может питать другую линию (Source)</text>
+
+  <circle cx="650" cy="122" r="13" class="key"/>
+  <text x="650" y="127" class="t">Σ</text>
+  <path d="M610,122 L635,122" class="main"/>
+  <text x="658" y="154" class="n" style="text-anchor:start">сумма</text>
+  <text x="658" y="166" class="n" style="text-anchor:start">линий</text>
+
+  <path d="M35,140 L35,236 L178,236" class="side"/>
+  <rect x="180" y="218" width="150" height="36" rx="6" class="box"/>
+  <text x="255" y="233" class="t">Direct · Direct Pan</text>
+  <text x="255" y="246" class="s">прямой звук</text>
+  <path d="M330,236 L385,236" class="side"/>
+  <path d="M650,135 L650,200 L400,200 L400,221" class="main"/>
+  <circle cx="400" cy="236" r="13" class="key"/>
+  <text x="400" y="241" class="t">+</text>
+  <path d="M413,236 L438,236" class="main"/>
+  <rect x="440" y="218" width="90" height="36" rx="6" class="box"/>
+  <text x="485" y="233" class="t">Patch Level</text>
+  <text x="485" y="246" class="s">этот пресет</text>
+  <path d="M530,236 L546,236" class="main"/>
+  <rect x="548" y="218" width="90" height="36" rx="6" class="box"/>
+  <text x="593" y="233" class="t">Output</text>
+  <text x="593" y="246" class="s">все пресеты</text>
+  <path d="M638,236 L654,236" class="main"/>
+  <rect x="656" y="218" width="54" height="36" rx="6" class="key"/>
+  <text x="683" y="240" class="t">OUT</text>
+</svg>
+</div>
+<p>Вход проходит через <b>Effect</b> — уровень, подаваемый в сеть задержек, — ко всем линиям, у которых источник
+<b>IN</b>. Каждая линия — это линия задержки:</p>
+<ul>
+  <li><b>Time</b> — длина задержки. <b>Tap</b> — точка съёма звука: 100 % — полное время, 50 % — половина.</li>
+  <li><b>Feedback</b> возвращает выход линии в её же задержку: 0 — один повтор, 10 — повторы бесконечно.</li>
+  <li><b>Low cut</b> и <b>High cut</b> фильтруют линию внутри петли обратной связи: фильтруется уже первый повтор, а каждый следующий — ещё немного сильнее. Оба фильтра мягкие, однополюсные, 6 дБ на октаву; <b>Off</b> — без фильтра. Где именно они режут, показано в главе 13.</li>
+  <li><b>Модуляция</b> качает время задержки: <b>Speed</b>, <b>Depth</b> и <b>Wave</b> (синус, треугольник, пила вверх,
+      пила вниз) превращают повтор в хорус или вибрато. С <b>Sync</b> линия следует модуляции другой линии, а её Speed
+      задаёт тогда сдвиг фазы (0–10 = 0–360°).</li>
+  <li><b>Phase</b> переворачивает полярность линии. <b>Pan</b> и <b>Level</b> ставят её в стереокартину обработанного звука.</li>
+  <li><b>Source</b> — что слышит линия: вход или выход другой линии. Линии, питаемые от линий, образуют цепочки
+      (IN → 2 → 3); <b>arrival</b> (приход) линии — сумма времён вдоль её цепочки.</li>
+  <li><b>Input</b> в положении Off перестаёт пускать в линию новый звук: то, что уже внутри, продолжает повторяться —
+      при большой обратной связи фраза «замораживается».</li>
+  <li><b>Group</b> объединяет соседние линии в одну память задержки. Первая линия группы задаёт время, фильтры,
+      обратную связь, источник и вход для всей группы; у каждой линии остаются свои точка съёма, модуляция, фаза,
+      панорама и громкость. Одна линия достигает 696 мс, две в группе — 1430 мс, все восемь — 5890 мс.</li>
+</ul>
+<p>Сумма всех линий смешивается с прямым звуком <b>Direct</b> и его панорамой <b>Direct Pan</b>. <b>Patch Level</b>
+задаёт громкость этого пресета (от −20 до +6 дБ), а <b>Output</b> — громкость всех пресетов сразу.</p>
+<h3>Темп и длительности нот</h3>
+<p>У каждого пресета есть <b>Tempo</b> (30–300 BPM). Time, Tap и Speed можно задать длительностью ноты — 1/4, 1/8 с
+точкой, 1/16 триоль и ещё 75 вариантов, — и тогда они следуют темпу. Включите <span class="ui">Host sync</span>, чтобы
+следовать темпу и транспорту хоста; это настройка плагина, а не пресета.</p>
+
+<h2 id="window"><span class="num">5</span>Окно плагина</h2>
+<p>Верхняя строка и полоса микса внизу одинаковы во всех видах шириной 1120; середина меняется вместе с видом.
+Ниже — Modern с палитрой Sunset:</p>
+<figure>
+  <img src="images/overview.png" alt="Вид Modern с пронумерованными областями">
+</figure>
+<div class="legend">
+  <p><span class="badge">1</span> <b>Логотип</b> — открывает About: версия, шпаргалка по управлению и кнопка поддержки.</p>
+  <p><span class="badge">2</span> <b>Пресет</b> — <span class="ui">‹ ›</span> загружают предыдущий и следующий пресет; имя открывает браузер; <b>*</b> отмечает несохранённые правки; правая кнопка — Save, Save as, Rename, Revert и Empty.</p>
+  <p><span class="badge">3</span> <b>A / B / A→B</b> — два звука для сравнения и копирование звучащей стороны на другую. Правая кнопка — копирование и обмен.</p>
+  <p><span class="badge">4</span> <b>Undo / Redo</b> — шаг назад или вперёд. Правая кнопка — история.</p>
+  <p><span class="badge">5</span> <b>Mix Lock</b> — сохраняет микс, темп или синхронизацию при смене пресетов; Send mode для FX-каналов.</p>
+  <p><span class="badge">6</span> <b>Output</b> — выход плагина для всех пресетов, от −20 до +6 дБ. Тяните мышью или крутите колесо; двойной щелчок — 0 дБ.</p>
+  <p><span class="badge">7</span> <b>Macros</b> — открывает панель с макросами, Expression, назначениями, паттернами, рандомизацией, морфингом и демо.</p>
+  <p><span class="badge">8</span> <b>View</b> — виды, подсказки, палитра и анимация Modern, About. Двойной щелчок по кнопке возвращает предыдущий вид.</p>
+  <p><span class="badge">9</span> <b>Карта прихода</b> — каждая линия на своей панораме и времени прихода (глава 7).</p>
+  <p><span class="badge">10</span> <b>Инспектор линии</b> — выбранная линия: кнопки 1–8, Solo, On, Time, Tap, Feedback, Level, Pan и страницы Filters, Modulation и Routing.</p>
+  <p><span class="badge">11</span> <b>Полоса микса</b> — Effect, Direct, Direct Pan, Patch Level и Tempo пресета.</p>
+  <p><span class="badge">12</span> <b>Host sync</b> — следовать темпу и транспорту хоста.</p>
+  <p><span class="badge">13</span> <b>Индикаторы</b> — вход и выход, левый и правый каналы, в dBFS.</p>
+</div>
+<p>Уголок в правом нижнем углу меняет размер окна.</p>
+
+<h2 id="editing"><span class="num">6</span>Изменение значений</h2>
+<h3>Мышью</h3>
+<ul>
+  <li><b>Тяните</b> значение в любом направлении: вправо или вверх — больше, влево или вниз — меньше, как бы вы ни
+      двигали мышь. С <kbd>Shift</kbd> — точные шаги. Каждое перетаскивание — один шаг отмены.</li>
+  <li><b>Колесо</b> над значением меняет его шагами; с <kbd>Shift</kbd> — мелкими.</li>
+  <li><b>Щелчок</b> по значению открывает ввод с клавиатуры (ниже).</li>
+  <li><b>Двойной щелчок</b> возвращает сохранённое значение. На Time, Tap и Speed в табличных видах двойной щелчок
+      вместо этого открывает список длительностей.</li>
+  <li><b>Правая кнопка</b> на параметре — назначить его одному из восьми контроллеров хоста, снять назначение,
+      посмотреть сохранённое значение или выбрать <span class="ui">Enter value...</span>.</li>
+  <li>Переключатели вроде Input и Phase меняются одним щелчком.</li>
+</ul>
+<h3>Ввод с клавиатуры</h3>
+<p>Щёлкните число (или <kbd>Ctrl</kbd>+щелчок) и наберите значение. <kbd>Enter</kbd> применяет, <kbd>Esc</kbd>
+отменяет, <kbd>Tab</kbd> переходит к следующему значению. Значение вне диапазона не принимается, и поле остаётся открытым.</p>
+<div class="pair narrow-first">
+  <figure><img src="images/numeric.png" alt="Ввод времени в инспекторе"><figcaption>Ввод 123,45 мс в Time.</figcaption></figure>
+  <div>
+    <table>
+      <thead><tr><th>Ввод</th><th>Значение</th></tr></thead>
+      <tbody>
+        <tr><td>123.45 · 123,45</td><td>число; точка или запятая</td></tr>
+        <tr><td>250ms · 40%</td><td>можно добавить единицу</td></tr>
+        <tr><td>L3.5 · R2 · C</td><td>панорама влево, вправо, центр</td></tr>
+        <tr><td>off</td><td>фильтр выключен</td></tr>
+        <tr><td>1/8 · 1/4</td><td>длительность (Time, Tap, Speed)</td></tr>
+        <tr><td>1/8T · 1/8 trip</td><td>триоль</td></tr>
+        <tr><td>1/8D · 1/8.</td><td>с точкой</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+<h3>Длительности нот</h3>
+<p>Двойной щелчок по Time, Tap или Speed в Expert Wide, Expert Compact или Matrix открывает список длительностей.
+В нём каждая длительность показана вместе с её длиной при текущем темпе; щёлкните нужную, или <span class="ui">time ms</span>
+вверху, чтобы вернуться к обычному числу. Значение, заданное нотой, тянется и крутится колесом от ноты к ноте.</p>
+<figure class="w80"><img src="images/notes.png" alt="Список длительностей"><figcaption>Список длительностей для времени линии 5 при 120 BPM.</figcaption></figure>
+<h3>Solo</h3>
+<p>У каждой линии есть кнопка Solo (<span class="ui">S</span> в таблицах, <span class="ui">Solo</span> в инспекторе Modern
+и в Vintage). Solo оставляет звучать только эту линию; <kbd>Shift</kbd>+щелчок добавляет или убирает другие.
+<span class="ui">Clear Solo</span> или <kbd>Esc</kbd> возвращает полный микс. Solo нужен только для прослушивания и в
+пресет не сохраняется.</p>
+<figure><img src="images/solo.png" alt="Solo в Modern"><figcaption>Линия 3 в Solo в виде Modern; над картой появилась кнопка Clear Solo.</figcaption></figure>
+<h3>Размер окна и настройки</h3>
+<p>Тяните уголок в правом нижнем углу, чтобы изменить размер окна; двойной щелчок по нему — 100 %, правая кнопка —
+от 75 до 200 %. У каждого вида свой размер. Вид, палитра, подсказки, анимация и размеры сохраняются в проекте.</p>
+
+<h2 id="modern"><span class="num">7</span>Modern и карта прихода</h2>
+<p>Modern соединяет карту всего звука с инспектором одной линии. Это самый удобный вид для работы над пресетом.</p>
+<figure><img src="images/modern-sunset.png" alt="Modern, палитра Sunset"><figcaption>Modern с палитрой Sunset.</figcaption></figure>
+<h3>Как читать карту</h3>
+<ul>
+  <li>Каждый кружок — включённая линия. По горизонтали он стоит на своей <b>панораме</b> (от L10 до R10), по вертикали —
+      на времени <b>прихода</b>: через сколько после входного сигнала вы его слышите. Шкала времени логарифмическая;
+      <span class="ui">Fit</span> растягивает её для коротких задержек, не меняя звук.</li>
+  <li>Линии связей показывают, откуда каждая линия берёт звук; стрелки указывают направление сигнала. Маршрут
+      выбранной линии подсвечен, а под картой видны её цепочка источников, добавляемое время, приход и панорама.</li>
+  <li>Выключенные линии перечислены под картой. Двойной щелчок по номеру включает линию.</li>
+</ul>
+<h3>Работа на карте</h3>
+<ul>
+  <li><b>Щелчок</b> по кружку выбирает линию. <b>Перетаскивание</b> двигает её по панораме и времени.</li>
+  <li><b><kbd>Shift</kbd>+перетаскивание</b> кружка на другой кружок или на <span class="ui">IN</span> делает его источником.
+      Или нажмите <span class="ui">Connect</span> и щёлкните новый источник; <kbd>Esc</kbd> отменяет.</li>
+  <li><b>Двойной щелчок</b> по кружку выключает линию. <b>Правая кнопка</b> — меню маршрутизации: вкл./выкл. и какой источник слушать.</li>
+</ul>
+<h3>Линии в одной точке</h3>
+<p>Линии с одинаковой панорамой и временем рисуются одним кружком со всеми номерами, а почти совпадающие
+перекрываются. Задержите на них мышь — и они раскроются: каждая получит свой кружок, сдвинутый в ту сторону, в которую
+она отличается, с пунктиром к своему настоящему положению. Щелчок выбирает линию, двойной щелчок включает или
+выключает её, перетаскивание двигает её настоящую точку. Когда мышь уходит, группа закрывается.</p>
+<div class="pair">
+  <figure><img src="images/map-stack.png" alt="Стопка линий"><figcaption>Линии 5 и 6 в одной точке.</figcaption></figure>
+  <figure><img src="images/map-bloom.png" alt="Раскрытая стопка"><figcaption>Та же пара раскрыта под мышью.</figcaption></figure>
+</div>
+<h3>Инспектор</h3>
+<p>Кнопки 1–8 выбирают линию; двойной щелчок по кнопке включает или выключает её. <span class="ui">Solo</span> и
+переключатель <span class="ui">On</span> стоят рядом с именем линии. Ниже — Time и Tap, ползунки Feedback, Level и Pan
+и три страницы: <span class="ui">Filters</span> (Low cut, High cut), <span class="ui">Modulation</span> (Speed, Depth,
+Wave, Sync) и <span class="ui">Routing</span> (Source, Group, Input, Phase).</p>
+<h3>Палитры и анимация</h3>
+<p>В меню View перечислены три палитры Modern — <b>Mint</b>, <b>Sunset</b> и <b>Atavachron</b>, — выбранная отмечена.
+<span class="ui">Animate signal flow</span> пускает световые импульсы по активным маршрутам, пока звучит сигнал; ползунки
+<span class="ui">Speed</span> и <span class="ui">Brightness</span> находятся в том же меню (двойной щелчок по ползунку —
+значение по умолчанию). Анимация — только картинка и звук не меняет.</p>
+<div class="pair menu-pair">
+  <figure><img src="images/view-menu.png" alt="Меню View в Modern"><figcaption>View в Modern: виды, подсказки, палитра, анимация, About.</figcaption></figure>
+  <figure><img src="images/modern-atavachron.png" alt="Палитра Atavachron"><figcaption>Палитра Atavachron: сланцевые и серебристые плоскости и единственный красный.</figcaption></figure>
+</div>
+
+<h2 id="layouts"><span class="num">8</span>Другие виды</h2>
+<p>Вид выбирается в <span class="ui">View</span>. Все пять редактируют один и тот же звук; переключение вида его не
+меняет, а выбранная линия, Solo и A/B остаются как были.</p>
+<h3>Expert Wide</h3>
+<p>Все параметры всех линий сразу. Карта идёт по верху, рядом — цепочка, приход, панорама, обратная связь и громкость
+выбранной линии, справа индикаторы. Ниже — <b>tap matrix</b>: столбец на линию, строка на параметр. Щелчок по заголовку
+столбца выбирает линию, двойной щелчок включает или выключает её, <span class="ui">S</span> — Solo.</p>
+<figure><img src="images/expert-wide.png" alt="Expert Wide"><figcaption>Expert Wide: карта, таблица линий и полоса микса.</figcaption></figure>
+<h3>Expert Compact</h3>
+<p>Исходный компактный редактор 628 × 608 точек; значения записаны так, как их пишет дисплей прибора: LCF и HCF для
+фильтров, oFF, nor и rEu. В меню <span class="ui">Edit</span> — A/B, копирование, обмен, отмена, повтор и Mix Lock;
+<span class="ui">Level</span> — выход; <span class="ui">View</span> справа, как во всех видах.</p>
+<figure class="third"><img src="images/expert-compact.png" alt="Expert Compact"><figcaption>Expert Compact.</figcaption></figure>
+<h3>Matrix</h3>
+<p>Светлый вид для сравнения всех восьми линий; строки сгруппированы: <b>Taps</b> (Time, Tap, Level, Pan, Feedback),
+<b>Tone</b> (Low cut, High cut), <b>Mod</b> (Speed, Depth, Wave, Sync, Phase) и <b>Link</b> (Connect, Group, Input).
+У включённой линии номер залит цветом; у выключенной — только контур, а столбец серый и заштрихован. Выключенный фильтр
+показан плашкой <span class="ui">Off</span>.</p>
+<figure><img src="images/matrix.png" alt="Matrix"><figcaption>Matrix, выбрана линия 3.</figcaption></figure>
+<figure><img src="images/matrix-off.png" alt="Matrix с выключенными линиями"><figcaption>Линии 5–8 выключены, у линий 3 и 4 выключен Low cut.</figcaption></figure>
+<h3>Vintage</h3>
+<p>Педаль: дисплей с пресетом, целью Expression, формой модуляции, темпом и индикаторами; кнопки линий
+<span class="ui">01–08</span> с <span class="ui">ON</span> и <span class="ui">SOLO</span>; ручки выбранной линии и микса.
+<span class="ui">Play</span> показывает Time, Feedback, Speed, Depth, Pan и Level; <span class="ui">Edit</span> — Tap,
+Low cut, High cut, Wave, Sync, Phase, Source, Group и Input. Два футсвича: <span class="ui">TAP TEMPO</span> (два нажатия,
+30–300 BPM; светодиод мигает в долю) и <span class="ui">ACTIVE</span> (байпас; заодно сбрасывает Solo). При включённом
+Host sync светодиод следует темпу хоста.</p>
+<div class="pair">
+  <figure><img src="images/vintage-play.png" alt="Vintage, Play"><figcaption>Vintage, страница Play.</figcaption></figure>
+  <figure><img src="images/vintage-edit.png" alt="Vintage, Edit"><figcaption>Vintage, страница Edit.</figcaption></figure>
+</div>
+
+<h2 id="presets"><span class="num">9</span>Пресеты</h2>
+<p>В Atavachron <b>90 заводских пресетов Legacy</b>, <b>12 демо</b> — композиции Afterhours — и <b>90 пользовательских
+ячеек</b>. Пользовательский банк общий для всех экземпляров плагина на компьютере; кроме того, проект хранит звук, который
+в нём используется, поэтому на другом компьютере он откроется так же.</p>
+<h3>Браузер</h3>
+<p>Щёлкните имя пресета, чтобы открыть браузер, или нажмите <kbd>Ctrl</kbd>+<kbd>F</kbd>, чтобы сразу начать поиск.</p>
+<div class="pair wide-first">
+  <figure><img src="images/browser.png" alt="Браузер пресетов"><figcaption>Поиск «Chor» среди хорусов Legacy.</figcaption></figure>
+  <div>
+    <ul>
+      <li><b>Поиск</b> по имени или номеру; <kbd>Enter</kbd> загружает найденное, <kbd>Esc</kbd> закрывает.</li>
+      <li><b>Банки</b>: All, Factory, Legacy, User. <b>Типы</b>: Delay, Chorus, Reverb, Mod, Rhythm, Other.</li>
+      <li><b>★</b> добавляет в избранное, не загружая пресет; фильтр со звёздой показывает только избранное.</li>
+      <li><span class="ui">Reset</span> сбрасывает поиск и фильтры; избранное остаётся.</li>
+      <li>Кнопки вверху: <span class="ui">Save</span>, <span class="ui">Save as ...</span>, <span class="ui">Rename ...</span>,
+          <span class="ui">Revert</span>, <span class="ui">Empty ...</span>.</li>
+      <li><kbd>↑</kbd> <kbd>↓</kbd>, <kbd>PgUp</kbd> <kbd>PgDn</kbd>, <kbd>Home</kbd> <kbd>End</kbd> двигают по списку.</li>
+    </ul>
+  </div>
+</div>
+<h3>Правки, переключение и сохранение</h3>
+<ul>
+  <li>Звёздочка <b>*</b> перед именем значит, что в пресете есть несохранённые правки.</li>
+  <li>Загрузка пресета всегда загружает его сохранённую версию — и тогда, когда вы возвращаетесь к отредактированному,
+      как в большинстве современных плагинов. Ничего не теряется: <kbd>Ctrl</kbd>+<kbd>Z</kbd> возвращает правки.
+      Повторный выбор текущего пресета перезагружает его.</li>
+  <li><b>Save</b> записывает пользовательский пресет в его ячейку. Заводские пресеты не перезаписываются: при их
+      сохранении плагин попросит выбрать пользовательскую ячейку, как всегда делает <b>Save as</b>.</li>
+  <li><b>Revert</b> отменяет правки; <b>Empty</b> удаляет пользовательский пресет из ячейки (после вопроса).</li>
+</ul>
+<p>Банк лежит в <code>%APPDATA%\Arcane Harmonics\Atavachron\user.bank</code>, избранное — рядом. Скопируйте эти файлы,
+чтобы сделать резервную копию пресетов или перенести их на другой компьютер.</p>
+
+<h2 id="compare"><span class="num">10</span>Сравнение, история и Mix Lock</h2>
+<h3>Сравнение A/B</h3>
+<p><span class="ui">A</span> и <span class="ui">B</span> хранят два полных звука. Первое нажатие B создаёт его как копию
+того, что звучит; дальше у каждой стороны свои правки. <span class="ui">A→B</span> копирует звучащую сторону на другую
+(на стороне B кнопка называется <span class="ui">B→A</span>). Правая кнопка на A, B или кнопке копирования меняет стороны
+местами. Output при переключении сторон не меняется.</p>
+<h3>Отмена и повтор</h3>
+<p><kbd>Ctrl</kbd>+<kbd>Z</kbd> отменяет, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> повторяет; две кнопки со стрелками
+делают то же самое. Правая кнопка на любой из них показывает список последних шагов, чтобы перейти сразу на несколько.
+Шагами считаются правки, смена пресета, сравнение, Mix Lock, паттерны, рандомизация и морфинг.</p>
+<div class="pair">
+  <figure><img src="images/history.png" alt="История отмены"><figcaption>Правая кнопка на Undo: последние шаги.</figcaption></figure>
+  <figure><img src="images/mix-lock.png" alt="Меню Mix Lock"><figcaption>Меню Mix Lock: удерживаются Effect и Direct.</figcaption></figure>
+</div>
+<h3>Mix Lock</h3>
+<p>Обычно каждый пресет приносит свой микс. Mix Lock сохраняет выбранные настройки, пока вы листаете пресеты:</p>
+<table>
+  <thead><tr><th>Пункт</th><th>Действие</th></tr></thead>
+  <tbody>
+    <tr><td>Off / follow preset</td><td>каждый пресет приносит свой микс</td></tr>
+    <tr><td>Mix Lock / Effect + Direct</td><td>сохраняет ваш баланс эффекта и прямого звука</td></tr>
+    <tr><td>Send mode / Direct = 0</td><td>без прямого звука — для FX- и send-каналов</td></tr>
+    <tr><td>Hold Effect, Direct, Direct Pan, Patch Level</td><td>удерживать любой из них по отдельности</td></tr>
+    <tr><td>Hold Tempo, Hold Host Sync</td><td>сохранять темп или синхронизацию при смене пресетов</td></tr>
+  </tbody>
+</table>
+<p>Удерживаемые значения в пресеты не записываются. Пока что-то удерживается, кнопка подсвечена.</p>
+
+<h2 id="panel"><span class="num">11</span>Панель Macros</h2>
+<p><span class="ui">Macros</span> открывает панель с пятью страницами: <span class="ui">Macros</span>, <span class="ui">Patterns</span>,
+<span class="ui">Randomize</span>, <span class="ui">Morph</span> и <span class="ui">Demos</span>. <span class="ui">Routing</span>
+переключает страницу Macros на назначения контроллеров хоста. <span class="ui">×</span> или <kbd>Esc</kbd> закрывают панель.</p>
+<h3>Macros</h3>
+<figure class="panel"><img src="images/panel-macros.png" alt="Страница Macros"><figcaption>Восемь макросов с музыкальными названиями; C2 управляется Expression (EXP).</figcaption></figure>
+<p>Восемь музыкальных регуляторов <b>C1–C8</b>: Space, Delay Time (в некоторых пресетах Reverb Time или Offbeats),
+Modulation, Spread, Feedback, Brightness, Rate и Balance. Что именно двигает каждый, зависит от пресета. На 50 %
+пресет звучит в точности как сохранён.</p>
+<ul>
+  <li>Тяните полосу карточки или щёлкните значение, чтобы ввести его.</li>
+  <li><span class="ui">Center</span> возвращает все макросы на 50 % — к сохранённому звуку. Ручные назначения не трогаются.</li>
+  <li>Свободный контроллер показывает <span class="ui">+ Map</span>: щёлкните карточку, чтобы сделать его макросом, или
+      нажмите <span class="ui">Auto map</span>, чтобы заполнить сразу все свободные. Правая кнопка на карточке снимает назначение.</li>
+  <li>Макросы — это параметры хоста Control 1–8, названные по тому, что они делают.</li>
+</ul>
+<h3>Expression</h3>
+<p>Полоса вверху страницы Macros — параметр хоста <b>Expression</b>, педаль, на которой можно играть или писать
+автоматизацию. У 25 пресетов Legacy есть свой рецепт Expression (Tape Speed, Reverb Time, Tempo и другие); в любом
+другом пресете щёлкните метку <span class="ui">EXP</span> у тех макросов, которые Expression должен двигать. На 50 %
+(двойной щелчок по полосе) любой пресет звучит как сохранён.</p>
+<figure class="panel"><img src="images/panel-expression.png" alt="Метки Expression"><figcaption>Пресет без рецепта: Feedback (C5) отмечен для Expression, остальные контроллеры свободны.</figcaption></figure>
+<h3>Routing</h3>
+<p>Вид Routing показывает восемь контроллеров хоста так, как их назначает исходный прибор: каждый может двигать один
+параметр линии или микса между нижней и верхней границей. Щёлкните любой параметр в редакторе правой кнопкой и выберите
+<span class="ui">Control 1–8</span>, чтобы назначить его; тяните границы строки, двойной щелчок по границе — полный
+диапазон, правая кнопка на строке — её настройки.</p>
+<h3>Patterns</h3>
+<figure class="panel"><img src="images/panel-patterns.png" alt="Страница Patterns"><figcaption>Rhythmic, Mid, 100 %: в превью видны панорама, время и длительности.</figcaption></figure>
+<p>Генерирует расположение всех восьми линий: <b>Ping Pong</b>, <b>Stereo Spread</b>, <b>Rhythmic</b>, <b>Golden Ratio</b>,
+<b>Cluster</b> или <b>Reverse Spread</b>, в размере <b>Short</b>, <b>Mid</b> или <b>Long</b> и со стереошириной 50, 75 или
+100 %. Превью показывает панораму и время каждой линии при текущем темпе. <span class="ui">Apply</span> заменяет все
+восемь путей параллельными линиями от входа; микс и контроллеры остаются прежними, а отмена возвращает старый звук.</p>
+<h3>Randomize</h3>
+<figure class="panel"><img src="images/panel-randomize.png" alt="Страница Randomize"><figcaption>Интенсивность Musical; значения линии 1 заблокированы.</figcaption></figure>
+<p>Случайные изменения в музыкальных пределах. Выберите <b>Subtle</b>, <b>Musical</b> или <b>Bold</b>, заблокируйте то,
+что должно остаться, и нажмите <span class="ui">Randomize</span>. Щелчок по значению блокирует его, по названию строки —
+всю строку, по номеру линии — весь столбец; <span class="ui">Lock all</span> и <span class="ui">Unlock all</span> делают
+всё сразу. Тусклые значения не меняются по замыслу. Микс и маршрутизация не меняются никогда.</p>
+<h3>Morph</h3>
+<figure class="panel"><img src="images/panel-morph.png" alt="Страница Morph"><figcaption>Морфинг на полпути между двумя захваченными звуками.</figcaption></figure>
+<p>Плавный переход между двумя звуками. <span class="ui">Capture A</span> и <span class="ui">Capture B</span> берут текущий
+звук для каждого конца, а <span class="ui">Use A/B</span> — оба снимка сравнения. Тяните полосу, чтобы смешивать, или
+нажмите <span class="ui">‹ To A</span> / <span class="ui">To B ›</span>, чтобы проехать за 0,5, 2 или 8 секунд;
+<span class="ui">Stop</span> останавливает проезд. Переключатели и маршрутизацию нельзя смешать плавно, поэтому они
+меняются <b>в начале</b>, <b>в середине</b> или <b>в конце</b> — на ваш выбор. Morph правит только текущий пресет, и отмена
+его восстанавливает. <span class="ui">Clear</span> забывает оба конца.</p>
+<h3>Demos</h3>
+<figure class="panel"><img src="images/panel-demos.png" alt="Страница Demos"><figcaption>Afterhours: двенадцать композиций по две сцены морфинга.</figcaption></figure>
+<p><b>Afterhours</b> — набор из 12 композиций с 24 сценами морфинга. Щёлкните карточку — загрузится звук с готовыми
+концами Morph; прочитайте подсказку под карточками, нажмите <span class="ui">Open Morph</span> и проезжайте к B прямо во
+время игры. Отмена возвращает предыдущий звук; ваши сохранённые пресеты никогда не перезаписываются.</p>
+
+<h2 id="host"><span class="num">12</span>Автоматизация в хосте</h2>
+<table>
+  <thead><tr><th>Параметр</th><th>Что это</th></tr></thead>
+  <tbody>
+    <tr><td>Patch</td><td>пресет: заводские пресеты, затем 90 пользовательских ячеек</td></tr>
+    <tr><td>Bypass</td><td>байпас хоста</td></tr>
+    <tr><td>Level</td><td>Output, от −20 до +6 дБ шагами 0,5 дБ</td></tr>
+    <tr><td>Control 1–8</td><td>макросы или назначенные параметры; имя каждого говорит, что он двигает</td></tr>
+    <tr><td>Expression</td><td>педаль; на 50 % пресет звучит как сохранён</td></tr>
+  </tbody>
+</table>
+<p>Имена Control 1–8 следуют за назначениями, поэтому дорожки автоматизации в хосте называются, например,
+«Control 1: Space» или «Control 3: B2 Feedback». Значения, введённые в собственные поля хоста для этих контроллеров,
+тоже понимаются.</p>
+
+<h2 id="reference" class="keep"><span class="num">13</span>Справочник параметров</h2>
+<h3>Каждая линия</h3>
+<table>
+  <thead><tr><th>Параметр</th><th>Диапазон</th><th>Примечание</th></tr></thead>
+  <tbody>
+    <tr><td>On</td><td>вкл. / выкл.</td><td>двойной щелчок по номеру или кружку линии</td></tr>
+    <tr><td>Time</td><td>0,02–696 мс</td><td>до 5890 мс в группе из восьми; или длительность ноты</td></tr>
+    <tr><td>Tap</td><td>0–100 %</td><td>точка съёма звука с задержки; или длительность ноты</td></tr>
+    <tr><td>Feedback</td><td>0–10</td><td>10 — повторы бесконечно</td></tr>
+    <tr><td>Level</td><td>0–10</td><td>10 — громкость прямого звука</td></tr>
+    <tr><td>Pan</td><td>L10 – C – R10</td><td></td></tr>
+    <tr><td>Low cut, High cut</td><td>Off, 0,1–10</td><td>однополюсные фильтры в петле обратной связи; график ниже</td></tr>
+    <tr><td>Speed</td><td>0–10</td><td>скорость модуляции или длительность; с Sync — фаза 0–360°</td></tr>
+    <tr><td>Depth</td><td>0–10</td><td>насколько модуляция качает время</td></tr>
+    <tr><td>Wave</td><td>Sine, Triangle, Saw up, Saw down</td><td></td></tr>
+    <tr><td>Sync</td><td>off, линия 1–8</td><td>следовать модуляции другой линии</td></tr>
+    <tr><td>Phase</td><td>Normal, Inverted</td><td>полярность</td></tr>
+    <tr><td>Source (Connect)</td><td>IN, линия 1–8</td><td>что слышит линия</td></tr>
+    <tr><td>Group</td><td>от этой линии до 8-й</td><td>соседние линии делят одну задержку</td></tr>
+    <tr><td>Input</td><td>On, Off</td><td>Off: содержимое продолжает повторяться</td></tr>
+  </tbody>
+</table>
+<h3>Low cut и High cut в герцах</h3>
+<figure><img src="images/filters-ru.svg" alt="Частоты среза и АЧХ Low cut и High cut"><figcaption>Слева — точка −3 дБ каждого фильтра в зависимости от значения. Справа — АЧХ при значениях 1, 5 и 10 так, как они звучат, и отдельно полка High cut (пунктир).</figcaption></figure>
+<p>Обе шкалы логарифмические и сходятся на 1 кГц при значении 10. <b>Low cut</b> растёт от 20 Гц сразу над Off: <span class="formula">f = 20 · 50<sup>v/10</sup> Гц</span>, то есть 2 — это 44 Гц, 5 — 141 Гц, 8 — 457 Гц. <b>High cut</b> идёт вниз от 20 кГц: <span class="formula">f = 20 000 · 0,05<sup>v/10</sup> Гц</span>.</p>
+<p>Каждая из этих частот — <b>точка −3 дБ</b>: здесь фильтр уже убрал половину мощности, а дальше уровень падает на
+6 дБ на октаву. На частоте среза звук не обрывается: High cut на 1 кГц пропускает 2 кГц примерно с −7 дБ.</p>
+<div class="note"><b>High cut звучит темнее своей шкалы.</b> Две особенности перенесены из исходного прибора. На
+высоких частотах точка −3 дБ самого фильтра лежит ниже шкалы: 13,3 кГц вместо 19,4 кГц при 0,1. А включение High
+cut при любом значении добавляет постоянную полку, которая снимает с верхов до 3 дБ: −1,8 дБ на 5 кГц, −2,5 дБ на
+8 кГц, −3 дБ на 20 кГц. Вместе они дают точку −3 дБ того, что вы слышите, на 7,2 кГц при 0,1, на 5,4 кГц при 2, на
+3,2 кГц при 5 и около 1 кГц при 10. Low cut следует своей шкале. Оба фильтра стоят на этих частотах при любой частоте
+дискретизации.</div>
+<h3>Пресет и плагин</h3>
+<table>
+  <thead><tr><th>Параметр</th><th>Диапазон</th><th>Примечание</th></tr></thead>
+  <tbody>
+    <tr><td>Effect</td><td>0–10</td><td>уровень, подаваемый в линии, которые слушают IN</td></tr>
+    <tr><td>Direct</td><td>0–10</td><td>прямой звук</td></tr>
+    <tr><td>Direct Pan</td><td>L10 – C – R10</td><td></td></tr>
+    <tr><td>Patch Level</td><td>от −20 до +6 дБ</td><td>громкость этого пресета, шаг 0,5 дБ</td></tr>
+    <tr><td>Tempo</td><td>30–300 BPM</td><td>для длительностей нот; в Vintage задаётся нажатиями</td></tr>
+    <tr><td>Output</td><td>от −20 до +6 дБ</td><td>все пресеты; параметр хоста Level</td></tr>
+    <tr><td>Host sync</td><td>вкл. / выкл.</td><td>настройка плагина, а не пресета</td></tr>
+  </tbody>
+</table>
+
+<h2 id="keys"><span class="num">14</span>Клавиатура и мышь</h2>
+<p>Хост передаёт клавиши плагину, когда его окно в фокусе. Некоторые хосты оставляют часть клавиш себе.</p>
+<table>
+  <thead><tr><th>Клавиша или жест</th><th>Действие</th></tr></thead>
+  <tbody>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd></td><td>отменить</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></td><td>повторить</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td><td>поиск пресетов</td></tr>
+    <tr><td><kbd>↑</kbd> <kbd>↓</kbd></td><td>предыдущий или следующий пресет (в открытом списке — по списку)</td></tr>
+    <tr><td><kbd>PgUp</kbd> <kbd>PgDn</kbd></td><td>страница пресетов вверх или вниз</td></tr>
+    <tr><td><kbd>Home</kbd> <kbd>End</kbd></td><td>первый или последний пресет</td></tr>
+    <tr><td><kbd>Enter</kbd></td><td>применить введённое значение; закрыть список пресетов</td></tr>
+    <tr><td><kbd>Tab</kbd></td><td>применить и перейти к следующему значению</td></tr>
+    <tr><td><kbd>Esc</kbd></td><td>отменить ввод, закрыть меню, панель или About, затем сбросить Solo; остановить проезд морфинга</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd></td><td>выделить всё при вводе</td></tr>
+    <tr><td>Перетаскивание</td><td>изменить значение; вправо или вверх — больше; <kbd>Shift</kbd> — точно</td></tr>
+    <tr><td>Колесо</td><td>шаг значения; <kbd>Shift</kbd> — мелкий шаг; прокрутка списка пресетов</td></tr>
+    <tr><td>Щелчок по значению</td><td>ввести его с клавиатуры</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+щелчок</td><td>ввести значение</td></tr>
+    <tr><td>Двойной щелчок</td><td>сохранённое значение; по номеру или кружку линии — вкл./выкл.; по Time, Tap, Speed в таблицах — список длительностей</td></tr>
+    <tr><td>Правая кнопка</td><td>назначение контроллера хоста, маршрутизация, копирование и обмен, история, действия с пресетом, размеры окна</td></tr>
+    <tr><td><kbd>Shift</kbd>+перетаскивание кружка</td><td>подключить к новому источнику</td></tr>
+    <tr><td><kbd>Shift</kbd>+щелчок по Solo</td><td>добавить линию в Solo или убрать</td></tr>
+  </tbody>
+</table>
+
+<h2 id="faq"><span class="num">15</span>Вопросы и ответы</h2>
+<h4>Atavachron не появляется в хосте.</h4>
+<p>Проверьте, что папка называется <code>C:\Program Files\Common Files\VST3\Atavachron.vst3</code> и внутри есть
+<code>Contents\x86_64-win\Atavachron.vst3</code>; пересканируйте плагины в хосте. Atavachron работает только в 64-битных хостах.</p>
+<h4>После переключения пресетов мои правки пропали.</h4>
+<p>Загрузка пресета загружает его сохранённую версию. Нажмите <kbd>Ctrl</kbd>+<kbd>Z</kbd>, чтобы вернуть правки, и
+сохраните их через <span class="ui">Save as ...</span>.</p>
+<h4>На FX-канале звук удваивается.</h4>
+<p>Выберите <span class="ui">Mix Lock → Send mode</span>: Direct удерживается на 0, и на канал идёт только эффект.</p>
+<h4>Почему линия не двигается, когда я меняю её время?</h4>
+<p>Линии в группе используют время, фильтры, обратную связь, источник и вход первой линии группы. Меняйте первую линию
+или выведите линию из группы на странице Routing.</p>
+<h4>Добавляет ли Atavachron задержку? Нужна ли особая частота дискретизации?</h4>
+<p>Нет. Задержка нулевая, частота дискретизации любая.</p>
+<h4>Есть ли версия для Mac?</h4>
+<p>Пока нет. Сейчас Atavachron работает только в Windows.</p>
+<h4>Окно не помещается на экран.</h4>
+<p>Щёлкните правой кнопкой уголок в правом нижнем углу и выберите размер поменьше или переключитесь на Expert Compact.</p>
+
+<h2 id="support" class="keep"><span class="num">16</span>Поддержка и лицензия</h2>
+<div class="pair support">
+  <div>
+<p>Atavachron бесплатен. Если он вам полезен, поддержать разработку можно на <b>https://boosty.to/a_nee/donate</b> —
+в окне About есть кнопка и QR-код этой страницы.</p>
+
+<p>Использование бесплатное на условиях из <code>LICENSE.txt</code>. Сведения о сторонних компонентах — в
+<code>THIRD-PARTY-NOTICES.txt</code>. VST — зарегистрированный товарный знак Steinberg Media Technologies GmbH.</p>
+  </div>
+  <figure><img src="images/about.png" alt="Окно About"><figcaption>About: версия, шпаргалка и поддержка.</figcaption></figure>
+</div>
+
+</body>
+</html>

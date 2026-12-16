@@ -1,0 +1,596 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Atavachron 0.4.4 - User Guide</title>
+<link rel="stylesheet" href="guide.css">
+</head>
+<body>
+
+<section class="cover">
+  <div class="brand">
+    <div class="bars"><span></span><span></span><span></span><span></span></div>
+    <div>
+      <div class="maker">ARCANE HARMONICS</div>
+      <div class="wordmark">Atavachron</div>
+    </div>
+  </div>
+  <div class="title">User Guide</div>
+  <div class="subtitle">Eight-line modulation delay · VST3 · Windows 64-bit</div>
+  <img src="images/cover.png" alt="Atavachron in the Modern layout with the Atavachron palette">
+  <div class="meta"><span>Version 0.4.4</span><span>© 2026 Arcane Harmonics · free software</span></div>
+</section>
+
+<section class="contents">
+  <h1>Contents</h1>
+  <ol>
+    <li><a href="#welcome"><span class="num">1</span>Welcome</a></li>
+    <li><a href="#install"><span class="num">2</span>Installation</a></li>
+    <li><a href="#quick"><span class="num">3</span>Quick start</a></li>
+    <li><a href="#how"><span class="num">4</span>How Atavachron works</a><span class="sub">taps, sources, groups, modulation, tempo</span></li>
+    <li><a href="#window"><span class="num">5</span>The window</a></li>
+    <li><a href="#editing"><span class="num">6</span>Editing values</a><span class="sub">drag, type, note values, Solo, size</span></li>
+    <li><a href="#modern"><span class="num">7</span>Modern and the arrival map</a></li>
+    <li><a href="#layouts"><span class="num">8</span>The other layouts</a><span class="sub">Expert Wide, Expert Compact, Matrix, Vintage</span></li>
+    <li><a href="#presets"><span class="num">9</span>Presets</a></li>
+    <li><a href="#compare"><span class="num">10</span>Compare, history and Mix Lock</a></li>
+    <li><a href="#panel"><span class="num">11</span>The Macros panel</a><span class="sub">macros, Expression, routing, patterns, randomize, morph, demos</span></li>
+    <li><a href="#host"><span class="num">12</span>Automation in the host</a></li>
+    <li><a href="#reference"><span class="num">13</span>Parameter reference</a></li>
+    <li><a href="#keys"><span class="num">14</span>Keyboard and mouse</a></li>
+    <li><a href="#faq"><span class="num">15</span>Questions and answers</a></li>
+    <li><a href="#support"><span class="num">16</span>Support and license</a></li>
+  </ol>
+</section>
+
+<h2 id="welcome"><span class="num">1</span>Welcome</h2>
+<p class="lead">Atavachron is a free delay with eight independent delay lines, called <b>taps</b>. Each tap has its own time,
+feedback, level, pan, filters and modulation, and can listen to the input or to another tap. That makes one plug-in
+cover a simple stereo echo, a dense chorus cloud, rhythmic patterns and long ambient trails.</p>
+<p>Inspiration: the multi-voice delay textures Allan Holdsworth used in his live sound – many short, detuned, panned
+repeats that turn one guitar into an ensemble. Atavachron is an independent project and is not affiliated with or
+endorsed by Allan Holdsworth or his estate.</p>
+<h3>At a glance</h3>
+<ul>
+  <li>Eight taps with time, tap position, feedback, level, pan, low and high cut, modulation (speed, depth, wave, sync)
+      and polarity; each takes its signal from the input or from another tap; neighbouring taps can share one long
+      delay memory as a group.</li>
+  <li>Times, tap positions and modulation speeds as note values at the preset's tempo or the host's.</li>
+  <li>Five layouts: <b>Modern</b> with the interactive arrival map, <b>Expert Wide</b> and <b>Expert Compact</b> with every
+      parameter in sight, the light <b>Matrix</b> and the pedal-style <b>Vintage</b>.</li>
+  <li>90 Legacy factory presets, 12 demo performances, 90 user slots and a browser with search, types and favourites.</li>
+  <li>A/B compare, undo and redo with history, Mix Lock, Solo, input and output meters.</li>
+  <li>Eight macro controls and an Expression pedal for the host, pattern generator, randomizer with locks, and Morph.</li>
+  <li>Stereo in and out, zero latency, any sample rate.</li>
+</ul>
+
+<h2 id="install" class="keep"><span class="num">2</span>Installation</h2>
+<h3>Requirements</h3>
+<ul>
+  <li>Windows 10 or 11, 64-bit.</li>
+  <li>A host that loads VST3 plug-ins. Atavachron is tested in Steinberg Cubase and with Steinberg's VST3 validator and pluginval.</li>
+</ul>
+<h3>Install</h3>
+<ol>
+  <li>Close your host.</li>
+  <li>Copy the folder <code>Atavachron.vst3</code> from the archive to <code>C:\Program Files\Common Files\VST3\</code>.</li>
+  <li>Start the host and let it scan for new plug-ins. Atavachron appears under <b>Arcane Harmonics</b>, in the
+      <b>Delay</b> category.</li>
+</ol>
+<p>To uninstall, delete that folder. Your presets stay where they are: in your projects and in the user bank,
+<code>%APPDATA%\Arcane Harmonics\Atavachron\user.bank</code>.</p>
+
+<h2 id="quick" class="keep"><span class="num">3</span>Quick start</h2>
+<ol>
+  <li><b>Insert Atavachron</b> on a track. On an FX or send channel, open <span class="ui">Mix Lock</span> and choose
+      <span class="ui">Send mode</span> so the dry sound is not doubled (see chapter 10).</li>
+  <li><b>Pick a sound.</b> Click the preset name at the top to open the browser, or step through presets with
+      <span class="ui">‹ ›</span> or the <kbd>↑</kbd> <kbd>↓</kbd> keys. Try <i>Legacy Chorus 01</i> or one of the
+      <span class="ui">Demos</span>.</li>
+  <li><b>Choose a layout.</b> Open <span class="ui">View</span> at the top right and choose <span class="ui">Modern</span>.
+      Every circle on the map is a tap: left-right is its pan, bottom-top the moment you hear it.</li>
+  <li><b>Shape it.</b> Drag a circle to move a tap in pan and time. The inspector on the right shows the selected tap's
+      Time, Tap, Feedback, Level and Pan; drag any value in any direction – right or up increases.</li>
+  <li><b>Balance it.</b> Set <span class="ui">Effect</span> and <span class="ui">Direct</span> at the bottom, and the
+      overall <span class="ui">Output</span> at the top.</li>
+  <li><b>Compare.</b> Press <span class="ui">B</span> to try a variation and <span class="ui">A</span> to go back.
+      <kbd>Ctrl</kbd>+<kbd>Z</kbd> undoes any step.</li>
+  <li><b>Save.</b> Right-click the preset name and choose <span class="ui">Save as ...</span>; pick a user slot and type a name.</li>
+</ol>
+<div class="tip"><b>Tip.</b> Rest the mouse on anything to see what it does. Tooltips can be switched off in
+<span class="ui">View → Show tooltips</span>. The wordmark at the top left opens the About card with a quick guide.</div>
+
+<h2 id="how"><span class="num">4</span>How Atavachron works</h2>
+<div class="flow">
+<svg viewBox="0 0 740 272" xmlns="http://www.w3.org/2000/svg" role="img">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#e8664a"/>
+    </marker>
+    <marker id="grey" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8e8a9a"/>
+    </marker>
+  </defs>
+  <style>
+    .box { fill: #ffffff; stroke: #b9b3c6; stroke-width: 1.2; }
+    .key { fill: #fde9e3; stroke: #e8664a; stroke-width: 1.2; }
+    .t { font-size: 12px; font-weight: 600; fill: #24222c; text-anchor: middle; }
+    .s { font-size: 9.5px; fill: #5d5968; text-anchor: middle; }
+    .n { font-size: 9.5px; fill: #8e8a9a; text-anchor: middle; }
+    .main { stroke: #e8664a; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+    .side { stroke: #8e8a9a; stroke-width: 1.3; fill: none; marker-end: url(#grey); }
+    .dash { stroke: #8e8a9a; stroke-width: 1.2; fill: none; stroke-dasharray: 4 3; marker-end: url(#grey); }
+  </style>
+  <rect x="170" y="56" width="448" height="136" rx="10" fill="#f6f4f9" stroke="#d8d3e2"/>
+  <text x="608" y="185" class="n" style="text-anchor:end">× 8 taps</text>
+
+  <rect x="10" y="104" width="50" height="36" rx="6" class="key"/>
+  <text x="35" y="126" class="t">IN</text>
+  <rect x="78" y="104" width="76" height="36" rx="6" class="box"/>
+  <text x="116" y="126" class="t">Effect</text>
+
+  <rect x="180" y="104" width="74" height="36" rx="6" class="box"/>
+  <text x="217" y="119" class="t">Source</text>
+  <text x="217" y="132" class="s">IN · tap 1–8</text>
+  <rect x="268" y="104" width="78" height="36" rx="6" class="box"/>
+  <text x="307" y="119" class="t">Delay</text>
+  <text x="307" y="132" class="s">Time · Group</text>
+  <rect x="360" y="104" width="60" height="36" rx="6" class="box"/>
+  <text x="390" y="126" class="t">Tap %</text>
+  <rect x="434" y="104" width="78" height="36" rx="6" class="box"/>
+  <text x="473" y="119" class="t">Filters</text>
+  <text x="473" y="132" class="s">Low · High cut</text>
+  <rect x="526" y="104" width="84" height="36" rx="6" class="box"/>
+  <text x="568" y="119" class="t">Pan · Level</text>
+  <text x="568" y="132" class="s">Phase</text>
+
+  <rect x="268" y="158" width="152" height="26" rx="6" class="box"/>
+  <text x="344" y="169" class="t" style="font-size:10.5px">Modulation</text>
+  <text x="344" y="180" class="s">Speed · Depth · Wave · Sync</text>
+  <path d="M307,158 L307,142" class="side"/>
+  <text x="217" y="158" class="n">Input on / off</text>
+
+  <path d="M60,122 L76,122" class="main"/>
+  <path d="M154,122 L178,122" class="main"/>
+  <path d="M254,122 L266,122" class="main"/>
+  <path d="M346,122 L358,122" class="main"/>
+  <path d="M420,122 L432,122" class="main"/>
+  <path d="M512,122 L524,122" class="main"/>
+  <path d="M473,104 L473,84 L307,84 L307,102" class="side"/>
+  <text x="390" y="80" class="n">Feedback</text>
+
+  <path d="M590,104 L590,40 L217,40 L217,102" class="dash"/>
+  <text x="404" y="34" class="n">a tap can feed another tap (Source)</text>
+
+  <circle cx="650" cy="122" r="13" class="key"/>
+  <text x="650" y="127" class="t">Σ</text>
+  <path d="M610,122 L635,122" class="main"/>
+  <text x="658" y="154" class="n" style="text-anchor:start">wet mix</text>
+  <text x="658" y="166" class="n" style="text-anchor:start">of the taps</text>
+
+  <path d="M35,140 L35,236 L178,236" class="side"/>
+  <rect x="180" y="218" width="150" height="36" rx="6" class="box"/>
+  <text x="255" y="233" class="t">Direct · Direct Pan</text>
+  <text x="255" y="246" class="s">dry sound</text>
+  <path d="M330,236 L385,236" class="side"/>
+  <path d="M650,135 L650,200 L400,200 L400,221" class="main"/>
+  <circle cx="400" cy="236" r="13" class="key"/>
+  <text x="400" y="241" class="t">+</text>
+  <path d="M413,236 L438,236" class="main"/>
+  <rect x="440" y="218" width="90" height="36" rx="6" class="box"/>
+  <text x="485" y="233" class="t">Patch Level</text>
+  <text x="485" y="246" class="s">this preset</text>
+  <path d="M530,236 L546,236" class="main"/>
+  <rect x="548" y="218" width="90" height="36" rx="6" class="box"/>
+  <text x="593" y="233" class="t">Output</text>
+  <text x="593" y="246" class="s">all presets</text>
+  <path d="M638,236 L654,236" class="main"/>
+  <rect x="656" y="218" width="54" height="36" rx="6" class="key"/>
+  <text x="683" y="240" class="t">OUT</text>
+</svg>
+</div>
+<p>The input goes through <b>Effect</b>, the level sent into the delay network, to every tap whose source is
+<b>IN</b>. Each tap is a delay line:</p>
+<ul>
+  <li><b>Time</b> is the length of its delay. <b>Tap</b> chooses where the sound is picked up: 100 % is the full time,
+      50 % half of it.</li>
+  <li><b>Feedback</b> sends the tap's output back into its own delay: 0 is one repeat, 10 repeats for ever.</li>
+  <li><b>Low cut</b> and <b>High cut</b> filter the tap inside its feedback loop: the first repeat is filtered, and every further repeat a little more. Both are gentle one-pole filters, 6 dB per octave; <b>Off</b> leaves the tap unfiltered. Chapter 13 shows where they cut.</li>
+  <li><b>Modulation</b> moves the delay time: <b>Speed</b>, <b>Depth</b> and <b>Wave</b> (sine, triangle, saw up,
+      saw down) turn a repeat into chorus or vibrato. With <b>Sync</b> a tap follows another tap's modulation, and its
+      Speed then sets the phase offset (0–10 is 0–360°).</li>
+  <li><b>Phase</b> inverts the tap's polarity. <b>Pan</b> and <b>Level</b> place it in the stereo wet mix.</li>
+  <li><b>Source</b> decides what the tap hears: the input, or the output of another tap. Taps fed from taps form
+      chains (IN → 2 → 3); a tap's <b>arrival</b> is the sum of the times along its chain.</li>
+  <li><b>Input</b> off stops new sound entering the tap: what is already inside keeps repeating, which freezes a
+      phrase when feedback is high.</li>
+  <li><b>Group</b> joins neighbouring taps into one delay memory. The first tap of a group sets time, filters, feedback,
+      source and input for all of them; each member keeps its own tap position, modulation, phase, pan and level. A tap
+      on its own reaches 696 ms; two grouped taps 1430 ms; all eight 5890 ms.</li>
+</ul>
+<p>The wet mix of all taps joins the <b>Direct</b> (dry) sound with its own <b>Direct Pan</b>. <b>Patch Level</b>
+sets the loudness of this preset (−20 to +6 dB), and <b>Output</b> the loudness of all presets together.</p>
+<h3>Tempo and note values</h3>
+<p>Every preset has a <b>Tempo</b> (30–300 BPM). Time, Tap and Speed can be set as note values – 1/4, 1/8 dotted,
+1/16 triplet and 75 others – and then follow the tempo. Switch on <span class="ui">Host sync</span> to follow the
+host's tempo and transport instead; it is a setting of the plug-in, not of a preset.</p>
+
+<h2 id="window"><span class="num">5</span>The window</h2>
+<p>The top row and the mix strip at the bottom are the same in every 1120-wide layout; the middle changes with the
+layout. Here is Modern with the sunset palette:</p>
+<figure>
+  <img src="images/overview.png" alt="The Modern layout with numbered areas">
+</figure>
+<div class="legend">
+  <p><span class="badge">1</span> <b>Wordmark</b> – opens About: version, a quick guide to the controls and the Support button.</p>
+  <p><span class="badge">2</span> <b>Preset</b> – <span class="ui">‹ ›</span> load the previous and next preset; the name opens the browser; <b>*</b> marks unsaved edits; right-click for Save, Save as, Rename, Revert and Empty.</p>
+  <p><span class="badge">3</span> <b>A / B / A→B</b> – two sounds to compare, and a copy from the side you hear to the other. Right-click for copy and swap.</p>
+  <p><span class="badge">4</span> <b>Undo / Redo</b> – one step back or forward. Right-click for the history.</p>
+  <p><span class="badge">5</span> <b>Mix Lock</b> – keep the mix, tempo or sync when you change presets; Send mode for FX channels.</p>
+  <p><span class="badge">6</span> <b>Output</b> – the plug-in's output across all presets, −20 to +6 dB. Drag or turn the wheel; double-click for 0 dB.</p>
+  <p><span class="badge">7</span> <b>Macros</b> – opens the panel with macros, Expression, routing, patterns, randomize, morph and demos.</p>
+  <p><span class="badge">8</span> <b>View</b> – layouts, tooltips, Modern's palette and animation, About. Double-click the button to return to the layout used before.</p>
+  <p><span class="badge">9</span> <b>Arrival map</b> – every tap at its pan and arrival time (chapter 7).</p>
+  <p><span class="badge">10</span> <b>Tap inspector</b> – the selected tap: number buttons 1–8, Solo, On, Time, Tap, Feedback, Level, Pan and the Filters, Modulation and Routing pages.</p>
+  <p><span class="badge">11</span> <b>Mix strip</b> – Effect, Direct, Direct Pan, Patch Level and Tempo of the preset.</p>
+  <p><span class="badge">12</span> <b>Host sync</b> – follow the host's tempo and transport.</p>
+  <p><span class="badge">13</span> <b>Meters</b> – input and output, left and right, in dBFS.</p>
+</div>
+<p>The small grip in the bottom right corner resizes the window.</p>
+
+<h2 id="editing"><span class="num">6</span>Editing values</h2>
+<h3>With the mouse</h3>
+<ul>
+  <li><b>Drag</b> a value in any direction: right or up increases, left or down decreases, whichever way you move.
+      Hold <kbd>Shift</kbd> for fine steps. Each drag is one undo step.</li>
+  <li><b>Turn the wheel</b> over a value for steps; <kbd>Shift</kbd> makes them fine.</li>
+  <li><b>Click</b> a value to type it (below).</li>
+  <li><b>Double-click</b> a value to restore the saved one. On Time, Tap and Speed in the grid layouts a double-click
+      opens the note list instead.</li>
+  <li><b>Right-click</b> a parameter to assign it to one of the eight host controls, release it, see the saved value
+      or choose <span class="ui">Enter value...</span>.</li>
+  <li>Switches such as Input and Phase change with a single click.</li>
+</ul>
+<h3>Typing a value</h3>
+<p>Click a number, or <kbd>Ctrl</kbd>+click, and type. <kbd>Enter</kbd> applies, <kbd>Esc</kbd> cancels and
+<kbd>Tab</kbd> moves to the next value. A value out of range is refused and the field stays open.</p>
+<div class="pair narrow-first">
+  <figure><img src="images/numeric.png" alt="Typing a time into the inspector"><figcaption>Typing 123.45 ms into Time.</figcaption></figure>
+  <div>
+    <table>
+      <thead><tr><th>Type</th><th>Means</th></tr></thead>
+      <tbody>
+        <tr><td>123.45 · 123,45</td><td>a number; point or comma</td></tr>
+        <tr><td>250ms · 40%</td><td>the unit may be typed</td></tr>
+        <tr><td>L3.5 · R2 · C</td><td>pan left, right, centre</td></tr>
+        <tr><td>off</td><td>a filter off</td></tr>
+        <tr><td>1/8 · 1/4</td><td>a note value (Time, Tap, Speed)</td></tr>
+        <tr><td>1/8T · 1/8 trip</td><td>triplet</td></tr>
+        <tr><td>1/8D · 1/8.</td><td>dotted</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+<h3>Note values</h3>
+<p>Double-click Time, Tap or Speed in Expert Wide, Expert Compact or Matrix to open the note list. It shows every
+note value with its length at the current tempo; click one to use it, or <span class="ui">time ms</span> at the top to
+return to a plain number. A value set as a note is dragged and wheeled from note to note.</p>
+<figure class="w80"><img src="images/notes.png" alt="The note list"><figcaption>The note list for tap 5's time, at 120 BPM.</figcaption></figure>
+<h3>Solo</h3>
+<p>Every tap has a Solo button (<span class="ui">S</span> in the grids, <span class="ui">Solo</span> in Modern's inspector
+and Vintage). Solo plays that tap alone; <kbd>Shift</kbd>+click adds or removes more taps. <span class="ui">Clear Solo</span>
+or <kbd>Esc</kbd> returns to the full mix. Solo is for listening only: it is not saved in the preset.</p>
+<figure><img src="images/solo.png" alt="Solo in Modern"><figcaption>Tap 3 soloed in Modern; Clear Solo appears above the map.</figcaption></figure>
+<h3>Window size and preferences</h3>
+<p>Drag the grip in the bottom right corner to resize the window, double-click it for 100 %, or right-click it for
+75 % to 200 %. Each layout keeps its own size. Layout, palette, tooltips, animation and sizes are saved with your project.</p>
+
+<h2 id="modern"><span class="num">7</span>Modern and the arrival map</h2>
+<p>Modern pairs a map of the whole sound with an inspector for one tap. It is the friendliest place to shape a preset.</p>
+<figure><img src="images/modern-sunset.png" alt="Modern, sunset palette"><figcaption>Modern with the sunset palette.</figcaption></figure>
+<h3>Reading the map</h3>
+<ul>
+  <li>Each circle is a tap that is on. Horizontally it sits at its <b>pan</b> (L10 to R10), vertically at its
+      <b>arrival</b>: how long after the input you hear it. The time scale is logarithmic; <span class="ui">Fit</span>
+      stretches it for short delays without changing the sound.</li>
+  <li>Lines show where each tap takes its sound from; the arrows point the way the signal goes. The selected tap's route
+      is highlighted, and below the map you read its source chain, the time it adds, its arrival and its pan.</li>
+  <li>Taps that are off are listed under the map. Double-click one to switch it on.</li>
+</ul>
+<h3>Working on the map</h3>
+<ul>
+  <li><b>Click</b> a circle to inspect the tap. <b>Drag</b> it to move it in pan and time.</li>
+  <li><b><kbd>Shift</kbd>+drag</b> a circle onto another circle or onto <span class="ui">IN</span> to make that its source.
+      Or press <span class="ui">Connect</span> and click the new source; <kbd>Esc</kbd> cancels.</li>
+  <li><b>Double-click</b> a circle to switch the tap off. <b>Right-click</b> for its routing menu: on/off and which source it listens to.</li>
+</ul>
+<h3>Taps on the same spot</h3>
+<p>Taps with the same pan and time are drawn as one circle with all their numbers, and taps a hair apart overlap.
+Rest the mouse on them for a moment and they open: each gets its own circle, moved away in the direction in which it
+differs, with a dotted line back to its true position. Click to pick one, double-click to switch it, drag to move its
+true position. The group closes when the mouse leaves.</p>
+<div class="pair">
+  <figure><img src="images/map-stack.png" alt="A stack of taps"><figcaption>Taps 5 and 6 at one point.</figcaption></figure>
+  <figure><img src="images/map-bloom.png" alt="The stack opened"><figcaption>The same pair opened under the mouse.</figcaption></figure>
+</div>
+<h3>The inspector</h3>
+<p>The number buttons 1–8 select a tap; double-click one to switch the tap on or off. <span class="ui">Solo</span> and the
+<span class="ui">On</span> switch sit beside the tap's name. Below are Time and Tap, the Feedback, Level and Pan sliders
+and three pages: <span class="ui">Filters</span> (Low cut, High cut), <span class="ui">Modulation</span> (Speed, Depth,
+Wave, Sync) and <span class="ui">Routing</span> (Source, Group, Input, Phase).</p>
+<h3>Palettes and animation</h3>
+<p>The View menu lists Modern's three palettes – <b>Mint</b>, <b>Sunset</b> and <b>Atavachron</b> – and marks the one in use.
+<span class="ui">Animate signal flow</span> sends light pulses along the active routes while sound is playing; its
+<span class="ui">Speed</span> and <span class="ui">Brightness</span> sliders are in the same menu (double-click a slider
+for its default). The animation is only a picture: it never changes the sound.</p>
+<div class="pair menu-pair">
+  <figure><img src="images/view-menu.png" alt="The View menu in Modern"><figcaption>View in Modern: layouts, tooltips, palette, animation, About.</figcaption></figure>
+  <figure><img src="images/modern-atavachron.png" alt="The Atavachron palette"><figcaption>The Atavachron palette: slate and silver planes with a single red.</figcaption></figure>
+</div>
+
+<h2 id="layouts"><span class="num">8</span>The other layouts</h2>
+<p>Choose a layout in <span class="ui">View</span>. All five edit the same sound; switching never changes it, and the
+selected tap, Solo and A/B stay as they are.</p>
+<h3>Expert Wide</h3>
+<p>Every parameter of every tap at once. The map runs across the top, with the selected tap's chain, arrival, pan,
+feedback and level beside it and the meters at the right. Below is the <b>tap matrix</b>: one column per tap, one row
+per parameter. Click a column's head to select the tap, double-click it to switch the tap on or off, and use
+<span class="ui">S</span> for Solo.</p>
+<figure><img src="images/expert-wide.png" alt="Expert Wide"><figcaption>Expert Wide: map, tap matrix and mix strip.</figcaption></figure>
+<h3>Expert Compact</h3>
+<p>The original compact editor, 628 × 608 pixels, written the way the hardware display writes values: LCF and HCF for the
+filters, oFF, nor and rEu. The <span class="ui">Edit</span> menu holds A/B, copy, swap, undo, redo and Mix Lock;
+<span class="ui">Level</span> is the output; <span class="ui">View</span> is at the right as in every layout.</p>
+<figure class="third"><img src="images/expert-compact.png" alt="Expert Compact"><figcaption>Expert Compact.</figcaption></figure>
+<h3>Matrix</h3>
+<p>A light layout that compares all eight taps, grouped as <b>Taps</b> (Time, Tap, Level, Pan, Feedback), <b>Tone</b>
+(Low cut, High cut), <b>Mod</b> (Speed, Depth, Wave, Sync, Phase) and <b>Link</b> (Connect, Group, Input). A tap that is
+on has its number filled; a tap that is off is an outline, its column grey and hatched. A filter that is off shows an
+<span class="ui">Off</span> chip.</p>
+<figure><img src="images/matrix.png" alt="Matrix"><figcaption>Matrix, tap 3 selected.</figcaption></figure>
+<figure><img src="images/matrix-off.png" alt="Matrix with taps off"><figcaption>Taps 5–8 off, and the low cut of taps 3 and 4 off.</figcaption></figure>
+<h3>Vintage</h3>
+<p>A pedal: a display with the preset, Expression target, modulation wave, tempo and meters; tap buttons
+<span class="ui">01–08</span> with <span class="ui">ON</span> and <span class="ui">SOLO</span>; knobs for the selected tap
+and the mix. <span class="ui">Play</span> shows Time, Feedback, Speed, Depth, Pan and Level; <span class="ui">Edit</span>
+shows Tap, Low cut, High cut, Wave, Sync, Phase, Source, Group and Input. Two footswitches: <span class="ui">TAP TEMPO</span>
+(tap twice, 30–300 BPM; its LED flashes on the beat) and <span class="ui">ACTIVE</span> (bypass; it also clears Solo). With Host sync on the
+LED follows the host's tempo.</p>
+<div class="pair">
+  <figure><img src="images/vintage-play.png" alt="Vintage, Play"><figcaption>Vintage, Play page.</figcaption></figure>
+  <figure><img src="images/vintage-edit.png" alt="Vintage, Edit"><figcaption>Vintage, Edit page.</figcaption></figure>
+</div>
+
+<h2 id="presets"><span class="num">9</span>Presets</h2>
+<p>Atavachron holds <b>90 Legacy</b> factory presets, <b>12 Demos</b> – the Afterhours performances – and <b>90 user
+slots</b>. The user bank is shared by every instance on the computer; a project also keeps the sound it uses, so it
+opens the same on another machine.</p>
+<h3>The browser</h3>
+<p>Click the preset name to open it, or press <kbd>Ctrl</kbd>+<kbd>F</kbd> to start searching.</p>
+<div class="pair wide-first">
+  <figure><img src="images/browser.png" alt="The preset browser"><figcaption>Searching "Chor" among the Legacy chorus presets.</figcaption></figure>
+  <div>
+    <ul>
+      <li><b>Search</b> by name or number; <kbd>Enter</kbd> loads the match, <kbd>Esc</kbd> closes.</li>
+      <li><b>Banks</b>: All, Factory, Legacy, User. <b>Types</b>: Delay, Chorus, Reverb, Mod, Rhythm, Other.</li>
+      <li><b>★</b> marks a favourite without loading it; the star filter shows favourites only.</li>
+      <li><span class="ui">Reset</span> clears the search and filters; favourites stay.</li>
+      <li>The buttons along the top: <span class="ui">Save</span>, <span class="ui">Save as ...</span>,
+          <span class="ui">Rename ...</span>, <span class="ui">Revert</span>, <span class="ui">Empty ...</span>.</li>
+      <li><kbd>↑</kbd> <kbd>↓</kbd>, <kbd>PgUp</kbd> <kbd>PgDn</kbd>, <kbd>Home</kbd> <kbd>End</kbd> move through the list.</li>
+    </ul>
+  </div>
+</div>
+<h3>Edits, switching and saving</h3>
+<ul>
+  <li>An asterisk <b>*</b> before the name means the preset has edits that are not saved.</li>
+  <li>Loading a preset always loads its saved version, also when you come back to one you edited – as in most modern
+      plug-ins. Nothing is lost: <kbd>Ctrl</kbd>+<kbd>Z</kbd> brings your edits back. Choosing the current preset again
+      reloads it.</li>
+  <li><b>Save</b> writes a user preset back to its slot. Factory presets are never overwritten: saving one asks for a
+      user slot, as <b>Save as</b> always does.</li>
+  <li><b>Revert</b> discards the edits; <b>Empty</b> deletes a user preset from its slot (after asking).</li>
+</ul>
+<p>The bank lives in <code>%APPDATA%\Arcane Harmonics\Atavachron\user.bank</code>, the favourites beside it. Copy these
+files to back up your presets or move them to another computer.</p>
+
+<h2 id="compare"><span class="num">10</span>Compare, history and Mix Lock</h2>
+<h3>A/B compare</h3>
+<p><span class="ui">A</span> and <span class="ui">B</span> hold two complete sounds. The first press of B starts it as a
+copy of what you hear; then each side keeps its own edits. <span class="ui">A→B</span> copies the side you hear to the
+other (it reads <span class="ui">B→A</span> when you are on B). Right-click A, B or the copy button to swap the sides.
+Output stays as it is when you switch sides.</p>
+<h3>Undo and redo</h3>
+<p><kbd>Ctrl</kbd>+<kbd>Z</kbd> undoes, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> redoes; the two arrow buttons do the
+same. Right-click either button for the list of recent steps and jump several at once. Edits, preset changes, compare,
+Mix Lock, patterns, randomize and morph are all steps.</p>
+<div class="pair">
+  <figure><img src="images/history.png" alt="The undo history"><figcaption>Right-click Undo: the recent steps.</figcaption></figure>
+  <figure><img src="images/mix-lock.png" alt="The Mix Lock menu"><figcaption>The Mix Lock menu with Effect and Direct held.</figcaption></figure>
+</div>
+<h3>Mix Lock</h3>
+<p>Normally each preset brings its own mix. Mix Lock keeps chosen settings while you browse:</p>
+<table>
+  <thead><tr><th>Item</th><th>Effect</th></tr></thead>
+  <tbody>
+    <tr><td>Off / follow preset</td><td>every preset brings its own mix</td></tr>
+    <tr><td>Mix Lock / Effect + Direct</td><td>keeps your balance of effect and dry sound</td></tr>
+    <tr><td>Send mode / Direct = 0</td><td>no dry sound – for FX and send channels</td></tr>
+    <tr><td>Hold Effect, Direct, Direct Pan, Patch Level</td><td>keep any of these one by one</td></tr>
+    <tr><td>Hold Tempo, Hold Host Sync</td><td>keep the tempo or the sync setting across presets</td></tr>
+  </tbody>
+</table>
+<p>Held values are not written into presets. The button lights while anything is held.</p>
+
+<h2 id="panel"><span class="num">11</span>The Macros panel</h2>
+<p><span class="ui">Macros</span> opens a panel with five pages: <span class="ui">Macros</span>, <span class="ui">Patterns</span>,
+<span class="ui">Randomize</span>, <span class="ui">Morph</span> and <span class="ui">Demos</span>. <span class="ui">Routing</span>
+switches the Macros page to the host controls' assignments. <span class="ui">×</span> or <kbd>Esc</kbd> closes the panel.</p>
+<h3>Macros</h3>
+<figure class="panel"><img src="images/panel-macros.png" alt="The Macros page"><figcaption>Eight macros with musical names; C2 is moved by Expression (EXP).</figcaption></figure>
+<p>Eight musical controls, <b>C1-C8</b>: Space, Delay Time (Reverb Time or Offbeats in some presets), Modulation,
+Spread, Feedback, Brightness, Rate and Balance. What each one moves follows the preset. At 50 % the preset sounds exactly
+as saved.</p>
+<ul>
+  <li>Drag a card's bar, or click its value to type it.</li>
+  <li><span class="ui">Center</span> returns every macro to 50 % – the saved sound. Manual assignments are not touched.</li>
+  <li>A control that is free shows <span class="ui">+ Map</span>: click the card to make it a macro, or press
+      <span class="ui">Auto map</span> to fill all free controls at once. Right-click a card to unmap it.</li>
+  <li>The macros are the host parameters Control 1–8, named after what they do.</li>
+</ul>
+<h3>Expression</h3>
+<p>The strip at the top of the Macros page is the host's <b>Expression</b> parameter – a pedal you can play or automate.
+25 Legacy presets have their own Expression recipe (Tape Speed, Reverb Time, Tempo and others); in any other preset,
+click the <span class="ui">EXP</span> tag of the macros Expression should move. At 50 % – double-click the strip – every
+preset sounds as saved.</p>
+<figure class="panel"><img src="images/panel-expression.png" alt="Expression tags"><figcaption>A preset without a recipe: Feedback (C5) tagged for Expression; the other controls are free.</figcaption></figure>
+<h3>Routing</h3>
+<p>The Routing view shows the eight host controls the way the original hardware assigns them: each can move any one
+parameter of a tap or of the mix, between a lower and an upper limit. Right-click a parameter anywhere in the editor and
+choose <span class="ui">Control 1–8</span> to assign it; drag the limits of a row, double-click a limit for the full
+range, and right-click a row for its options.</p>
+<h3>Patterns</h3>
+<figure class="panel"><img src="images/panel-patterns.png" alt="The Patterns page"><figcaption>Rhythmic, Mid, 100 %: the preview shows pan, time and note values.</figcaption></figure>
+<p>Generates the placement of all eight taps: <b>Ping Pong</b>, <b>Stereo Spread</b>, <b>Rhythmic</b>, <b>Golden Ratio</b>,
+<b>Cluster</b> or <b>Reverse Spread</b>, in a <b>Short</b>, <b>Mid</b> or <b>Long</b> size and a stereo width of 50, 75 or
+100 %. The preview shows each tap's pan and time at the current tempo. <span class="ui">Apply</span> replaces all eight
+paths with parallel taps fed from the input; the mix and the controls stay as they are, and undo restores the old sound.</p>
+<h3>Randomize</h3>
+<figure class="panel"><img src="images/panel-randomize.png" alt="The Randomize page"><figcaption>Musical intensity; the values of tap 1 are locked.</figcaption></figure>
+<p>Random changes within musical ranges. Choose <b>Subtle</b>, <b>Musical</b> or <b>Bold</b>, lock what must stay and press
+<span class="ui">Randomize</span>. Click a value to lock it, a row's name to lock the row, a tap's number to lock the
+column; <span class="ui">Lock all</span> and <span class="ui">Unlock all</span> do everything at once. Dim values stay
+fixed by design. The mix and the routing never change.</p>
+<h3>Morph</h3>
+<figure class="panel"><img src="images/panel-morph.png" alt="The Morph page"><figcaption>Morph halfway between two captured sounds.</figcaption></figure>
+<p>A smooth move between two sounds. <span class="ui">Capture A</span> and <span class="ui">Capture B</span> take the sound you
+hear for each end, or <span class="ui">Use A/B</span> takes both compare snapshots. Drag the bar to blend, or press
+<span class="ui">‹ To A</span> / <span class="ui">To B ›</span> to sweep in 0.5, 2 or 8 seconds; <span class="ui">Stop</span>
+halts a sweep. Switches and routing cannot blend, so they change <b>at start</b>, at the <b>midpoint</b> or <b>at end</b> -
+you choose. Morph edits the current preset only, and undo restores it. <span class="ui">Clear</span> forgets both ends.</p>
+<h3>Demos</h3>
+<figure class="panel"><img src="images/panel-demos.png" alt="The Demos page"><figcaption>Afterhours: twelve performances with two morph scenes each.</figcaption></figure>
+<p><b>Afterhours</b> is a set of 12 performances with 24 morph scenes. Click a card to load the sound with both Morph
+ends ready, read the playing hint below the cards, then press <span class="ui">Open Morph</span> and sweep to B while you
+play. Undo returns to the previous sound; your saved presets are never overwritten.</p>
+
+<h2 id="host"><span class="num">12</span>Automation in the host</h2>
+<table>
+  <thead><tr><th>Parameter</th><th>What it is</th></tr></thead>
+  <tbody>
+    <tr><td>Patch</td><td>the preset: the factory presets, then the 90 user slots</td></tr>
+    <tr><td>Bypass</td><td>the host's bypass</td></tr>
+    <tr><td>Level</td><td>Output, −20 to +6 dB in steps of 0.5 dB</td></tr>
+    <tr><td>Control 1–8</td><td>the macros or the assigned parameters; each one's name says what it moves</td></tr>
+    <tr><td>Expression</td><td>the pedal; at 50 % the preset sounds as saved</td></tr>
+  </tbody>
+</table>
+<p>The names of Control 1–8 follow their assignments, so the host's automation lanes read "Control 1: Space" or
+"Control 3: B2 Feedback". Values typed into the host's own fields for these controls are understood as well.</p>
+
+<h2 id="reference" class="keep"><span class="num">13</span>Parameter reference</h2>
+<h3>Each tap</h3>
+<table>
+  <thead><tr><th>Parameter</th><th>Range</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>On</td><td>on / off</td><td>double-click the tap's number or circle</td></tr>
+    <tr><td>Time</td><td>0.02–696 ms</td><td>up to 5890 ms in a group of eight; or a note value</td></tr>
+    <tr><td>Tap</td><td>0–100 %</td><td>where the sound is picked up from the delay; or a note value</td></tr>
+    <tr><td>Feedback</td><td>0–10</td><td>10 repeats for ever</td></tr>
+    <tr><td>Level</td><td>0–10</td><td>10 is as loud as the dry sound</td></tr>
+    <tr><td>Pan</td><td>L10 – C – R10</td><td></td></tr>
+    <tr><td>Low cut, High cut</td><td>Off, 0.1–10</td><td>one-pole filters in the feedback loop; see the chart below</td></tr>
+    <tr><td>Speed</td><td>0–10</td><td>modulation rate, or a note value; with Sync: the phase, 0–360°</td></tr>
+    <tr><td>Depth</td><td>0–10</td><td>how far modulation moves the time</td></tr>
+    <tr><td>Wave</td><td>Sine, Triangle, Saw up, Saw down</td><td></td></tr>
+    <tr><td>Sync</td><td>off, tap 1–8</td><td>follow another tap's modulation</td></tr>
+    <tr><td>Phase</td><td>Normal, Inverted</td><td>polarity</td></tr>
+    <tr><td>Source (Connect)</td><td>IN, tap 1–8</td><td>what the tap hears</td></tr>
+    <tr><td>Group</td><td>this tap to tap 8</td><td>neighbouring taps share one delay</td></tr>
+    <tr><td>Input</td><td>On, Off</td><td>off: the contents keep repeating</td></tr>
+  </tbody>
+</table>
+<h3>Low cut and High cut in hertz</h3>
+<figure><img src="images/filters-en.svg" alt="Cutoff frequencies and responses of Low cut and High cut"><figcaption>Left: the −3 dB point of each filter against its value. Right: the responses for values 1, 5 and 10 as you hear them, and the shelf of High cut on its own (dotted).</figcaption></figure>
+<p>Both scales are logarithmic and meet at 1 kHz at 10. <b>Low cut</b> rises from 20 Hz just above Off: <span class="formula">f = 20 · 50<sup>v/10</sup> Hz</span>, so 2 is 44 Hz, 5 is 141 Hz and 8 is 457 Hz. <b>High cut</b> falls from 20 kHz: <span class="formula">f = 20 000 · 0.05<sup>v/10</sup> Hz</span>.</p>
+<p>Each of these frequencies is a <b>−3 dB point</b>: there the filter has already taken away half of the power, and
+beyond it the level falls by 6 dB per octave. The sound does not stop at the cutoff – a High cut at 1 kHz still passes
+2 kHz at about −7 dB.</p>
+<div class="note"><b>High cut sounds darker than its scale.</b> Two details are copied from the original hardware. At
+low values, where it sits high, the filter's −3 dB point lies below the scale: 13.3 kHz instead of 19.4 kHz at 0.1. And switching High
+cut on, at any value, adds a fixed shelf that takes up to 3 dB off the top: −1.8 dB at 5 kHz, −2.5 dB at 8 kHz,
+−3 dB at 20 kHz. Together they put the −3 dB point of what you hear at 7.2 kHz at 0.1, 5.4 kHz at 2, 3.2 kHz at 5 and
+about 1 kHz at 10. Low cut follows its scale. Both filters stand at these frequencies at any sample rate.</div>
+<h3>Each preset, and the plug-in</h3>
+<table>
+  <thead><tr><th>Parameter</th><th>Range</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>Effect</td><td>0–10</td><td>the level sent into the taps that listen to IN</td></tr>
+    <tr><td>Direct</td><td>0–10</td><td>the dry sound</td></tr>
+    <tr><td>Direct Pan</td><td>L10 – C – R10</td><td></td></tr>
+    <tr><td>Patch Level</td><td>−20 to +6 dB</td><td>this preset's loudness, steps of 0.5 dB</td></tr>
+    <tr><td>Tempo</td><td>30–300 BPM</td><td>for note values; tap it in Vintage</td></tr>
+    <tr><td>Output</td><td>−20 to +6 dB</td><td>all presets; the host's Level parameter</td></tr>
+    <tr><td>Host sync</td><td>on / off</td><td>the plug-in's setting, not the preset's</td></tr>
+  </tbody>
+</table>
+
+<h2 id="keys"><span class="num">14</span>Keyboard and mouse</h2>
+<p>The host passes keys to the plug-in when its window has focus. Some hosts keep certain keys for themselves.</p>
+<table>
+  <thead><tr><th>Key or gesture</th><th>Does</th></tr></thead>
+  <tbody>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd></td><td>undo</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></td><td>redo</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td><td>search the presets</td></tr>
+    <tr><td><kbd>↑</kbd> <kbd>↓</kbd></td><td>previous or next preset (in the list when it is open)</td></tr>
+    <tr><td><kbd>PgUp</kbd> <kbd>PgDn</kbd></td><td>a page of presets up or down</td></tr>
+    <tr><td><kbd>Home</kbd> <kbd>End</kbd></td><td>first or last preset</td></tr>
+    <tr><td><kbd>Enter</kbd></td><td>apply a typed value; close the preset list</td></tr>
+    <tr><td><kbd>Tab</kbd></td><td>apply and type the next value</td></tr>
+    <tr><td><kbd>Esc</kbd></td><td>cancel typing, close a menu, the panel or About, then clear Solo; stop a morph sweep</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd></td><td>select all while typing</td></tr>
+    <tr><td>Drag</td><td>change a value; right or up increases; <kbd>Shift</kbd> for fine steps</td></tr>
+    <tr><td>Wheel</td><td>step a value; <kbd>Shift</kbd> for fine steps; scroll the preset list</td></tr>
+    <tr><td>Click a value</td><td>type it</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+click</td><td>type a value</td></tr>
+    <tr><td>Double-click</td><td>the saved value; on a tap's number or circle: on / off; on Time, Tap, Speed in the grids: note list</td></tr>
+    <tr><td>Right-click</td><td>host control assignment, routing, copy and swap, history, preset actions, window sizes</td></tr>
+    <tr><td><kbd>Shift</kbd>+drag a circle</td><td>connect it to a new source</td></tr>
+    <tr><td><kbd>Shift</kbd>+click Solo</td><td>add or remove a tap from Solo</td></tr>
+  </tbody>
+</table>
+
+<h2 id="faq"><span class="num">15</span>Questions and answers</h2>
+<h4>Atavachron does not appear in my host.</h4>
+<p>Check that the folder is <code>C:\Program Files\Common Files\VST3\Atavachron.vst3</code> and contains
+<code>Contents\x86_64-win\Atavachron.vst3</code>; rescan plug-ins in the host. Atavachron is 64-bit only.</p>
+<h4>My preset changed back after I switched presets.</h4>
+<p>Loading a preset loads its saved version. Press <kbd>Ctrl</kbd>+<kbd>Z</kbd> to get your edits back, then save them
+with <span class="ui">Save as ...</span>.</p>
+<h4>The sound is doubled on my FX channel.</h4>
+<p>Choose <span class="ui">Mix Lock → Send mode</span>: Direct is held at 0, so only the effect reaches the channel.</p>
+<h4>Why does a tap not move when I change its time?</h4>
+<p>Taps in a group share the first tap's time, filters, feedback, source and input. Edit the first tap of the group,
+or take the tap out of the group in Routing.</p>
+<h4>Does Atavachron add latency or need a particular sample rate?</h4>
+<p>No. It has zero latency and runs at any sample rate.</p>
+<h4>Is there a Mac version?</h4>
+<p>Not yet. Atavachron is Windows only for now.</p>
+<h4>The window does not fit my screen.</h4>
+<p>Right-click the grip in the bottom right corner and choose a smaller size, or try Expert Compact.</p>
+
+<h2 id="support" class="keep"><span class="num">16</span>Support and license</h2>
+<div class="pair support">
+  <div>
+<p>Atavachron is free. If it is useful to you, you can support its development at
+<b>https://boosty.to/a_nee/donate</b> – the About card has a button and a QR code for the same page.</p>
+
+<p>Free to use under the terms in <code>LICENSE.txt</code>. Third-party notices are in
+<code>THIRD-PARTY-NOTICES.txt</code>. VST is a registered trademark of Steinberg Media Technologies GmbH.</p>
+  </div>
+  <figure><img src="images/about.png" alt="The About card"><figcaption>About: version, quick guide and support.</figcaption></figure>
+</div>
+
+</body>
+</html>

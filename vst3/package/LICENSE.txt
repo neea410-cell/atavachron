@@ -1,0 +1,15 @@
+Atavachron - License
+Copyright (c) 2026 Arcane Harmonics. All rights reserved.
+
+Atavachron is freeware. You may download, install and use it free of charge, for personal
+and commercial music production. The music you make with it is entirely yours.
+
+You may share the original, unmodified download archive free of charge. You may not sell
+Atavachron, include it in a paid bundle or distribute modified copies of it.
+
+ATAVACHRON IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
+BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY ARISING FROM, OUT OF OR IN CONNECTION WITH ATAVACHRON OR ITS USE.
+
+Third-party components and their licenses: THIRD-PARTY-NOTICES.txt.

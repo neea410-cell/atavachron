@@ -1,0 +1,14589 @@
+// Atavachron - 8-line stereo delay, VST3: the original UD-Stomp in a DAW - the firmware's engine and pedal, without the
+// board around them - to try the algorithms by ear without the hardware. Windows, 64 bit.
+//
+//   What plays      host::PedalOnBoard (host\pedal_on_board.h) without its board: the firmware's own ud::Pedal in
+//                   its Live mode - the dry sound through the engine at the patch's DIRECT LEVEL and PAN, as in the
+//                   original - and what the engine computes is what comes out: no analogue dry path, no converters'
+//                   delay, no relays, no ceiling of a DAC (decision of 2026-12-15: the plug-in emulates the
+//                   UD-Stomp, not this board). Switched on and played at once, the plug-in gives sample for sample
+//                   what "ud_host render <patch> --board none" makes of the same recording. (Switched on is: made
+//                   active by the host. That is the pedal's power coming on, and its modulation runs from then - so
+//                   in a project the same bars do not sound the same twice, as they would not through the pedal.)
+//   Parameters      "Patch": the 90 places of the pedal's list (pedal_patches.h), Yamaha's patches in Yamaha's
+//                   order, then the user's 90, U1 .. U90 (a bank of their own, shared by every project). "Level": the output, -20..+6 dB in steps of 0.5 - the pedal's LEVEL, on the same scale,
+//                   while the effect is on. "Bypass", the host's: the pedal's effect off, as footswitch 1 switches
+//                   it - the input passes as it came. "Control 1" .. "Control 8": the original's assignable
+//                   controllers - each can be given one parameter of the patch in the window (ChowMatrix's
+//                   "Assign"), and moves it as the firmware's MoveControl does. All can be automated; all are what
+//                   a project keeps - with every patch the window has changed.
+//   The window      along its top the patch - its list drops down, small arrows step to the one before and
+//                   after -, the level and the button of the controls' panel; the parameters of the eight bands as
+//                   on the original's panel; CONNECT as a graph. A star marks unsaved edits. Selecting a preset
+//                   loads the saved sound. Undo/Redo, A/B and project recall restore the sound including edits.
+//                   Save or Save As writes a user preset, shared with other projects.
+//
+// Stereo in, stereo out, 32-bit floats, any sample rate (the pedal itself runs at 48 kHz; at another rate the
+// engine keeps its times and its filters' frequencies). No latency: nothing in it is late.
+//
+// How it is made. VST3 is a set of interfaces in the manner of COM; they are implemented here against Steinberg's
+// C header (reference\vst3_c_api\vst3_c_api.h, one file) and not with the C++ SDK: nothing to build
+// first, no VSTGUI, the window is plain Win32. One object is component, processor and controller at once (a
+// "single component effect").
+//
+// Threads. The host's audio thread calls process(); everything else comes from its user-interface thread. The
+// pedal is touched by the audio thread alone - and by setActive(), while that thread stands still. What the two
+// threads tell each other are single numbers in std::atomic - the patch that is wanted, the controls' positions, the
+// pedal's state for the window to draw - and, under a latch the audio thread only ever tries (Latch), the patches
+// the window has changed one way and what the pedal plays the other. Nothing in process() waits or takes memory.
+//
+// Built by build.ps1 with the zig toolchain in toolchain\. vst3_check.cpp loads the result the way a host
+// does and checks it.
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <initializer_list>
+#include <new>
+#include <string>
+#include <vector>
+
+// The firmware's headers come first: windows.h turns words they use as names (far, small, IN, OUT) into macros.
+#include "../host/pedal_on_board.h"
+#include "graph_spread.h"
+
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-const-variable"
+#pragma clang diagnostic ignored "-Wconstant-conversion"
+#endif
+#include "../reference/vst3_c_api/vst3_c_api.h"
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef UNICODE
+#define UNICODE
+#endif
+#include <windows.h>
+#include <d2d1.h>
+#include <dwrite.h>
+#include <xmmintrin.h>
+
+namespace {
+
+/// A colour as the canvas takes it: 0xRRGGBB (not Win32's COLORREF, which keeps blue in the high byte).
+constexpr unsigned Rgb(int r, int g, int b) {
+    return static_cast<unsigned>(r) << 16 | static_cast<unsigned>(g) << 8 | static_cast<unsigned>(b);
+}
+
+/// Milliseconds on a steady clock: tips, meters' release, animation. Portable, unlike GetTickCount64.
+inline std::uint64_t NowMs() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+// ---- what the plug-in is called ---------------------------------------------------------------------------------------
+
+constexpr char kPluginName[] = "Atavachron";
+constexpr char kVendor[] = "Arcane Harmonics";
+// Where the plug-in can be supported (About, the factory's URL), and the same as a QR code: version 3-M, 29 modules
+// square, a row a word, the first module the lowest bit. It reads "https://boosty.to/a_nee/donate?qr=true".
+constexpr char kSupportUrl[] = "https://boosty.to/a_nee/donate";
+constexpr wchar_t kSupportLink[] = L"https://boosty.to/a_nee/donate";
+constexpr int kSupportCodeSize = 29;
+constexpr std::uint32_t kSupportCode[kSupportCodeSize] = {
+    0x1FC5A57Fu,
+    0x10483E41u,
+    0x1757565Du,
+    0x1740E15Du,
+    0x1747E95Du,
+    0x105A2541u,
+    0x1FD5557Fu,
+    0x001ED700u,
+    0x13F36BD1u,
+    0x1FE5D69Fu,
+    0x1156F2EEu,
+    0x1AFAA1A6u,
+    0x08A3A0EAu,
+    0x1FEEE307u,
+    0x173581DDu,
+    0x1947592Du,
+    0x081B7172u,
+    0x1BC795B9u,
+    0x1514FE50u,
+    0x193BB304u,
+    0x13F32F6Bu,
+    0x111DEB00u,
+    0x175A8B7Fu,
+    0x09165241u,
+    0x0BFBEF5Du,
+    0x1020A85Du,
+    0x1E1EEE5Du,
+    0x1BD29841u,
+    0x0B123D7Fu,
+};
+// Public releases start at 0.1.0. Keep the VST class ID and state schema independent.
+constexpr char kVersion[] = "0.4.4";
+// Historical development numbers before the public baseline:
+                                           // 0.1.0: the first, without the bypass; 0.2.0: 100 places, the board's model;
+                                           // 0.3.0: the original, LEVEL; 0.4.0: the window edits, the controls;
+                                           // 0.4.1: the patch's list drops down, the controls in a panel, no display;
+                                           // 0.4.2: the window can be made larger and smaller; 0.4.3: the patches
+                                           // counted 1, 2, 3 ... in the window and for the host; 0.5.0: 90 user
+                                           // patches U1 .. U90 after the factory's, saved in a bank of their own;
+                                           // 0.6.0: the tempo - TIME, TAP and SPEED as notes, Sync to host;
+                                           // 0.6.1: the patch's LEVEL in the window, kept with the patch;
+                                           // 0.7.0: the plug-in's own name, Legacy labels and Dusk. Class and parameter IDs unchanged.
+                                           // 0.7.1: Arcane Harmonics vendor and wordmark. Retain the original bank path.
+                                           // 0.8.0: searchable browser, favourites and exact numeric input.
+// 0.8.1: horizontal mix faders in Modern and Matrix.
+// 0.8.2: preset selection loads the stored sound; Undo, Redo and A/B restore snapshots.
+// 0.9.0: inline value editing and dual-axis parameter drags.
+// 0.9.1: continuous two-axis gestures and non-destructive tap header selection.
+/// The class a host knows the plug-in by. Made once, by chance; a project finds its plug-in by this number, so
+/// it is never to change.
+const Steinberg_TUID kClassId = SMTG_INLINE_UID(0xFBD469FD, 0xB2D44613, 0x8B3FD40C, 0x2F970A0A);
+
+constexpr Steinberg_Vst_ParamID kPatchParameter = 0;
+constexpr Steinberg_Vst_ParamID kBypassParameter = 1;
+constexpr Steinberg_Vst_ParamID kLevelParameter = 2;
+/// The list: the factory's patches (1 .. 90), then the user's (U1 .. U90) - kept in a file of their own that every
+/// project and every copy of the plug-in shares (UserBank, below).
+constexpr int kFactoryPlaces = ud::kPedalPatchCount;
+constexpr int kUserPlaces = 90;
+constexpr int kPlaces = kFactoryPlaces + kUserPlaces;
+constexpr int kUserNumberBase = 1000;           // a user patch's number in a project: 1001 is U1
+constexpr int kNameRoom = 48;                   // a user patch's name, with the zero that ends it
+constexpr bool IsUser(int place) { return place >= kFactoryPlaces; }
+constexpr int UserIndex(int place) { return place - kFactoryPlaces; }
+/// LEVEL's steps: -20..+6 dB in 0.5 dB (ud_control.h) - 53 of them, 0 dB the 41st.
+constexpr int kLevelSteps = static_cast<int>((ud::kLevelHighestDb - ud::kLevelLowestDb) / ud::kLevelStepDb + 0.5f) + 1;
+constexpr int kLevelZeroStep = static_cast<int>(-ud::kLevelLowestDb / ud::kLevelStepDb + 0.5f);
+
+/// The pedal in the plug-in: no board around it, the Live mode - and one setting that is not the firmware's default,
+/// what "effect off" means. A DAW's bypass is to leave the sound as it came in: "the output buffers are providing a
+/// copy of the input buffers", without clicks (VST3's FAQ, "How does Audio Processing Bypass work?"). So the pedal's
+/// "Dry" mode: the wet sound fades out in 5 ms and the delays get nothing more - not its "Trails", where they would
+/// ring out. The dry sound stays in the engine, at full level: the input itself.
+constexpr host::BoardModel PluginBoard() {
+    host::BoardModel model;
+    model.bypass = ud::BypassMode::Dry;
+    model.dry = ud::DryPath::Live;
+    model.board = false;
+    return model;
+}
+
+HINSTANCE module_handle = nullptr;
+std::atomic<int> objects_alive{0};          // plug-ins and windows that exist: the check program asks for it
+
+// ---- small things ---------------------------------------------------------------------------------------------------------
+
+bool SameId(const char* one, const char* other) { return std::memcmp(one, other, sizeof(Steinberg_TUID)) == 0; }
+
+/// Plain ASCII into a field of the host's, `room` characters long with the zero that ends it.
+template <typename Character>
+void PutText(Character* to, std::size_t room, const char* text) {
+    std::size_t at = 0;
+    for (; at + 1 < room && text[at] != '\0'; ++at) {
+        to[at] = static_cast<Character>(static_cast<unsigned char>(text[at]));
+    }
+    to[at] = 0;
+}
+
+template <typename Character, std::size_t Room>
+void PutText(Character (&to)[Room], const char* text) {
+    PutText(to, Room, text);
+}
+
+/// The parameter is a list: step n of 0..kPlaces-1 is the value n / (kPlaces - 1), and a value belongs to the step
+/// it lies in when 0..1 is cut into kPlaces equal parts - VST3's rule for parameters with steps.
+int PlaceOf(double normalized) {
+    if (!(normalized > 0.0)) {                      // also what is not a number at all
+        return 0;
+    }
+    const double scaled = normalized * kPlaces;
+    return scaled >= kPlaces ? kPlaces - 1 : static_cast<int>(scaled);
+}
+
+double NormalizedOf(int place) { return static_cast<double>(place) / static_cast<double>(kPlaces - 1); }
+
+/// The bypass is a parameter of one step: on from the middle up, by the same rule.
+bool BypassOf(double normalized) { return normalized >= 0.5; }
+
+/// LEVEL: a list of kLevelSteps steps by the same rule; step n is kLevelLowestDb + n * 0.5 dB.
+int LevelStepOf(double normalized) {
+    if (!(normalized > 0.0)) {
+        return 0;
+    }
+    const double scaled = normalized * kLevelSteps;
+    return scaled >= kLevelSteps ? kLevelSteps - 1 : static_cast<int>(scaled);
+}
+double NormalizedOfLevelStep(int step) { return static_cast<double>(step) / static_cast<double>(kLevelSteps - 1); }
+float DbOfLevelStep(int step) { return ud::kLevelLowestDb + static_cast<float>(step) * ud::kLevelStepDb; }
+int LevelStepOfDb(double db) {
+    const double steps = (db - static_cast<double>(ud::kLevelLowestDb)) / static_cast<double>(ud::kLevelStepDb);
+    const int step = static_cast<int>(steps + (steps < 0.0 ? -0.5 : 0.5));
+    return step < 0 ? 0 : (step > kLevelSteps - 1 ? kLevelSteps - 1 : step);
+}
+
+/// The one word of a host's text, in small letters, into `word` (`room` with its ending zero); spaces around it do
+/// not count. False: there is no word, more than one, or a longer one.
+bool OneWord(const Steinberg_Vst_TChar* text, char* word, int room) {
+    int length = 0;
+    bool ended = false;                             // a space has come after the word
+    for (int at = 0; text[at] != 0 && at < 128; ++at) {
+        const char16_t sign = text[at];
+        if (sign == u' ') {
+            ended = length > 0;
+            continue;
+        }
+        if (ended || length == room - 1) {
+            return false;
+        }
+        word[length++] = static_cast<char>(sign >= u'A' && sign <= u'Z' ? sign + (u'a' - u'A') : (sign < 128 ? sign : u'?'));
+    }
+    word[length] = '\0';
+    return length > 0;
+}
+
+/// The bypass from a text: "On" or "Off" as GetParamStringByValue writes them, in any case, or 1 and 0. False: the
+/// text is none of these.
+bool BypassOfText(const Steinberg_Vst_TChar* text, bool& bypassed) {
+    char word[4] = {};
+    if (!OneWord(text, word, sizeof(word))) {
+        return false;
+    }
+    const bool on = std::strcmp(word, "on") == 0 || std::strcmp(word, "1") == 0;
+    const bool off = std::strcmp(word, "off") == 0 || std::strcmp(word, "0") == 0;
+    if (on || off) {
+        bypassed = on;
+    }
+    return on || off;
+}
+
+/// LEVEL as GetParamStringByValue writes it: "-3.5 dB", "0.0 dB", "+6.0 dB".
+void LevelText(int step, char* to, std::size_t room) {
+    const float db = DbOfLevelStep(step);
+    std::snprintf(to, room, db > 0.0f ? "+%.1f dB" : "%.1f dB", static_cast<double>(db));
+}
+
+/// LEVEL from a text: a number of decibels, with or without a sign, a point and "dB" behind it; spaces around do not
+/// count. It goes to the nearest step within the range. False: the text is no such number.
+bool LevelStepOfText(const Steinberg_Vst_TChar* text, int& step) {
+    int at = 0;
+    while (text[at] == u' ') {
+        ++at;
+    }
+    double sign = 1.0;
+    if (text[at] == u'+' || text[at] == u'-') {
+        sign = text[at] == u'-' ? -1.0 : 1.0;
+        ++at;
+    }
+    double value = 0.0, scale = 1.0;
+    int digits = 0;
+    bool after_point = false;
+    for (; at < 64 && ((text[at] >= u'0' && text[at] <= u'9') || (text[at] == u'.' && !after_point)); ++at) {
+        if (text[at] == u'.') {
+            after_point = true;
+            continue;
+        }
+        ++digits;
+        if (after_point) {
+            scale *= 0.1;
+            value += (text[at] - u'0') * scale;
+        } else {
+            value = value * 10.0 + (text[at] - u'0');
+        }
+    }
+    while (text[at] == u' ') {
+        ++at;
+    }
+    if ((text[at] == u'd' || text[at] == u'D') && (text[at + 1] == u'b' || text[at + 1] == u'B')) {
+        at += 2;
+    }
+    while (text[at] == u' ') {
+        ++at;
+    }
+    if (digits == 0 || text[at] != 0) {
+        return false;
+    }
+    step = LevelStepOfDb(sign * value);
+    return true;
+}
+
+/// The number a project keeps a patch by: the original's as displayed (11 is 0.1.1), 1001 .. 1090 for U1 .. U90.
+int NumberOf(int place) {
+    return IsUser(place) ? kUserNumberBase + UserIndex(place) + 1 : static_cast<int>(ud::kPedalPatches.number[place]);
+}
+
+/// The place of such a number; -1: the list has none.
+int PlaceOfNumber(int number) {
+    if (number > kUserNumberBase && number <= kUserNumberBase + kUserPlaces) {
+        return kFactoryPlaces + number - kUserNumberBase - 1;
+    }
+    return ud::PedalPlace(ud::kPedalPatches, number);
+}
+
+/// The patch counted in the list as the window shows it: "45", "U12".
+void CountOf(int place, wchar_t* to, std::size_t room) {
+    if (IsUser(place)) {
+        std::swprintf(to, room, L"U%d", UserIndex(place) + 1);
+    } else {
+        std::swprintf(to, room, L"%d", place + 1);
+    }
+}
+
+/// How large the window is drawn against its size for the screen: 75 % .. 200 %, in steps of 5 % - a number beyond
+/// that is brought to its end of the range, one that is not a number is 100 %.
+constexpr float kZoomLeast = 0.75f, kZoomMost = 2.0f, kZoomSteps = 20.0f;
+float ZoomWithin(float zoom) {
+    if (std::isnan(zoom)) {
+        return 1.0f;
+    }
+    const float within = zoom < kZoomLeast ? kZoomLeast : (zoom > kZoomMost ? kZoomMost : zoom);
+    return std::floor(within * kZoomSteps + 0.5f) / kZoomSteps;
+}
+// ---- Expression: what the factory sheet's assignable controller did ----------------------------------------------------
+// The original's sheet marks 25 patches "(AC: Tape Speed)" and the like: a controller - a pedal - moved something while
+// playing. The sheet names what, not how far, so the numbers here are this plug-in's own: each recipe moves the window's
+// macros (ShapeVoices' rules) by the share given at the pedal's ends, on the lines given. The host's "Expression" is
+// that pedal; at its middle the patch plays as it is kept.
+struct ExpressionRecipe {
+    int number;                                     // the factory patch, by the original's number
+    const char* patch;                              // its name without the sheet's "(AC: ...)"
+    const wchar_t* name;                            // what the sheet says the controller does
+    float macro[8];                                 // Space, Delay Time, Modulation, Spread, Feedback, Brightness, Rate, Balance
+    float contrast;                                 // the lines' levels drawn apart from the loudest (a tremolo's depth)
+    unsigned bands;                                 // the lines it moves, a bit each
+};
+constexpr unsigned kEveryBand = 0xFFu;
+constexpr ExpressionRecipe kExpressionRecipes[] = {
+    //                                                             Space Time Mod Spread Fb Bright Rate Bal
+    {321, "8-Band Chorus 1",                       L"Stereo Effect",       {0, 0, 0, 1, 0, 0, 0, 0},    0, kEveryBand},
+    {323, "Rotary Chorus",                         L"Rotary Speed",        {0, 0, 0, 0, 0, 0, 1, 0},    0, kEveryBand},
+    {331, "Flanger Chorus",                        L"Flanger Feedback",    {0, 0, 0, 0, 1, 0, 0, 0},    0, 0xC0u},   // the flangers, 7 and 8
+    {421, "Short + Long Delay for Distortion Solo", L"Long Delay Feedback", {0, 0, 0, 0, 1, 0, 0, 0},    0, 0x0Cu},   // the long delays, 3 and 4
+    {431, "Multi Tap Pan Delay",                   L"Delay Time",          {0, 1, 0, 0, 0, 0, 0, 0},    0, kEveryBand},
+    {433, "Volume Style Delay",                    L"Delay Time",          {0, 1, 0, 0, 0, 0, 0, 0},    0, kEveryBand},
+    {511, "3-Head Monaural Tape Echo",             L"Tape Speed",          {0, -0.75f, 0, 0, 0, 0, 0, 0}, 0, kEveryBand},
+    {512, "4-Head Monaural Tape Echo",             L"Tape Speed",          {0, -0.75f, 0, 0, 0, 0, 0, 0}, 0, kEveryBand},
+    {513, "5-Head Monaural Tape Echo",             L"Tape Speed",          {0, -0.75f, 0, 0, 0, 0, 0, 0}, 0, kEveryBand},
+    {523, "Tremolo Chorus",                        L"Speed",               {0, 0, 0, 0, 0, 0, 1, 0},    0, kEveryBand},
+    {532, "Simple Stereo Chorus 2",                L"Speed + Depth",       {0, 0, 0.6f, 0, 0, 0, 1, 0}, 0, kEveryBand},
+    {611, "Reverb 1",                              L"Reverb Time",         {0, 1, 0, 0, 0, 0, 0, 0},    0, kEveryBand},
+    {621, "Chorus + Delay + Reverb",               L"Chorus Level",        {1, 0, 0, 0, 0, 0, 0, 0},    0, 0x20u},   // the chorus, 6
+    {631, "6-Tap Multi Tap Delay",                 L"Tempo",               {0, -0.75f, 0, 0, 0, 0, 0, 0}, 0, kEveryBand},
+    {633, "Tremolo Delay",                         L"Tremolo Depth",       {0, 0, 0, 0, 0, 0, 0, 0},    1, kEveryBand},
+    {711, "Rhythm Delay 1",                        L"Tempo",               {0, -0.75f, 0, 0, 0, 0, 0, 0}, 0, kEveryBand},
+    {712, "Rhythm Delay 2",                        L"Tempo",               {0, -0.75f, 0, 0, 0, 0, 0, 0}, 0, kEveryBand},
+    {713, "Rhythm Delay 3",                        L"Tempo",               {0, -0.75f, 0, 0, 0, 0, 0, 0}, 0, kEveryBand},
+    {721, "Rhythm Delay 4",                        L"Tempo",               {0, -0.75f, 0, 0, 0, 0, 0, 0}, 0, kEveryBand},
+    {732, "Rhythm Delay 5",                        L"Tempo",               {0, -0.75f, 0, 0, 0, 0, 0, 0}, 0, kEveryBand},
+    {813, "Sound Effect 3",                        L"Alters Sound",        {0, 1, 0, 0, 0, 0, 0, 0},    0, 0x03u},   // the two resonators
+    {821, "Techno Sound",                          L"Alters Sound",        {0, 1, 0, 0, 0, 0, 0, 0},    0, 0x03u},
+    {822, "Steel Drum",                            L"Stereo Effect",       {0, 0, 0, 1, 0, 0, 0, 0},    0, kEveryBand},
+    {823, "Tape Echo w/Abnormal Head",             L"Tape Speed",          {0, -0.75f, 0, 0, 0, 0, 0, 0}, 0, kEveryBand},
+    {832, "Doppler Effect",                        L"Delay Time",          {0, 1, 0, 0, 0, 0, 0, 0},    0, kEveryBand},
+};
+constexpr int kExpressionRecipeCount = static_cast<int>(sizeof(kExpressionRecipes) / sizeof(kExpressionRecipes[0]));
+static_assert(kExpressionRecipeCount == 25, "the sheet's 25 patches with a controller");
+
+/// The recipe of a factory patch by the original's number, or none.
+constexpr const ExpressionRecipe* RecipeOfNumber(int number) {
+    for (const auto& recipe : kExpressionRecipes) {
+        if (recipe.number == number) {
+            return &recipe;
+        }
+    }
+    return nullptr;
+}
+
+// Plug-in labels are independent of the shared pedal's factory data. Resolve by stable
+// patch number, not by the current display order. Only the public names are exported.
+struct DisplayNames {
+    const char* names[ud::kFactoryPatchCount] = {};
+};
+constexpr DisplayNames MakeDisplayNames() {
+    constexpr ud::PatchName legacy[] = {
+        {11, "Legacy Chorus 01"},
+        {12, "Legacy Chorus 02"},
+        {13, "Legacy Chorus 03"},
+        {21, "Legacy Chorus 04"},
+        {22, "Legacy Chorus 05"},
+        {23, "Legacy Chorus 06"},
+        {31, "Legacy Chorus 07"},
+        {32, "Legacy Chorus 08"},
+        {33, "Legacy Chorus 09"},
+        {111, "Legacy Chorus 10"},
+        {112, "Legacy Chorus 11"},
+        {113, "Legacy Chorus 12"},
+        {121, "Legacy Stereo Lead 01"},
+        {122, "Legacy Stereo Lead 02"},
+        {123, "Legacy Stereo Lead 03"},
+        {131, "Legacy Stereo Lead 04"},
+        {132, "Legacy Stereo Lead 05"},
+        {133, "Legacy Stereo Lead 06"},
+        {211, "Legacy Stereo Lead 07"},
+        {212, "Legacy Stereo Lead 08"},
+        {213, "Legacy Stereo Lead 09"},
+        {221, "Legacy Swell 01"},
+        {222, "Legacy Swell 02"},
+        {223, "Legacy Mic Echo"},
+        {231, "Legacy Vintage Echo 01"},
+        {232, "Legacy Vintage Echo 02"},
+        {233, "Legacy Vintage Echo 03"},
+    };
+    DisplayNames result;
+    for (int i = 0; i < ud::kFactoryPatchCount; ++i) {
+        const auto& source = ud::kFactoryPatchNames[i];
+        result.names[i] = source.name;
+        if (const ExpressionRecipe* recipe = RecipeOfNumber(source.number)) {
+            result.names[i] = recipe->patch;        // "(AC: ...)" is the Expression now
+        }
+        for (const auto& entry : legacy) {
+            if (entry.number == source.number) {
+                result.names[i] = entry.name;
+                break;
+            }
+        }
+    }
+    return result;
+}
+constexpr auto kDisplayNames = MakeDisplayNames();
+const char* NameOf(int place) { return kDisplayNames.names[ud::kPedalPatches.factory[place]]; }
+
+/// A wide text into a field of the host's: both are UTF-16 on Windows.
+template <typename Character>
+void PutWide(Character* to, std::size_t room, const wchar_t* text) {
+    std::size_t at = 0;
+    for (; at + 1 < room && text[at] != 0; ++at) {
+        to[at] = static_cast<Character>(text[at]);
+    }
+    to[at] = 0;
+}
+
+/// A control's position from the host's value: 0..1, and 0 for what is not a number.
+float PositionOfNormalized(double normalized) {
+    return normalized > 0.0 ? (normalized < 1.0 ? static_cast<float>(normalized) : 1.0f) : 0.0f;
+}
+
+
+// ---- a patch as the window shows and edits it ---------------------------------------------------------------------------
+// The rows of the original's panel: what a band can be set to (the first sixteen) and what the whole patch can (the
+// last three). What a value means is the firmware's (ud_types.h, ud_scales.h); here only how it is written, stepped
+// and kept within its range - in the manner of the original's display of three figures ("23.6", "oFF", "L10", "rEu").
+
+enum class Field : std::uint8_t {
+    On, Input, Connect, Group, Sync, Wave, Phase,
+    Time, LowCut, HighCut, Feedback, Tap, Speed, Depth, Pan, Level,
+    EffectLevel, DirectLevel, DirectPan, PatchLevel,
+};
+
+constexpr bool OfPatch(Field field) { return field >= Field::EffectLevel; }
+
+/// A choice rather than a number: a word, picked from a list.
+constexpr bool IsChoice(Field field) { return field <= Field::Phase; }
+
+/// What a band inside a group takes from its head (ud_types.h): time, filters, feedback, CONNECT, the input switch -
+/// and GROUP itself, which is the head's to say.
+constexpr bool OfHead(Field field) {
+    return field == Field::Input || field == Field::Connect || field == Field::Group || field == Field::Time
+        || field == Field::LowCut || field == Field::HighCut || field == Field::Feedback;
+}
+
+/// The band (0..7) whose value of `field` band `band` shows and edits: the head of its group for what the group shares.
+int OwnerOf(const ud::Patch& patch, int band, Field field) { return OfHead(field) ? ud::GroupHead(patch, band) : band; }
+
+int Whole(float value) { return static_cast<int>(value + (value < 0.0f ? -0.5f : 0.5f)); }
+int Within(int value, int least, int most) { return value < least ? least : (value > most ? most : value); }
+float WithinF(float value, float least, float most) { return value < least ? least : (value > most ? most : value); }
+
+/// The longest DELAY TIME of the group that `head` heads, as the engine has it (ud_engine.h): 696 ms a band, less
+/// what it keeps free at the end - 1430 ms for two bands, 5890 for eight.
+float LongestTimeMs(const ud::Patch& patch, int head) {
+    const int bands = ud::GroupEnd(patch, head) - head + 1;
+    return static_cast<float>(bands) * ud::kSegmentMs - ud::kMarginMs;
+}
+
+/// The step of DELAY TIME the original's display has at `ms`: three figures - 0.01 ms under 10, 0.1 under 100,
+/// 1 under 1000, 10 above ("143" is 1430 ms there).
+float TimeStepAt(float ms) { return ms < 10.0f ? 0.01f : (ms < 100.0f ? 0.1f : (ms < 1000.0f ? 1.0f : 10.0f)); }
+/// `ms` on that grid - as the float nearest to the decimal, the same float a factory patch writes as "38.1f": counted in
+/// whole steps and divided in double, not multiplied by a float step that is not exactly 0.1.
+float OnTimeGrid(float ms) {
+    const double value = static_cast<double>(ms);
+    if (value < 10.0) {
+        return static_cast<float>(std::floor(value * 100.0 + 0.5) / 100.0);
+    }
+    if (value < 100.0) {
+        return static_cast<float>(std::floor(value * 10.0 + 0.5) / 10.0);
+    }
+    if (value < 1000.0) {
+        return static_cast<float>(std::floor(value + 0.5));
+    }
+    return static_cast<float>(std::floor(value / 10.0 + 0.5) * 10.0);
+}
+
+/// GROUP: bands `head`..`last` (0..7) become one group. A group that reached into them from before now ends where they
+/// begin; the bands of one that reached beyond `last` stand alone. Only a head's numbers count for the engine
+/// (ud::GroupEnd); every band's are written, so that each shows the group it is in.
+void SetGroup(ud::Patch& patch, int head, int last) {
+    int first_of[ud::kBands] = {}, last_of[ud::kBands] = {};
+    for (int at = 0; at < ud::kBands;) {
+        const int end = ud::GroupEnd(patch, at);
+        for (int member = at; member <= end; ++member) {
+            first_of[member] = at;
+            last_of[member] = end;
+        }
+        at = end + 1;
+    }
+    last = Within(last, head, ud::kBands - 1);
+    for (int band = 0; band < ud::kBands; ++band) {
+        if (band >= head && band <= last) {
+            first_of[band] = head;
+            last_of[band] = last;
+        } else if (band < head && last_of[band] >= head) {
+            last_of[band] = head - 1;
+        } else if (band > last && first_of[band] <= last) {
+            first_of[band] = band;
+            last_of[band] = band;
+        }
+    }
+    for (int band = 0; band < ud::kBands; ++band) {
+        patch.band[band].group_first = static_cast<std::uint8_t>(first_of[band] + 1);
+        patch.band[band].group_last = static_cast<std::uint8_t>(last_of[band] + 1);
+    }
+}
+
+/// A field's value as a number: a knob in its own units; a switch 1 or 0; CONNECT and SYNC the band's number (0: in,
+/// off); WAVE 0..3; GROUP the number of the last band of the group (its own number: on its own).
+float ValueOf(const ud::Patch& patch, int band, Field field) {
+    switch (field) {
+        case Field::EffectLevel: return patch.effect_level;
+        case Field::DirectLevel: return patch.direct_level;
+        case Field::DirectPan:   return patch.direct_pan;
+        case Field::PatchLevel:  return patch.level_db;
+        default:                 break;
+    }
+    const int owner = OwnerOf(patch, band, field);
+    const ud::BandParams& params = patch.band[owner];
+    switch (field) {
+        case Field::On:       return params.on ? 1.0f : 0.0f;
+        case Field::Input:    return params.input_on ? 1.0f : 0.0f;
+        case Field::Connect:  return static_cast<float>(params.connect);
+        case Field::Group:    return static_cast<float>(ud::GroupEnd(patch, owner) + 1);
+        case Field::Sync:     return static_cast<float>(params.sync);
+        case Field::Wave:     return static_cast<float>(params.wave);
+        case Field::Phase:    return params.phase_reverse ? 1.0f : 0.0f;
+        case Field::Time:     return params.time_ms;
+        case Field::LowCut:   return params.low_cut;
+        case Field::HighCut:  return params.high_cut;
+        case Field::Feedback: return params.feedback;
+        case Field::Tap:      return params.tap;
+        case Field::Speed:    return params.speed;
+        case Field::Depth:    return params.depth;
+        case Field::Pan:      return params.pan;
+        case Field::Level:    return params.level;
+        default:              return 0.0f;
+    }
+}
+
+/// Sets a field, kept within its range. A band inside a group sets what it shares in its head.
+void SetValue(ud::Patch& patch, int band, Field field, float value) {
+    if (!(value == value) || band < 0 || band >= ud::kBands) {   // not a number, or no band
+        return;
+    }
+    switch (field) {
+        case Field::EffectLevel: patch.effect_level = WithinF(value, 0.0f, 10.0f); return;
+        case Field::DirectLevel: patch.direct_level = WithinF(value, 0.0f, 10.0f); return;
+        case Field::DirectPan:   patch.direct_pan = WithinF(value, -10.0f, 10.0f); return;
+        case Field::PatchLevel:  patch.level_db = ud::LevelInRange(value); return;
+        default:                 break;
+    }
+    const int owner = OwnerOf(patch, band, field);
+    ud::BandParams& params = patch.band[owner];
+    switch (field) {
+        case Field::On:       params.on = value >= 0.5f; break;
+        case Field::Input:    params.input_on = value >= 0.5f; break;
+        case Field::Connect:  params.connect = static_cast<std::uint8_t>(Within(Whole(value), 0, ud::kBands)); break;
+        case Field::Group:    SetGroup(patch, owner, Within(Whole(value), owner + 1, ud::kBands) - 1); break;
+        case Field::Sync: {
+            const int to = Within(Whole(value), 0, ud::kBands);
+            params.sync = static_cast<std::uint8_t>(to == band + 1 ? 0 : to);       // following itself is following none
+            break;
+        }
+        case Field::Wave:     params.wave = static_cast<ud::Wave>(Within(Whole(value), 0, 3)); break;
+        case Field::Phase:    params.phase_reverse = value >= 0.5f; break;
+        case Field::Time:     params.time_ms = WithinF(value, ud::scale::kMinTimeMs, LongestTimeMs(patch, owner)); break;
+        case Field::LowCut:   params.low_cut = value < 0.05f ? 0.0f : WithinF(value, 0.1f, 10.0f); break;
+        case Field::HighCut:  params.high_cut = value < 0.05f ? 0.0f : WithinF(value, 0.1f, 10.0f); break;
+        case Field::Feedback: params.feedback = WithinF(value, 0.0f, 10.0f); break;
+        case Field::Tap:      params.tap = WithinF(value, 0.0f, 100.0f); break;
+        case Field::Speed:    params.speed = WithinF(value, 0.0f, 10.0f); break;
+        case Field::Depth:    params.depth = WithinF(value, 0.0f, 10.0f); break;
+        case Field::Pan:      params.pan = WithinF(value, -10.0f, 10.0f); break;
+        case Field::Level:    params.level = WithinF(value, 0.0f, 10.0f); break;
+        default:              break;
+    }
+}
+
+/// A knob's value moved by `steps` of its own grid, within its range: DELAY TIME by the display's three figures (up
+/// to `longest`, the group's), TAP by the original's 256ths, PAN, the filters and the rest by tenths.
+float Stepped(Field field, float value, int steps, float longest = 5890.0f) {
+    switch (field) {
+        case Field::Time: {
+            float ms = OnTimeGrid(WithinF(value, ud::scale::kMinTimeMs, longest));
+            const int count = steps < 0 ? -steps : steps;
+            for (int n = 0; n < count; ++n) {
+                ms = OnTimeGrid(steps > 0 ? ms + TimeStepAt(ms * 1.00001f) : ms - TimeStepAt(ms * 0.99999f));
+            }
+            return WithinF(ms, ud::scale::kMinTimeMs, longest);
+        }
+        case Field::Tap:
+            return static_cast<float>(Within(Whole(value * 2.56f) + steps, 0, 256)) / 2.56f;
+        case Field::Pan:
+        case Field::DirectPan:
+            return static_cast<float>(Within(Whole(value * 10.0f) + steps, -100, 100)) / 10.0f;
+        case Field::PatchLevel:                     // the pedal's LEVEL: 0.5 dB a step, -20 .. +6 dB
+            return ud::LevelInRange(value + static_cast<float>(steps) * ud::kLevelStepDb);
+        default:
+            return static_cast<float>(Within(Whole(value * 10.0f) + steps, 0, 100)) / 10.0f;
+    }
+}
+
+/// The values a choice can take for this band, in the order of a list: switches on and off; CONNECT "in" and every band
+/// outside its own group; GROUP from the band alone to all up to 8; SYNC none and every other band; the four waves.
+int ChoicesOf(const ud::Patch& patch, int band, Field field, int* values) {
+    int count = 0;
+    const int head = ud::GroupHead(patch, band);
+    switch (field) {
+        case Field::On:
+        case Field::Input:
+            values[count++] = 1;
+            values[count++] = 0;
+            break;
+        case Field::Phase:
+            values[count++] = 0;
+            values[count++] = 1;
+            break;
+        case Field::Connect:
+            values[count++] = 0;
+            for (int other = 0; other < ud::kBands; ++other) {
+                if (ud::GroupHead(patch, other) != head) {
+                    values[count++] = other + 1;
+                }
+            }
+            break;
+        case Field::Group:
+            for (int last = head; last < ud::kBands; ++last) {
+                values[count++] = last + 1;
+            }
+            break;
+        case Field::Sync:
+            values[count++] = 0;
+            for (int other = 0; other < ud::kBands; ++other) {
+                if (other != band) {
+                    values[count++] = other + 1;
+                }
+            }
+            break;
+        case Field::Wave:
+            for (int wave = 0; wave < 4; ++wave) {
+                values[count++] = wave;
+            }
+            break;
+        default:
+            break;
+    }
+    return count;
+}
+
+/// GROUP as the display has it: "1-3" for bands 1 to 3, a dash for a band on its own (both 0..7).
+void GroupText(int head, int last, wchar_t* text, int room) {
+    if (last > head) {
+        std::swprintf(text, room, L"%d-%d", head + 1, last + 1);
+    } else {
+        std::swprintf(text, room, L"\u2014");
+    }
+}
+
+/// A value of a field as the window writes it - for GROUP give the head as `band`.
+void ValueText(Field field, float value, wchar_t* text, int room, int band = 0) {
+    const double shown = static_cast<double>(value);
+    const bool hundredths = std::fabs(value * 10.f - Whole(value * 10.f)) > 0.0001f;
+    switch (field) {
+        case Field::On:
+        case Field::Input:   std::swprintf(text, room, L"%ls", value >= 0.5f ? L"on" : L"oFF"); return;
+        case Field::Phase:   std::swprintf(text, room, L"%ls", value >= 0.5f ? L"rEu" : L"nor"); return;
+        case Field::Connect:
+            if (Whole(value) <= 0) {
+                std::swprintf(text, room, L"in");
+            } else {
+                std::swprintf(text, room, L"%d", Whole(value));
+            }
+            return;
+        case Field::Sync:
+            if (Whole(value) <= 0) {
+                std::swprintf(text, room, L"\u2014");
+            } else {
+                std::swprintf(text, room, L"%d", Whole(value));
+            }
+            return;
+        case Field::Group:   GroupText(band, Whole(value) - 1, text, room); return;
+        case Field::Wave: {
+            static const wchar_t* const kWaves[4] = {L"Sin", L"tri", L"S.UP", L"S.dn"};
+            std::swprintf(text, room, L"%ls", kWaves[Within(Whole(value), 0, 3)]);
+            return;
+        }
+        case Field::Time:
+            std::swprintf(text, room, value < 10.0f ? L"%.2f" : (value < 100.0f ? L"%.1f" : L"%.0f"), shown);
+            return;
+        case Field::LowCut:
+        case Field::HighCut:
+            if (value <= 0.0f) {
+                std::swprintf(text, room, L"oFF");
+            } else {
+                std::swprintf(text, room, L"%.1f", shown);
+            }
+            return;
+        case Field::Tap:
+            std::swprintf(text, room, value >= 99.95f ? L"100" : (value < 10.0f ? L"%.2f" : L"%.1f"), shown);
+            return;
+        case Field::Pan:
+        case Field::DirectPan:
+            if (value > -0.05f && value < 0.05f) {
+                std::swprintf(text, room, L"C");
+            } else if (value <= -9.95f || value >= 9.95f) {
+                std::swprintf(text, room, value < 0.0f ? L"L10" : L"r10");
+            } else {
+                std::swprintf(text, room, value < 0.0f ? L"L%.1f" : L"r%.1f", value < 0.0f ? -shown : shown);
+            }
+            return;
+        case Field::PatchLevel:
+            std::swprintf(text, room, value > -0.05f && value < 0.05f ? L"0.0" : L"%+.1f", value);
+            return;
+        default:
+            std::swprintf(text, room, hundredths ? L"%.2f" : L"%.1f", shown);
+            return;
+    }
+}
+
+/// What a band's cell of the grid shows: its own value, or its group's.
+void CellText(const ud::Patch& patch, int band, Field field, wchar_t* text, int room) {
+    ValueText(field, ValueOf(patch, band, field), text, room, OwnerOf(patch, band, field));
+}
+
+/// The rows' names, as on the panel; and short ones, for the host's list of parameters.
+const wchar_t* NameOf(Field field) {
+    static const wchar_t* const kNames[] = {
+        L"ON", L"INPUT", L"CONNECT", L"GROUP", L"SYNC", L"WAVE", L"PHASE",
+        L"TIME ms", L"LCF", L"HCF", L"FEEDBACK", L"TAP %", L"SPEED", L"DEPTH", L"PAN", L"LEVEL",
+        L"EFFECT LEVEL", L"DIRECT LEVEL", L"DIRECT PAN", L"LEVEL",
+    };
+    return kNames[static_cast<int>(field)];
+}
+
+const wchar_t* ShortNameOf(Field field) {
+    static const wchar_t* const kNames[] = {
+        L"ON", L"IN", L"CON", L"GRP", L"SYNC", L"WAVE", L"PHS",
+        L"TIME", L"LCF", L"HCF", L"FB", L"TAP", L"SPD", L"DPT", L"PAN", L"LVL",
+        L"EF.L", L"di.L", L"di.P", L"P.LV",
+    };
+    return kNames[static_cast<int>(field)];
+}
+
+// ---- the host's controls: the original's assignable controllers ---------------------------------------------------------
+// Eight parameters of the host, "Control 1" .. "Control 8", each of which can be given one parameter of the patch -
+// ChowMatrix's "Assign" (gui/BottomBar/HostControlMenu), and the UD-Stomp's own eight controller settings
+// (ud::ControlSetting, manual p. 24): a parameter, a band, and the values at the control's two ends. What a control
+// does to its parameter is the firmware's MoveControl: DELAY TIME is scaled, 0..100 % of what is set, without changing
+// it; every other parameter is set.
+
+constexpr int kControls = 8;
+constexpr Steinberg_Vst_ParamID kFirstControlParameter = 3;     // 3 .. 10
+
+constexpr bool IsControlParameter(Steinberg_Vst_ParamID id) {
+    return id >= kFirstControlParameter && id < kFirstControlParameter + kControls;
+}
+/// The twelfth parameter (0.3.1): Expression, the sheet's assignable controller as a pedal - at its middle the patch plays
+/// as it is kept (kExpressionRecipes).
+constexpr Steinberg_Vst_ParamID kExpressionParameter = kFirstControlParameter + kControls;     // 11
+constexpr int kParameterCount = 3 + kControls + 1;
+static_assert(sizeof(ExpressionRecipe::macro) / sizeof(float) == kControls, "a recipe moves each macro");
+
+ud::ControlTarget TargetOf(Field field) {
+    switch (field) {
+        case Field::Time:        return ud::ControlTarget::Time;
+        case Field::LowCut:      return ud::ControlTarget::LowCut;
+        case Field::HighCut:     return ud::ControlTarget::HighCut;
+        case Field::Feedback:    return ud::ControlTarget::Feedback;
+        case Field::Tap:         return ud::ControlTarget::Tap;
+        case Field::Speed:       return ud::ControlTarget::Speed;
+        case Field::Depth:       return ud::ControlTarget::Depth;
+        case Field::Pan:         return ud::ControlTarget::Pan;
+        case Field::Level:       return ud::ControlTarget::Level;
+        case Field::EffectLevel: return ud::ControlTarget::EffectLevel;
+        case Field::DirectLevel: return ud::ControlTarget::DirectLevel;
+        case Field::DirectPan:   return ud::ControlTarget::DirectPan;
+        default:                 return ud::ControlTarget::Off;
+    }
+}
+
+Field FieldOf(ud::ControlTarget target) {
+    switch (target) {
+        case ud::ControlTarget::Time:        return Field::Time;
+        case ud::ControlTarget::LowCut:      return Field::LowCut;
+        case ud::ControlTarget::HighCut:     return Field::HighCut;
+        case ud::ControlTarget::Feedback:    return Field::Feedback;
+        case ud::ControlTarget::Tap:         return Field::Tap;
+        case ud::ControlTarget::Speed:       return Field::Speed;
+        case ud::ControlTarget::Depth:       return Field::Depth;
+        case ud::ControlTarget::Pan:         return Field::Pan;
+        case ud::ControlTarget::Level:       return Field::Level;
+        case ud::ControlTarget::EffectLevel: return Field::EffectLevel;
+        case ud::ControlTarget::DirectLevel: return Field::DirectLevel;
+        case ud::ControlTarget::DirectPan:   return Field::DirectPan;
+        default:                             return Field::On;
+    }
+}
+
+// VST-only targets in the existing control record. Never pass these to the pedal.
+constexpr unsigned kMacroBase = 32;
+bool IsMacro(const ud::ControlSetting& map) {
+    const unsigned id = static_cast<unsigned>(map.target);
+    return id >= kMacroBase && id < kMacroBase + kControls;
+}
+bool KnownTarget(unsigned target, int i) {
+    return target <= static_cast<unsigned>(ud::ControlTarget::DirectPan) || target == kMacroBase + i;
+}
+bool TailProgram(int place) {
+    const int n = NumberOf(place);
+    return n == 611 || n == 612 || n == 613 || n == 621 || n == 622;
+}
+// C2 uses the spare band field only on macro lanes. Ordinary mappings keep
+// the actual band number. 1 = native, 2 = time, 3 = decay, 4 = rhythmic gate.
+std::uint8_t SceneRole(int id) {
+    if (!id) return 1;
+    if (id == 3 || id == 6 || id == 11) return 3;
+    return id == 2 || id == 7 ? 4 : 2;
+}
+const wchar_t* MacroName(int i, int place, int role = 1) {
+    if (i == 1 && role != 1) return role == 4 ? L"Offbeats" : role == 3 ? L"Reverb Time" : L"Delay Time";
+    const wchar_t* names[] = {L"Space", L"Delay Time", L"Modulation", L"Spread", L"Feedback", L"Brightness", L"Rate", L"Balance"};
+    return i == 1 && TailProgram(place) ? L"Reverb Time" : names[i];
+}
+
+/// The whole range a control gets when it is assigned: what the parameter can be (DELAY TIME: 0..100 % of it).
+void FullRange(Field field, float& minimum, float& maximum) {
+    minimum = field == Field::Pan || field == Field::DirectPan ? -10.0f : 0.0f;
+    maximum = field == Field::Time || field == Field::Tap ? 100.0f : 10.0f;
+}
+
+/// Where a control has to stand to give its parameter `value` (DELAY TIME: the percentage).
+float PositionOf(const ud::ControlSetting& setting, float value) {
+    const float span = setting.maximum - setting.minimum;
+    return span == 0.0f ? 0.0f : WithinF((value - setting.minimum) / span, 0.0f, 1.0f);
+}
+
+/// A control, as the host writes it in its lists: "B3 FB 4.5", "B1 TIME 63%", "EF.L 8.5" - or, assigned to nothing, its
+/// position: "63.0%".
+void ControlText(const ud::ControlSetting& setting, double position, wchar_t* text, int room) {
+    if (IsMacro(setting) || setting.target == ud::ControlTarget::Off) {
+        std::swprintf(text, room, L"%.1f%%", 100.0 * position);
+        return;
+    }
+    const Field field = FieldOf(setting.target);
+    const float value = ud::ControlValue(setting, static_cast<float>(position));
+    wchar_t shown[24];
+    if (field == Field::Time) {
+        std::swprintf(shown, 24, L"%.0f%%", static_cast<double>(value));
+    } else {
+        ValueText(field, value, shown, 24);
+    }
+    if (OfPatch(field)) {
+        std::swprintf(text, room, L"%ls %ls", ShortNameOf(field), shown);
+    } else {
+        std::swprintf(text, room, L"B%d %ls %ls", static_cast<int>(setting.band), ShortNameOf(field), shown);
+    }
+}
+
+// ---- patches compared, and kept ------------------------------------------------------------------------------------------
+
+bool SameBand(const ud::BandParams& one, const ud::BandParams& other) {
+    return one.on == other.on && one.input_on == other.input_on && one.connect == other.connect
+        && one.phase_reverse == other.phase_reverse && one.group_first == other.group_first
+        && one.group_last == other.group_last && one.sync == other.sync && one.wave == other.wave
+        && one.time_ms == other.time_ms && one.low_cut == other.low_cut && one.high_cut == other.high_cut
+        && one.feedback == other.feedback && one.tap == other.tap && one.speed == other.speed && one.depth == other.depth
+        && one.pan == other.pan && one.level == other.level;
+}
+
+bool SamePatch(const ud::Patch& one, const ud::Patch& other) {
+    for (int band = 0; band < ud::kBands; ++band) {
+        if (!SameBand(one.band[band], other.band[band])) {
+            return false;
+        }
+    }
+    return one.effect_level == other.effect_level && one.direct_level == other.direct_level
+        && one.direct_pan == other.direct_pan && one.dry_way == other.dry_way && one.level_db == other.level_db;
+}
+
+const ud::Patch& FactoryPatch(int place) { return ud::kPedalPatches.patch[place]; }
+
+/// A patch from a project, as the pedal can play it: every value within its range, the groups as the engine reads
+/// them. A file may be damaged, or written by a later version.
+ud::Patch Sane(const ud::Patch& from) {
+    ud::Patch patch = from;
+    const auto number = [](float value, float least, float most, float otherwise) {
+        return value == value ? WithinF(value, least, most) : otherwise;
+    };
+    for (int band = 0; band < ud::kBands; ++band) {
+        ud::BandParams& params = patch.band[band];
+        params.connect = static_cast<std::uint8_t>(Within(params.connect, 0, ud::kBands));
+        params.sync = static_cast<std::uint8_t>(Within(params.sync, 0, ud::kBands));
+        params.wave = static_cast<ud::Wave>(Within(static_cast<int>(params.wave), 0, 3));
+        params.group_first = static_cast<std::uint8_t>(Within(params.group_first, 1, ud::kBands));
+        params.group_last = static_cast<std::uint8_t>(Within(params.group_last, params.group_first, ud::kBands));
+        params.time_ms = number(params.time_ms, ud::scale::kMinTimeMs, 6000.0f, 100.0f);
+        params.low_cut = number(params.low_cut, 0.0f, 10.0f, 0.0f);
+        params.high_cut = number(params.high_cut, 0.0f, 10.0f, 0.0f);
+        params.feedback = number(params.feedback, 0.0f, 10.0f, 0.0f);
+        params.tap = number(params.tap, 0.0f, 100.0f, 100.0f);
+        params.speed = number(params.speed, 0.0f, 10.0f, 0.0f);
+        params.depth = number(params.depth, 0.0f, 10.0f, 0.0f);
+        params.pan = number(params.pan, -10.0f, 10.0f, 0.0f);
+        params.level = number(params.level, 0.0f, 10.0f, 10.0f);
+    }
+    patch.effect_level = number(patch.effect_level, 0.0f, 10.0f, 10.0f);
+    patch.direct_level = number(patch.direct_level, 0.0f, 10.0f, 10.0f);
+    patch.direct_pan = number(patch.direct_pan, -10.0f, 10.0f, 0.0f);
+    patch.dry_way = patch.dry_way == ud::DryWay::Analogue ? ud::DryWay::Analogue : ud::DryWay::Engine;
+    patch.level_db = number(patch.level_db, ud::kLevelLowestDb, ud::kLevelHighestDb, 0.0f);
+    for (int at = 0; at < ud::kBands;) {                 // every band shows the group the engine finds it in
+        const int end = ud::GroupEnd(patch, at);
+        SetGroup(patch, at, end);
+        at = end + 1;
+    }
+    for (int band = 0; band < ud::kBands; ++band) {      // ... and no group is longer than its memory
+        const int head = ud::GroupHead(patch, band);
+        patch.band[head].time_ms = WithinF(patch.band[head].time_ms, ud::scale::kMinTimeMs, LongestTimeMs(patch, head));
+    }
+    return patch;
+}
+
+
+// ---- tempo ---------------------------------------------------------------------------------------------------------------
+// Not the original's. A patch has a tempo of its own (or follows the host's, "Sync to host"), and each band's TIME, TAP
+// and SPEED can be a note's length instead of a number - as the delays of an Axe-FX: TIME the delay, TAP where in the
+// loop the band is heard, SPEED the length of one turn of its modulation. What a note comes to at a tempo is worked out
+// where the patch is played (Resolve): the patch keeps its numbers, as the original's, and beside them which note each
+// stands for (Tempo).
+
+/// A note's length in whole notes, as Axe-FX lists them: straight, dotted and triplet from 1 to 1/64, then 2, 3, 4, 4/3,
+/// 5/4 and the 64ths that are not already there.
+struct NoteValue {
+    const wchar_t* name;
+    int numerator;
+    int denominator;
+};
+
+constexpr NoteValue kNotes[] = {
+    {L"1", 1, 1},
+    {L"1 Dot", 3, 2},
+    {L"1 Trip", 2, 3},
+    {L"1/2", 1, 2},
+    {L"1/2 Dot", 3, 4},
+    {L"1/2 Trip", 1, 3},
+    {L"1/4", 1, 4},
+    {L"1/4 Dot", 3, 8},
+    {L"1/4 Trip", 1, 6},
+    {L"1/8", 1, 8},
+    {L"1/8 Dot", 3, 16},
+    {L"1/8 Trip", 1, 12},
+    {L"1/16", 1, 16},
+    {L"1/16 Dot", 3, 32},
+    {L"1/16 Trip", 1, 24},
+    {L"1/32", 1, 32},
+    {L"1/32 Dot", 3, 64},
+    {L"1/32 Trip", 1, 48},
+    {L"1/64", 1, 64},
+    {L"1/64 Dot", 3, 128},
+    {L"1/64 Trip", 1, 96},
+    {L"2", 2, 1},
+    {L"3", 3, 1},
+    {L"4", 4, 1},
+    {L"4/3", 4, 3},
+    {L"5/4", 5, 4},
+    {L"5/64", 5, 64},
+    {L"7/64", 7, 64},
+    {L"9/64", 9, 64},
+    {L"5/32", 5, 32},
+    {L"11/64", 11, 64},
+    {L"13/64", 13, 64},
+    {L"7/32", 7, 32},
+    {L"15/64", 15, 64},
+    {L"17/64", 17, 64},
+    {L"9/32", 9, 32},
+    {L"19/64", 19, 64},
+    {L"5/16", 5, 16},
+    {L"21/64", 21, 64},
+    {L"11/32", 11, 32},
+    {L"23/64", 23, 64},
+    {L"25/64", 25, 64},
+    {L"13/32", 13, 32},
+    {L"27/64", 27, 64},
+    {L"7/16", 7, 16},
+    {L"29/64", 29, 64},
+    {L"15/32", 15, 32},
+    {L"31/64", 31, 64},
+    {L"33/64", 33, 64},
+    {L"17/32", 17, 32},
+    {L"35/64", 35, 64},
+    {L"9/16", 9, 16},
+    {L"37/64", 37, 64},
+    {L"19/32", 19, 32},
+    {L"39/64", 39, 64},
+    {L"5/8", 5, 8},
+    {L"41/64", 41, 64},
+    {L"21/32", 21, 32},
+    {L"43/64", 43, 64},
+    {L"11/16", 11, 16},
+    {L"45/64", 45, 64},
+    {L"23/32", 23, 32},
+    {L"47/64", 47, 64},
+    {L"49/64", 49, 64},
+    {L"25/32", 25, 32},
+    {L"51/64", 51, 64},
+    {L"13/16", 13, 16},
+    {L"53/64", 53, 64},
+    {L"27/32", 27, 32},
+    {L"55/64", 55, 64},
+    {L"7/8", 7, 8},
+    {L"57/64", 57, 64},
+    {L"29/32", 29, 32},
+    {L"59/64", 59, 64},
+    {L"15/16", 15, 16},
+    {L"61/64", 61, 64},
+    {L"31/32", 31, 32},
+    {L"63/64", 63, 64},
+};
+constexpr int kNoteCount = static_cast<int>(sizeof(kNotes) / sizeof(kNotes[0]));      // 78; a note is 1 .. 78, 0: none
+static_assert(kNoteCount == 78, "the list of Axe-FX");
+
+constexpr float kTempoLeast = 30.0f, kTempoMost = 300.0f, kTempoAtFirst = 120.0f;
+
+constexpr double NoteWholes(int note) {
+    return note >= 1 && note <= kNoteCount ? static_cast<double>(kNotes[note - 1].numerator) / kNotes[note - 1].denominator : 0.0;
+}
+
+/// How long a note is at `bpm` quarter notes a minute.
+constexpr double NoteMs(int note, double bpm) { return NoteWholes(note) * 4.0 * 60000.0 / (bpm > 1.0 ? bpm : 1.0); }
+
+/// The notes from the shortest to the longest.
+struct NoteOrder {
+    int note[kNoteCount] = {};
+    int rank[kNoteCount + 1] = {};
+    constexpr NoteOrder() {
+        for (int at = 0; at < kNoteCount; ++at) {
+            note[at] = at + 1;
+        }
+        for (int at = 1; at < kNoteCount; ++at) {
+            for (int back = at; back > 0 && NoteWholes(note[back]) < NoteWholes(note[back - 1]); --back) {
+                const int kept = note[back];
+                note[back] = note[back - 1];
+                note[back - 1] = kept;
+            }
+        }
+        for (int at = 0; at < kNoteCount; ++at) {
+            rank[note[at]] = at;
+        }
+    }
+};
+constexpr NoteOrder kNoteOrder{};
+
+/// The note `steps` longer (or shorter) than `note`, as far as the list goes.
+constexpr int NoteStep(int note, int steps) {
+    if (note < 1 || note > kNoteCount) {
+        return note;
+    }
+    return kNoteOrder.note[Within(kNoteOrder.rank[note] + steps, 0, kNoteCount - 1)];
+}
+
+/// A patch's tempo and which of its bands' values are notes: TIME, TAP, SPEED - 0 where the value is a number.
+struct Tempo {
+    float bpm = kTempoAtFirst;
+    std::uint8_t time[ud::kBands] = {};
+    std::uint8_t tap[ud::kBands] = {};
+    std::uint8_t speed[ud::kBands] = {};
+};
+constexpr int kTempoBytes = 4 + 3 * ud::kBands;
+
+bool SameTempo(const Tempo& one, const Tempo& other) {
+    return one.bpm == other.bpm && std::memcmp(one.time, other.time, sizeof(one.time)) == 0
+        && std::memcmp(one.tap, other.tap, sizeof(one.tap)) == 0 && std::memcmp(one.speed, other.speed, sizeof(one.speed)) == 0;
+}
+
+/// Which note a band's field stands for; 0: none. Only TIME, TAP and SPEED can be notes.
+int NoteOf(const Tempo& tempo, int band, Field field) {
+    if (band < 0 || band >= ud::kBands) {
+        return 0;
+    }
+    switch (field) {
+        case Field::Time:  return tempo.time[band];
+        case Field::Tap:   return tempo.tap[band];
+        case Field::Speed: return tempo.speed[band];
+        default:           return 0;
+    }
+}
+
+constexpr bool CanBeNote(Field field) { return field == Field::Time || field == Field::Tap || field == Field::Speed; }
+
+void SetNote(Tempo& tempo, int band, Field field, int note) {
+    const std::uint8_t value = static_cast<std::uint8_t>(note >= 1 && note <= kNoteCount ? note : 0);
+    if (field == Field::Time) {
+        tempo.time[band] = value;
+    } else if (field == Field::Tap) {
+        tempo.tap[band] = value;
+    } else if (field == Field::Speed) {
+        tempo.speed[band] = value;
+    }
+}
+
+Tempo SaneTempo(const Tempo& from) {
+    Tempo tempo = from;
+    tempo.bpm = tempo.bpm == tempo.bpm ? WithinF(tempo.bpm, kTempoLeast, kTempoMost) : kTempoAtFirst;
+    for (int band = 0; band < ud::kBands; ++band) {
+        tempo.time[band] = tempo.time[band] <= kNoteCount ? tempo.time[band] : 0;
+        tempo.tap[band] = tempo.tap[band] <= kNoteCount ? tempo.tap[band] : 0;
+        tempo.speed[band] = tempo.speed[band] <= kNoteCount ? tempo.speed[band] : 0;
+    }
+    return tempo;
+}
+
+/// The patch as it plays at `bpm`: a TIME that is a note is that note's length (within what the group's memory holds),
+/// a TAP that is a note is where that note ends in the loop of its group's TIME (within 0 .. 100 %). SPEED is not here:
+/// its pace goes to the engine by itself (RateOf), finer than the steps of SPEED.
+ud::Patch Resolve(const ud::Patch& raw, const Tempo& tempo, double bpm) {
+    ud::Patch patch = raw;
+    for (int band = 0; band < ud::kBands; ++band) {
+        if (tempo.time[band] != 0 && ud::GroupHead(patch, band) == band) {
+            patch.band[band].time_ms = WithinF(static_cast<float>(NoteMs(tempo.time[band], bpm)), ud::scale::kMinTimeMs, LongestTimeMs(patch, band));
+        }
+    }
+    for (int band = 0; band < ud::kBands; ++band) {
+        if (tempo.tap[band] != 0) {
+            const float loop = patch.band[ud::GroupHead(patch, band)].time_ms;
+            patch.band[band].tap = loop > 0.0f ? WithinF(static_cast<float>(100.0 * NoteMs(tempo.tap[band], bpm) / loop), 0.0f, 100.0f) : 100.0f;
+        }
+    }
+    return patch;
+}
+
+// Apply offsets once to an unmodified sound. Midpoint is an exact bypass. The effect
+// follows the active voices, their group owners, note locks and the preset's tail.
+// The macros' rules, for offsets `d` on the lines of `bands` (a bit each; the head of a group carries its TIME,
+// FEEDBACK and HIGH CUT). `role`: what C2 does - 1 the patch's own, 2 time, 3 decay, 4 offbeats. `contrast` draws the
+// lines' levels apart from the loudest of them (> 0) or together (< 0).
+void ShapeWith(ud::Patch& patch, const Tempo& tempo, int place, const float* d, int role, unsigned bands, float contrast) {
+    bool used[ud::kBands] = {};
+    float longest = 0.02f;
+    float loudest = 0.f;
+    for (int i = 0; i < ud::kBands; ++i) {
+        if (!patch.band[i].on) continue;
+        const int h = ud::GroupHead(patch, i);
+        used[h] = true;
+        longest = std::fmax(longest, patch.band[h].time_ms);
+        if (bands >> i & 1u) loudest = std::fmax(loudest, patch.band[i].level);
+    }
+    const bool tail = role == 3 || (role == 1 && TailProgram(place));
+    const auto ten = [](float x) { return WithinF(x, 0.f, 10.f); };
+    for (int i = 0; i < ud::kBands; ++i) {
+        auto& b = patch.band[i];
+        if (!(bands >> i & 1u)) continue;
+        if (used[i]) {
+            const float late = b.time_ms / longest;
+            if (role != 4 && !tail && d[1] && !tempo.time[i]) {
+                b.time_ms = WithinF(b.time_ms * std::exp2(d[1]), ud::scale::kMinTimeMs, LongestTimeMs(patch, i));
+            }
+            // Reverb decay is weighted towards long loops, not a second delay multiplier.
+            const float change = d[4] * 3.f + (tail ? d[1] * late * 4.f : 0.f);
+            if (change) b.feedback = WithinF(b.feedback + change, 0.f, std::fmax(8.5f, b.feedback));
+            if (d[5]) b.high_cut = ten(b.high_cut - 6.f * d[5]);
+        }
+        if (!b.on) continue;
+        if (d[0]) b.level = ten(b.level * (1.f + 0.65f * d[0]));
+        if (role == 4 && d[1]) b.level = ten(b.level + ((i & 1) ? 2.f : -2.f) * d[1]);
+        if (contrast) b.level = ten(loudest - (loudest - b.level) * (1.f + contrast));
+        if (d[2]) b.depth = ten(b.depth + 5.f * d[2]);
+        if (d[3] || d[7]) {
+            const float side = b.pan == 0.f ? ((i & 1) ? 1.f : -1.f) : (b.pan > 0.f ? 1.f : -1.f);
+            const float pan = d[3] < 0 ? b.pan * (1.f + d[3]) : b.pan + (side * 10.f - b.pan) * d[3];
+            b.pan = WithinF(pan + d[7] * 10.f, -10.f, 10.f);
+        }
+        if (d[6] && !tempo.speed[i] && !b.sync) b.speed = ten(b.speed + 3.f * d[6]);
+    }
+}
+
+/// The macros the controls are mapped to, where they stand.
+void ShapeVoices(ud::Patch& patch, const Tempo& tempo, int place, const ud::ControlSetting* maps, const float* positions) {
+    float d[kControls] = {};
+    bool changed = false;
+    for (int i = 0; i < kControls; ++i) {
+        if (IsMacro(maps[i])) d[i] = 2.f * positions[i] - 1.f;
+        changed |= d[i] != 0;
+    }
+    if (!changed) return;
+    ShapeWith(patch, tempo, place, d, IsMacro(maps[1]) ? maps[1].band : 1, kEveryBand, 0.f);
+}
+
+/// What Expression moves at a place: the factory sheet's recipe - not for a demo loaded there, whose sound is another -,
+/// else the macros the user has tagged for it, all the way on every line.
+struct ExpressionPlan {
+    const ExpressionRecipe* recipe = nullptr;
+    float macro[kControls] = {};
+    float contrast = 0.f;
+    unsigned bands = kEveryBand;
+    int role = 1;
+    bool any = false;
+};
+ExpressionPlan PlanOf(int place, int scene, unsigned tagged) {
+    ExpressionPlan plan;
+    plan.recipe = !IsUser(place) && scene == 0 ? RecipeOfNumber(NumberOf(place)) : nullptr;
+    if (plan.recipe != nullptr) {
+        for (int i = 0; i < kControls; ++i) plan.macro[i] = plan.recipe->macro[i];
+        plan.contrast = plan.recipe->contrast;
+        plan.bands = plan.recipe->bands;
+        plan.any = true;
+        return plan;
+    }
+    plan.role = scene ? SceneRole(scene) : 1;
+    for (int i = 0; i < kControls; ++i) {
+        plan.macro[i] = (tagged >> i & 1u) ? 1.f : 0.f;
+        plan.any = plan.any || plan.macro[i] != 0.f;
+    }
+    return plan;
+}
+
+/// Expression on top of whatever else has shaped the sound; at 0.5 nothing changes.
+void ShapeExpression(ud::Patch& patch, const Tempo& tempo, int place, const ExpressionPlan& plan, float position) {
+    const float e = 2.f * position - 1.f;
+    if (!plan.any || e == 0.f) return;
+    float d[kControls] = {};
+    for (int i = 0; i < kControls; ++i) d[i] = WithinF(plan.macro[i] * e, -1.f, 1.f);
+    ShapeWith(patch, tempo, place, d, plan.role, plan.bands, plan.contrast * e);
+}
+
+/// What Expression does at a place, as the window and the host write it: "Tape Speed", "Feedback + Rate", or nothing.
+std::wstring ExpressionNameOf(const ExpressionPlan& plan, int place) {
+    if (plan.recipe != nullptr) {
+        return plan.recipe->name;
+    }
+    std::wstring name;
+    for (int i = 0; i < kControls; ++i) {
+        if (plan.macro[i] == 0.f) continue;
+        if (!name.empty()) name += L" + ";
+        name += MacroName(i, place, plan.role);
+    }
+    return name;
+}
+
+/// The host's text of Expression: "Tape Speed 63%", or "63%" where it moves nothing.
+void ExpressionText(const ExpressionPlan& plan, int place, double position, wchar_t* text, std::size_t room) {
+    const std::wstring name = ExpressionNameOf(plan, place);
+    const int percent = static_cast<int>(std::floor(100.0 * position + 0.5));
+    if (name.empty()) {
+        std::swprintf(text, room, L"%d%%", percent);
+    } else {
+        std::swprintf(text, room, L"%ls %d%%", name.c_str(), percent);
+    }
+}
+
+/// The pace of a band's modulation when its SPEED is a note: one turn a note, in Hz; 0 when it is not.
+float RateOf(const Tempo& tempo, int band, double bpm) {
+    return tempo.speed[band] != 0 ? static_cast<float>(1000.0 / NoteMs(tempo.speed[band], bpm)) : 0.0f;
+}
+
+bool AnyNote(const Tempo& tempo) {
+    for (int band = 0; band < ud::kBands; ++band) {
+        if (tempo.time[band] != 0 || tempo.tap[band] != 0 || tempo.speed[band] != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The number a text begins with: digits, with one point among them. False: none.
+bool ReadNumber(const char* text, double& value, const char*& after) {
+    double number = 0.0, scale = 1.0;
+    int digits = 0;
+    bool after_point = false;
+    const char* at = text;
+    for (; (*at >= '0' && *at <= '9') || (*at == '.' && !after_point); ++at) {
+        if (*at == '.') {
+            after_point = true;
+            continue;
+        }
+        ++digits;
+        if (after_point) {
+            scale *= 0.1;
+            number += (*at - '0') * scale;
+        } else {
+            number = number * 10.0 + (*at - '0');
+        }
+    }
+    after = at;
+    value = number;
+    return digits > 0;
+}
+
+/// Where a control is to stand for a text: its last word as ControlText writes it ("4.5", "L2.5", "C", "oFF", "63%"),
+/// for a control that is assigned a value of its parameter (DELAY TIME: the percentage); with "%" - and for a
+/// control assigned to nothing - how far along it is. False: the text says none of that.
+bool ControlPositionOfText(const ud::ControlSetting& setting, const Steinberg_Vst_TChar* text, float& position) {
+    int end = 0;
+    while (end < 128 && text[end] != 0) {
+        ++end;
+    }
+    while (end > 0 && text[end - 1] == u' ') {
+        --end;
+    }
+    int start = end;
+    while (start > 0 && text[start - 1] != u' ') {
+        --start;
+    }
+    if (start == end || end - start > 30) {
+        return false;
+    }
+    char word[32] = {};
+    for (int at = start; at < end; ++at) {
+        word[at - start] = static_cast<char>(text[at] < 128 ? text[at] : '?');
+    }
+    const bool assigned = !IsMacro(setting) && setting.target != ud::ControlTarget::Off;
+    const Field field = FieldOf(setting.target);
+    const bool pan = assigned && (field == Field::Pan || field == Field::DirectPan);
+    if (pan && (word[0] == 'C' || word[0] == 'c') && word[1] == '\0') {
+        position = PositionOf(setting, 0.0f);
+        return true;
+    }
+    if (assigned && (field == Field::LowCut || field == Field::HighCut) && (word[0] == 'o' || word[0] == 'O')
+        && (word[1] == 'f' || word[1] == 'F') && (word[2] == 'f' || word[2] == 'F') && word[3] == '\0') {
+        position = PositionOf(setting, 0.0f);
+        return true;
+    }
+    double sign = 1.0;
+    const char* number = word;
+    if (pan && (word[0] == 'L' || word[0] == 'l')) {
+        sign = -1.0;
+        ++number;
+    } else if (pan && (word[0] == 'r' || word[0] == 'R')) {
+        ++number;
+    } else if (word[0] == '-' || word[0] == '+') {
+        sign = word[0] == '-' ? -1.0 : 1.0;
+        ++number;
+    }
+    double value = 0.0;
+    const char* after = nullptr;
+    if (!ReadNumber(number, value, after) || (*after != '\0' && !(*after == '%' && after[1] == '\0'))) {
+        return false;
+    }
+    value *= sign;
+    if (!assigned || (*after == '%' && field != Field::Time)) {
+        position = WithinF(static_cast<float>(value / 100.0), 0.0f, 1.0f);
+    } else {
+        position = PositionOf(setting, static_cast<float>(value));
+    }
+    return true;
+}
+
+
+// ---- what a project keeps ------------------------------------------------------------------------------------------------
+// "UDMT", a version, then numbers of 32 bits, low byte first:
+//     8  the patch, by its number as displayed (11 is 0.1.1) - the number and not the place: the list may grow
+//    12  a number no longer used (0)
+//    16  the bypass (1: on)
+//    20  LEVEL in tenths of a decibel (-35 is -3.5 dB)
+// and from version 4 (0.4.0, the window that edits) on:
+//    24  how many controls follow (8), each: where it stands (a float, 0..1), its parameter (ud::ControlTarget), its
+//        band (1..8), and the values at its two ends (floats) - 20 bytes
+//        then the bytes of one edited patch (376 now), and how many follow: each the patch's number and the patch
+//        itself (PutPatch) - only the patches the window has changed, and the user patch that is chosen (so that the
+//        project sounds the same where the user's bank holds something else, or nothing)
+// and from version 5 (0.5.0, the user's patches) on:
+//        the bytes of one name (100 now), and how many follow: each a user patch's number (1001 is U1) and its name,
+//        48 characters of UTF-16 - of the user patches among the edited ones
+// and from version 6 (0.6.0, the tempo) on:
+//        each edited patch's record goes on with its tempo (PutTempo, 28 bytes: 404 a record now); after the names, how
+//        many bytes the plug-in's own settings take (4 now), and they: Sync to host (1: on).
+// Version 1 - 0.1.0 - wrote the first sixteen bytes and had no bypass; version 2 - 0.2.0 - the first twenty; version 3
+// - 0.3.0 - twenty-four. A later version may add to these bytes, not change them: a reader takes what it knows of a
+// record and steps over the rest.
+
+constexpr std::uint32_t kStateVersion = 6;
+constexpr int kHeadBytes = 24;
+constexpr int kSecondVersionBytes = 20;
+constexpr int kFirstVersionBytes = 16;
+constexpr int kControlBytes = 20;
+constexpr int kBandBytes = 8 + 9 * 4;
+constexpr int kPatchBytes = ud::kBands * kBandBytes + 5 * 4;       // 372
+constexpr int kEditedBytes = 4 + kPatchBytes;                       // the number in front (versions 4, 5) ...
+constexpr int kTempoEditedBytes = kEditedBytes + kTempoBytes;       // ... and the tempo behind (from version 6)
+constexpr int kNameBytes = 4 + 2 * kNameRoom;                       // a name
+constexpr int kSettingsBytes = 4;
+// From 0.3.1 the settings may end in "EX01", where Expression stands (a float) and the macros the user has given it (a
+// bit each) - only when it is off its middle or has macros: a project without it is byte for byte what 0.3.0 wrote, and
+// 0.3.0 steps over the record as over any it does not know.
+constexpr int kExpressionBytes = 12;
+
+// The active sound stays in the normal edit buffer. Only the opposite side is parked.
+// Mix overrides never mutate a bank slot. Global gain and bypass are not part of A/B.
+struct SoundSlot {
+    int place = -1;
+    int scene = 0;
+    ud::Patch patch = ud::BlankPatch();
+    Tempo tempo;
+    bool sync = false;
+    float position[kControls] = {};
+    ud::ControlSetting control[kControls] = {};
+};
+// Afterhours is an editor bank, not a new range of the automatable program
+// parameter. A performance is a draft, just like editing an existing sound.
+// Never renumber the scene IDs: sessions also retain the actual voices and pins.
+struct Performance {
+    const wchar_t* title;
+    const wchar_t* family;
+    const wchar_t* start;
+    const wchar_t* finish;
+    const wchar_t* cue;
+    int bpm, duration;
+    float wet, dry, trim;
+};
+constexpr Performance kShows[] = {
+    {L"Glass Orchard", L"CHORUS", L"Silk", L"Orchestra", L"Let a bright add9 chord ring. Sweep to B for eight moving voices.", 96, 1, 7.6f, 9.6f, -2},
+    {L"Neon Hocket", L"PULSE", L"Left hand", L"Right hand", L"Play muted eighths. The accents trade places over a dotted pulse.", 116, 1, 8.6f, 9.6f, -2},
+    {L"Velvet Eclipse", L"SPACE", L"Room", L"Cathedral", L"Hold a high note. Let the room open behind it over eight seconds.", 80, 2, 7.5f, 9.4f, -2},
+    {L"Paper Planets", L"ORBIT", L"Scatter", L"Gravity", L"Try a single harmonic. The golden-ratio echoes converge in the centre.", 104, 1, 8.4f, 9.6f, -2},
+    {L"Borrowed Wings", L"LEAD", L"Close lead", L"Wide flight", L"Play a legato line. Use Space to bring the two answering voices forward.", 90, 1, 8.5f, 9.8f, -2},
+    {L"Slow Bloom", L"SWELL", L"Fade in", L"Disappear", L"Strike a chord and mute it. No dry attack: the last taps carry the melody.", 72, 2, 9.5f, 0, -2},
+    {L"Prism Steps", L"RHYTHM", L"Straight", L"Triplets", L"Leave gaps in the riff. Straight and triplet voices share the same grid.", 110, 1, 8.7f, 9.7f, -2},
+    {L"Oxide Halo", L"TAPE", L"New reel", L"Worn reel", L"Play sparse blues bends. Sweep to B for softer highs and wandering pitch.", 85, 2, 8.2f, 9.8f, -2},
+    {L"Rain on Mercury", L"CLUSTER", L"Raindrops", L"Downpour", L"Short, high stabs work best. Try Randomize with Time locked.", 122, 1, 8.0f, 9.6f, -2},
+    {L"Parallax", L"STEREO", L"West", L"East", L"Play one muted note and listen on headphones. Sweep to reverse the arc.", 125, 1, 8.8f, 9.3f, -2},
+    {L"Zero Gravity", L"SPACE", L"Ice", L"Vapour", L"Volume swells into four paired delay lines. Raise Brightness for more air.", 76, 2, 8.3f, 8.7f, -2},
+    {L"Last Train Home", L"FINALE", L"Platform", L"Horizon", L"Play a two-note motif. Sweep to B and let the last chord dissolve.", 100, 2, 8.2f, 9.6f, -2}
+};
+constexpr int kShowCount = static_cast<int>(sizeof(kShows) / sizeof(kShows[0]));
+
+// Numbers below are musical panel units. Keep times fixed between pins on
+// rhythmic patches: exchange accent weights instead of bending held notes.
+void ScoreScene(SoundSlot& sound, int id, bool wide) {
+    const auto& score = kShows[id - 1];
+    auto& p = sound.patch;
+    p = ud::BlankPatch();
+    p.effect_level = score.wet;
+    p.direct_level = score.dry;
+    p.level_db = score.trim;
+    sound.scene = id;
+    sound.tempo = Tempo{};
+    sound.tempo.bpm = static_cast<float>(score.bpm);
+    const auto pick = [wide](float a, float b) { return wide ? b : a; };
+    for (int i = 0; i < 8; ++i) {
+        auto& v = p.band[i];
+        v.on = true;
+        const int side = (i & 1) ? 1 : -1;
+        const int pair = i / 2;
+        const float t = i / 7.f;
+        const auto note = [&](int index) {
+            sound.tempo.time[i] = static_cast<std::uint8_t>(index);
+            return static_cast<float>(NoteMs(index, score.bpm));
+        };
+        v.low_cut = 2.2f + .2f * pair;
+        v.high_cut = 2.5f + 1.7f * t;
+        v.pan = side * (9.8f - .65f * pair);
+        v.speed = 1.9f + .34f * ((i * 5) % 8);
+        v.depth = .8f;
+        switch (id) {
+            case 1: {
+                constexpr float ms[] = {10.9f, 14.3f, 19.7f, 23.9f, 29.3f, 35.1f, 43.7f, 52.3f};
+                v.time_ms = ms[i];
+                v.level = pick(8.1f - 1.12f * pair, 7.2f - .21f * pair);
+                v.depth = pick(3.1f, 4.6f) - .37f * pair;
+                v.pan = side * pick(5.6f + pair, 10.f - .48f * pair);
+                v.feedback = pick(.1f, 1.6f) + .2f * pair;
+                v.high_cut = 1.3f + .5f * pair;
+                break;
+            }
+            case 2: {
+                constexpr int beats[] = {13, 10, 11, 7, 13, 10, 11, 7};
+                constexpr float accent[] = {8.8f, 5.8f, 7.9f, 6.6f, 4.7f, 6.8f, 5.6f, 4.1f};
+                v.time_ms = note(beats[i]);
+                if (i >= 4) v.connect = static_cast<std::uint8_t>(1 + ((i + 1) % 4));
+                v.pan = side * pick(-9.f, 9.f);
+                v.level = accent[wide ? i ^ 1 : i];
+                v.feedback = i < 4 ? pick(2.6f, 4.3f) : 1.3f;
+                v.depth = 0;
+                v.high_cut += i < 4 ? 0.f : 2.f;
+                break;
+            }
+            case 3: {
+                constexpr float ms[] = {37, 53, 83, 113, 157, 223, 347, 463};
+                v.time_ms = ms[i];
+                v.tap = 43.f + 3.f * i;
+                v.connect = i < 2 ? 0 : static_cast<std::uint8_t>(i - 1);
+                v.pan = side * pick(5.1f + pair, 9.8f);
+                v.level = pick(7.9f - pair, 6.5f - .22f * pair);
+                v.feedback = pick(2.2f + .3f * pair, 6.6f - .38f * pair);
+                v.depth = pick(.6f, 1.8f) + .11f * pair;
+                v.high_cut = pick(2.8f, 4.8f) + .25f * i;
+                break;
+            }
+            case 4: {
+                v.time_ms = 674.f * std::pow(.618034f, 7.f - i);
+                v.pan = side * pick(10.f - .4f * i, 10.f - 1.36f * i);
+                v.level = pick(7.5f - 1.1f * t, 5.5f + 2.5f * t);
+                v.feedback = pick(2.3f, 5.1f) + .6f * t;
+                v.depth = pick(.7f, 2.1f);
+                break;
+            }
+            case 5: {
+                constexpr float ms[] = {15, 24, 77, 111, 284, 397, 490, 622};
+                v.time_ms = ms[i];
+                v.pan = side * pick(3.f + .4f * pair, 9.8f - .7f * pair);
+                v.level = i < 2 ? pick(7.3f, 6.5f) : i < 4 ? 5.4f : pick(6.2f, 8.1f) - .68f * (i - 4);
+                v.feedback = i < 4 ? .3f : pick(2.8f, 5.4f);
+                v.depth = i < 2 ? pick(2.8f, 4.3f) : 1.1f;
+                v.high_cut = 1.6f + .67f * i;
+                break;
+            }
+            case 6: {
+                constexpr float ms[] = {61, 102, 161, 207, 273, 358, 441, 537};
+                v.time_ms = ms[i];
+                v.level = pick(3.5f + 5.3f * t, 6.7f - 3.8f * t);
+                v.pan = side * (2.f + 7.9f * t);
+                v.feedback = pick(2.8f, 6.8f);
+                v.depth = pick(1.1f, 2.7f);
+                v.high_cut = pick(5.4f - 3.f * t, 5.5f + t);
+                break;
+            }
+            case 7: {
+                constexpr int beats[] = {13, 10, 11, 7, 15, 12, 9, 7};
+                v.time_ms = note(beats[i]);
+                v.tap = i == 7 ? 83.33333f : 100.f;
+                v.level = ((i >= 4) == wide ? 8.6f : 4.1f) - .62f * (i % 4);
+                v.pan = side * (i < 4 ? 8.9f : -9.7f);
+                v.depth = 0;
+                v.feedback = i % 4 == 0 ? 1.3f : 3.6f;
+                break;
+            }
+            case 8: {
+                constexpr float ms[] = {69, 97, 148, 219, 308, 315, 474, 630};
+                v.time_ms = ms[i];
+                v.level = i == 4 || i == 5 ? 8.5f : 5.6f - .1f * i;
+                v.feedback = i == 4 || i == 5 ? pick(4.4f, 6.6f) : 1.5f;
+                v.pan = side * pick(5.5f, 9.9f);
+                v.speed = i == 1 || i == 6 ? 6.f : 1.8f + .2f * i;
+                v.depth = pick(.6f, 2.9f) * (v.speed > 5 ? .44f : 1.f);
+                v.high_cut = pick(2.1f, 6.4f);
+                v.low_cut = pick(2.f, 4.8f);
+                break;
+            }
+            case 9: {
+                constexpr float ms[] = {29, 41, 47, 66, 227, 237, 251, 281};
+                constexpr float pans[] = {-9, 3, 9, -4, 10, -10, -5, 6};
+                v.time_ms = ms[i];
+                v.pan = pans[i];
+                v.level = i < 4 ? pick(7.4f, 6.1f) : pick(5.f, 7.3f);
+                v.feedback = pick(1.3f, 5.7f);
+                v.depth = pick(.8f, 2.4f);
+                v.wave = ud::Wave::Triangle;
+                break;
+            }
+            case 10: {
+                v.time_ms = (i + 1) * 75.f;
+                v.pan = (20.f * t - 10.f) * pick(1, -1);
+                v.level = 8.5f - 2.8f * t;
+                v.feedback = 0;
+                v.depth = 0;
+                v.high_cut = 1.f + 4.f * t;
+                break;
+            }
+            case 11: {
+                constexpr float loops[] = {773, 941, 1171, 1373};
+                v.group_first = static_cast<std::uint8_t>(2 * pair + 1);
+                v.group_last = static_cast<std::uint8_t>(2 * pair + 2);
+                v.time_ms = loops[pair];
+                v.tap = (i & 1) ? 36.f + 16.f * pair : 5.8f + 2.4f * pair;
+                v.pan = side * (pair % 2 ? -9.6f : 9.6f);
+                v.level = pick(7.4f - .21f * pair, 6.7f - .24f * pair);
+                v.feedback = pick(3.5f, 7.3f) - .25f * pair;
+                v.high_cut = pick(1.7f, 5.5f);
+                v.depth = pick(.6f, 2.8f);
+                v.speed = 1.6f + .3f * i;
+                break;
+            }
+            case 12: {
+                constexpr float ms[] = {19, 31, 150, 300, 450, 600, 217, 367};
+                constexpr float dry[] = {6.5f, 6.5f, 8.4f, 6.3f, 7.9f, 6.7f, 3.4f, 3.2f};
+                constexpr float horizon[] = {5.7f, 5.8f, 6.4f, 6.7f, 6.8f, 6.5f, 6.3f, 6.1f};
+                v.time_ms = i >= 2 && i < 6 ? note(i == 2 ? 13 : i == 3 ? 10 : i == 4 ? 11 : 7) : ms[i];
+                v.connect = i < 6 ? 0 : static_cast<std::uint8_t>(i - 2);
+                v.level = pick(dry[i], horizon[i]);
+                v.feedback = i < 2 ? 0.f : pick(2.5f, i < 6 ? 5.6f : 6.3f);
+                v.depth = i < 2 ? 3.9f : pick(.3f, 2.2f);
+                v.high_cut = pick(2.7f, 4.7f);
+                break;
+            }
+        }
+    }
+}
+
+struct MixHold {
+    enum : unsigned { Effect = 1, Direct = 2, Pan = 4, Level = 8, Bpm = 16, Sync = 32, Send = 64,
+                      Pair = Effect | Direct, All = 127 };
+    unsigned mask = 0;
+    float effect = 0, direct = 0, pan = 0, level = 0, bpm = 120;
+    bool sync = false;
+    static unsigned Bit(Field field) {
+        switch (field) {
+            case Field::EffectLevel: return Effect;
+            case Field::DirectLevel: return Direct;
+            case Field::DirectPan: return Pan;
+            case Field::PatchLevel: return Level;
+            default: return 0;
+        }
+    }
+    void Apply(ud::Patch& patch) const {
+        if (mask & Effect) patch.effect_level = effect;
+        if (mask & Direct) patch.direct_level = direct;
+        if (mask & Send) patch.direct_level = 0;
+        if (mask & Pan) patch.direct_pan = pan;
+        if (mask & Level) patch.level_db = level;
+    }
+    bool Same(const MixHold& other) const {
+        return mask == other.mask && effect == other.effect && direct == other.direct && pan == other.pan
+            && level == other.level && bpm == other.bpm && sync == other.sync;
+    }
+};
+// Morph lives in the project, not the factory/user bank. Two independent pins:
+// writing the in-between sound does not move either endpoint or the Compare slot.
+struct MorphMemory {
+    SoundSlot pin[2];
+    float position = 0;
+    unsigned switches = 1, duration = 1;
+    bool Used() const { return pin[0].place >= 0 || pin[1].place >= 0 || switches != 1 || duration != 1; }
+    bool Ready() const { return pin[0].place >= 0 && pin[1].place >= 0; }
+};
+struct CompareState {
+    SoundSlot other;
+    MixHold hold;
+    bool side_b = false;
+    MorphMemory morph;
+};
+struct EditPoint {
+    SoundSlot current;
+    CompareState compare;
+    int output = kLevelZeroStep;
+    bool bypass = false;
+};
+struct EditStep {
+    bool background = false, navigation = false;
+    EditPoint before, after;
+    std::wstring title;
+};
+bool SameMapping(const ud::ControlSetting& a, const ud::ControlSetting& b) {
+    return a.target == b.target && a.band == b.band && a.minimum == b.minimum && a.maximum == b.maximum;
+}
+bool SameSound(const SoundSlot& a, const SoundSlot& b) {
+    if (a.scene != b.scene || a.place != b.place || a.sync != b.sync || !SamePatch(a.patch, b.patch) || !SameTempo(a.tempo, b.tempo)) return false;
+    for (int i = 0; i < kControls; ++i) {
+        if (a.position[i] != b.position[i] || !SameMapping(a.control[i], b.control[i])) return false;
+    }
+    return true;
+}
+bool SameMorph(const MorphMemory& a, const MorphMemory& b) {
+    return a.position == b.position && a.switches == b.switches && a.duration == b.duration
+        && SameSound(a.pin[0], b.pin[0]) && SameSound(a.pin[1], b.pin[1]);
+}
+// Optional, tagged extension of v6's length-prefixed settings. Old readers skip it.
+constexpr int kCompareBytes = 44 + kPatchBytes + kTempoBytes + kControls * kControlBytes;
+
+/// What a project keeps of the plug-in.
+struct Kept {
+    CompareState compare;
+    int scene = 0;
+    int place = 0;
+    bool bypassed = false;
+    int level_step = kLevelZeroStep;
+    float position[kControls] = {};
+    ud::ControlSetting control[kControls] = {};
+    std::vector<int> edited_places;                 // in the list's order ...
+    std::vector<ud::Patch> edited_patches;          // ... and what each of them is now
+    std::vector<Tempo> edited_tempos;               // ... and its tempo
+    std::vector<int> named_places;                  // user patches among them ...
+    std::vector<std::wstring> names;                // ... and their names
+    bool sync = false;                              // Sync to host
+    float expression = 0.5f;                        // where Expression stands (0.3.1) ...
+    unsigned expression_macros = 0;                 // ... and the macros the user has given it
+};
+
+void PutNumber(unsigned char* to, std::uint32_t value) {
+    for (int byte = 0; byte < 4; ++byte) {
+        to[byte] = static_cast<unsigned char>(value >> (8 * byte));
+    }
+}
+
+std::uint32_t TakeNumber(const unsigned char* from) {
+    return from[0] | (from[1] << 8) | (from[2] << 16) | (static_cast<std::uint32_t>(from[3]) << 24);
+}
+
+void PutFloat(unsigned char* to, float value) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    PutNumber(to, bits);
+}
+
+float TakeFloat(const unsigned char* from) {
+    const std::uint32_t bits = TakeNumber(from);
+    float value = 0.0f;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+/// A patch as bytes: for each band its eight switches and choices, a byte each, and its nine knobs as floats; then
+/// EFFECT LEVEL, DIRECT LEVEL, DIRECT PAN, the dry sound's way and LEVEL.
+void PutPatch(unsigned char* to, const ud::Patch& patch) {
+    for (int band = 0; band < ud::kBands; ++band) {
+        const ud::BandParams& params = patch.band[band];
+        unsigned char* at = to + band * kBandBytes;
+        at[0] = params.on ? 1 : 0;
+        at[1] = params.input_on ? 1 : 0;
+        at[2] = params.connect;
+        at[3] = params.phase_reverse ? 1 : 0;
+        at[4] = params.group_first;
+        at[5] = params.group_last;
+        at[6] = params.sync;
+        at[7] = static_cast<unsigned char>(params.wave);
+        const float knobs[9] = {params.time_ms, params.low_cut, params.high_cut, params.feedback, params.tap,
+                                params.speed, params.depth, params.pan, params.level};
+        for (int knob = 0; knob < 9; ++knob) {
+            PutFloat(at + 8 + 4 * knob, knobs[knob]);
+        }
+    }
+    unsigned char* at = to + ud::kBands * kBandBytes;
+    PutFloat(at, patch.effect_level);
+    PutFloat(at + 4, patch.direct_level);
+    PutFloat(at + 8, patch.direct_pan);
+    PutNumber(at + 12, patch.dry_way == ud::DryWay::Analogue ? 0u : 1u);
+    PutFloat(at + 16, patch.level_db);
+}
+
+ud::Patch TakePatch(const unsigned char* from, int place = -1) {
+    ud::Patch patch = ud::BlankPatch();
+    for (int band = 0; band < ud::kBands; ++band) {
+        ud::BandParams& params = patch.band[band];
+        const unsigned char* at = from + band * kBandBytes;
+        params.on = at[0] != 0;
+        params.input_on = at[1] != 0;
+        params.connect = at[2];
+        params.phase_reverse = at[3] != 0;
+        params.group_first = at[4];
+        params.group_last = at[5];
+        params.sync = at[6];
+        params.wave = static_cast<ud::Wave>(at[7] < 4 ? at[7] : 0);
+        float* knobs[9] = {&params.time_ms, &params.low_cut, &params.high_cut, &params.feedback, &params.tap,
+                           &params.speed, &params.depth, &params.pan, &params.level};
+        for (int knob = 0; knob < 9; ++knob) {
+            *knobs[knob] = TakeFloat(at + 8 + 4 * knob);
+        }
+    }
+    const unsigned char* at = from + ud::kBands * kBandBytes;
+    patch.effect_level = TakeFloat(at);
+    patch.direct_level = TakeFloat(at + 4);
+    patch.direct_pan = TakeFloat(at + 8);
+    patch.dry_way = TakeNumber(at + 12) == 0 ? ud::DryWay::Analogue : ud::DryWay::Engine;
+    patch.level_db = TakeFloat(at + 16);
+    auto clean = Sane(patch);
+    // Some factory readings (e.g. Reverb 1's 697 ms) round up at the delay limit.
+    // Keep the identical factory reading on recall. The DSP still bounds its delay line.
+    if (place >= 0 && place < kFactoryPlaces) {
+        const auto& factory = FactoryPatch(place);
+        for (int i = 0; i < ud::kBands; ++i) {
+            const float nominal = factory.band[i].time_ms;
+            if (patch.band[i].time_ms == nominal && nominal > clean.band[i].time_ms &&
+                nominal - clean.band[i].time_ms <= 0.5f && ud::GroupHead(clean, i) == ud::GroupHead(factory, i) &&
+                ud::GroupEnd(clean, i) == ud::GroupEnd(factory, i)) {
+                clean.band[i].time_ms = nominal;
+            }
+        }
+    }
+    return clean;
+}
+
+/// A patch's tempo as bytes: the tempo (a float), then for each band its TIME's note, then the TAPs', the SPEEDs' - a
+/// byte each, 0 where the value is a number.
+void PutTempo(unsigned char* to, const Tempo& tempo) {
+    PutFloat(to, tempo.bpm);
+    for (int band = 0; band < ud::kBands; ++band) {
+        to[4 + band] = tempo.time[band];
+        to[4 + ud::kBands + band] = tempo.tap[band];
+        to[4 + 2 * ud::kBands + band] = tempo.speed[band];
+    }
+}
+
+Tempo TakeTempo(const unsigned char* from) {
+    Tempo tempo;
+    tempo.bpm = TakeFloat(from);
+    for (int band = 0; band < ud::kBands; ++band) {
+        tempo.time[band] = from[4 + band];
+        tempo.tap[band] = from[4 + ud::kBands + band];
+        tempo.speed[band] = from[4 + 2 * ud::kBands + band];
+    }
+    return SaneTempo(tempo);
+}
+
+void PutCompare(unsigned char* bytes, const CompareState& compare) {
+    const auto& hold = compare.hold;
+    const auto& other = compare.other;
+    std::memcpy(bytes, "AB01", 4);
+    PutNumber(bytes + 4, compare.side_b ? 1 : 0);
+    PutNumber(bytes + 8, hold.mask);
+    PutFloat(bytes + 12, hold.effect);
+    PutFloat(bytes + 16, hold.direct);
+    PutFloat(bytes + 20, hold.pan);
+    PutFloat(bytes + 24, hold.level);
+    PutFloat(bytes + 28, hold.bpm);
+    PutNumber(bytes + 32, hold.sync ? 1 : 0);
+    if (other.place < 0) return;
+    PutNumber(bytes + 36, NumberOf(other.place));
+    PutNumber(bytes + 40, other.sync ? 1 : 0);
+    PutPatch(bytes + 44, other.patch);
+    PutTempo(bytes + 44 + kPatchBytes, other.tempo);
+    auto* at = bytes + 44 + kPatchBytes + kTempoBytes;
+    for (int i = 0; i < kControls; ++i, at += kControlBytes) {
+        const auto& mapping = other.control[i];
+        PutFloat(at, other.position[i]);
+        PutNumber(at + 4, static_cast<unsigned>(mapping.target));
+        PutNumber(at + 8, mapping.band);
+        PutFloat(at + 12, mapping.minimum);
+        PutFloat(at + 16, mapping.maximum);
+    }
+}
+
+bool TakeCompare(const unsigned char* bytes, CompareState& compare) {
+    CompareState next;
+    auto& hold = next.hold;
+    auto& other = next.other;
+    if (TakeNumber(bytes + 4) > 1 || TakeNumber(bytes + 8) > MixHold::All ||
+        TakeNumber(bytes + 32) > 1 || TakeNumber(bytes + 40) > 1) return false;
+    next.side_b = TakeNumber(bytes + 4) != 0;
+    hold.mask = TakeNumber(bytes + 8);
+    hold.effect = TakeFloat(bytes + 12);
+    hold.direct = TakeFloat(bytes + 16);
+    hold.pan = TakeFloat(bytes + 20);
+    hold.level = TakeFloat(bytes + 24);
+    hold.bpm = TakeFloat(bytes + 28);
+    hold.sync = TakeNumber(bytes + 32) != 0;
+    if (!(hold.effect >= 0 && hold.effect <= 10 && hold.direct >= 0 && hold.direct <= 10 &&
+          hold.pan >= -10 && hold.pan <= 10 && hold.level >= ud::kLevelLowestDb && hold.level <= ud::kLevelHighestDb &&
+          hold.bpm >= kTempoLeast && hold.bpm <= kTempoMost)) return false;
+    const auto number = TakeNumber(bytes + 36);
+    if (number) {
+        other.place = PlaceOfNumber(static_cast<int>(number));
+        if (other.place < 0) return false;
+        other.sync = TakeNumber(bytes + 40) != 0;
+        other.patch = TakePatch(bytes + 44, other.place);
+        other.tempo = TakeTempo(bytes + 44 + kPatchBytes);
+        const auto* at = bytes + 44 + kPatchBytes + kTempoBytes;
+        for (int i = 0; i < kControls; ++i, at += kControlBytes) {
+            auto& mapping = other.control[i];
+            other.position[i] = TakeFloat(at);
+            const auto target = TakeNumber(at + 4), band = TakeNumber(at + 8);
+            if (!(other.position[i] >= 0 && other.position[i] <= 1) || !KnownTarget(target, i)
+                || band < 1 || band > ud::kBands) return false;
+            mapping.target = static_cast<ud::ControlTarget>(target);
+            mapping.band = static_cast<std::uint8_t>(band);
+            mapping.minimum = TakeFloat(at + 12);
+            mapping.maximum = TakeFloat(at + 16);
+            float least, most;
+            FullRange(FieldOf(mapping.target), least, most);
+            if (!(mapping.minimum >= least && mapping.minimum <= most && mapping.maximum >= least && mapping.maximum <= most)) return false;
+        }
+    } else if (next.side_b) {
+        return false;
+    }
+    compare = next;
+    return true;
+}
+
+// The first record is always AB01. Older v6 readers already skip unknown trailing bytes.
+constexpr int kMorphBytes = 16 + 2 * kCompareBytes;
+static_assert(kSettingsBytes + kCompareBytes + kMorphBytes + 8 <= 4096, "settings bound");
+void PutMorph(unsigned char* at, const MorphMemory& m) {
+    std::memcpy(at, "MR01", 4);
+    PutFloat(at + 4, m.position);
+    PutNumber(at + 8, m.switches);
+    PutNumber(at + 12, m.duration);
+    for (int i = 0; i < 2; ++i) {
+        CompareState temp;
+        temp.other = m.pin[i];
+        PutCompare(at + 16 + i * kCompareBytes, temp);
+    }
+}
+bool TakeMorph(const unsigned char* at, MorphMemory& m) {
+    m.position = TakeFloat(at + 4);
+    m.switches = TakeNumber(at + 8);
+    m.duration = TakeNumber(at + 12);
+    if (!(m.position >= 0 && m.position <= 1) || m.switches > 2 || m.duration > 2) return false;
+    for (int i = 0; i < 2; ++i) {
+        const auto* record = at + 16 + i * kCompareBytes;
+        CompareState temp;
+        if (std::memcmp(record, "AB01", 4) || !TakeCompare(record, temp)) return false;
+        m.pin[i] = temp.other;
+    }
+    return true;
+}
+
+bool WriteState(Steinberg_IBStream* stream, const Kept& kept) {
+    const auto& m = kept.compare.morph;
+    const bool scenes = kept.scene || kept.compare.other.scene || m.pin[0].scene || m.pin[1].scene;
+    const bool morph = m.Used() || scenes;
+    const bool extended = morph || kept.compare.other.place >= 0 || kept.compare.hold.mask;
+    const bool expression = kept.expression != 0.5f || kept.expression_macros != 0;
+    const int settings = kSettingsBytes + (extended ? kCompareBytes : 0) + (morph ? kMorphBytes : 0) + (scenes ? 8 : 0)
+        + (expression ? kExpressionBytes : 0);
+    const std::size_t edited = kept.edited_places.size(), named = kept.named_places.size();
+    std::vector<unsigned char> bytes(kHeadBytes + 4 + kControls * kControlBytes + 8 + edited * kTempoEditedBytes + 8 + named * kNameBytes
+                                         + 4 + settings, 0);
+    std::memcpy(bytes.data(), "UDMT", 4);
+    PutNumber(bytes.data() + 4, kStateVersion);
+    PutNumber(bytes.data() + 8, static_cast<std::uint32_t>(NumberOf(kept.place)));
+    PutNumber(bytes.data() + 12, 0u);
+    PutNumber(bytes.data() + 16, kept.bypassed ? 1u : 0u);
+    PutNumber(bytes.data() + 20, static_cast<std::uint32_t>(static_cast<std::int32_t>(DbOfLevelStep(kept.level_step) * 10.0f + (kept.level_step >= kLevelZeroStep ? 0.5f : -0.5f))));
+    unsigned char* at = bytes.data() + kHeadBytes;
+    PutNumber(at, kControls);
+    at += 4;
+    for (int control = 0; control < kControls; ++control, at += kControlBytes) {
+        PutFloat(at, kept.position[control]);
+        PutNumber(at + 4, static_cast<std::uint32_t>(kept.control[control].target));
+        PutNumber(at + 8, kept.control[control].band);
+        PutFloat(at + 12, kept.control[control].minimum);
+        PutFloat(at + 16, kept.control[control].maximum);
+    }
+    PutNumber(at, kTempoEditedBytes);
+    PutNumber(at + 4, static_cast<std::uint32_t>(edited));
+    at += 8;
+    for (std::size_t index = 0; index < edited; ++index, at += kTempoEditedBytes) {
+        PutNumber(at, static_cast<std::uint32_t>(NumberOf(kept.edited_places[index])));
+        PutPatch(at + 4, kept.edited_patches[index]);
+        PutTempo(at + 4 + kPatchBytes, index < kept.edited_tempos.size() ? kept.edited_tempos[index] : Tempo{});
+    }
+    PutNumber(at, kNameBytes);
+    PutNumber(at + 4, static_cast<std::uint32_t>(named));
+    at += 8;
+    for (std::size_t index = 0; index < named; ++index, at += kNameBytes) {
+        PutNumber(at, static_cast<std::uint32_t>(NumberOf(kept.named_places[index])));
+        const std::wstring& name = kept.names[index];
+        for (int sign = 0; sign < kNameRoom - 1 && sign < static_cast<int>(name.size()); ++sign) {
+            at[4 + 2 * sign] = static_cast<unsigned char>(name[sign] & 0xFF);
+            at[5 + 2 * sign] = static_cast<unsigned char>((name[sign] >> 8) & 0xFF);
+        }
+    }
+    PutNumber(at, settings);
+    PutNumber(at + 4, kept.sync ? 1u : 0u);
+    if (extended) PutCompare(at + 8, kept.compare);
+    if (morph) PutMorph(at + 8 + kCompareBytes, kept.compare.morph);
+    if (scenes) {
+        auto* ids = at + 8 + kCompareBytes + kMorphBytes;
+        std::memcpy(ids, "SC01", 4);
+        ids[4] = static_cast<unsigned char>(kept.scene);
+        ids[5] = static_cast<unsigned char>(kept.compare.other.scene);
+        ids[6] = static_cast<unsigned char>(m.pin[0].scene);
+        ids[7] = static_cast<unsigned char>(m.pin[1].scene);
+    }
+    if (expression) {                               // always the last record of the settings
+        unsigned char* record = at + 4 + settings - kExpressionBytes;
+        std::memcpy(record, "EX01", 4);
+        PutFloat(record + 4, kept.expression);
+        PutNumber(record + 8, kept.expression_macros);
+    }
+    const Steinberg_int32 size = static_cast<Steinberg_int32>(bytes.size());
+    Steinberg_int32 written = 0;
+    return stream->lpVtbl->write(stream, bytes.data(), size, &written) == Steinberg_kResultOk && written == size;
+}
+
+/// Reads `count` bytes; false when the stream has fewer.
+bool ReadBytes(Steinberg_IBStream* stream, unsigned char* to, int count) {
+    Steinberg_int32 got = 0;
+    return count == 0 || (stream->lpVtbl->read(stream, to, count, &got) == Steinberg_kResultOk && got == count);
+}
+
+/// What follows the first twenty-four bytes from version 4 on. False when it is cut short or makes no sense: then none
+/// of it is taken.
+bool ReadEdits(Steinberg_IBStream* stream, Kept& kept) {
+    unsigned char number[8] = {};
+    if (!ReadBytes(stream, number, 4)) {
+        return false;
+    }
+    const std::uint32_t controls = TakeNumber(number);
+    if (controls > 64) {
+        return false;
+    }
+    Kept read = kept;
+    for (std::uint32_t control = 0; control < controls; ++control) {
+        unsigned char bytes[kControlBytes] = {};
+        if (!ReadBytes(stream, bytes, kControlBytes)) {
+            return false;
+        }
+        if (control >= static_cast<std::uint32_t>(kControls)) {
+            continue;                               // a later version's: not known here
+        }
+        const float position = TakeFloat(bytes);
+        const std::uint32_t target = TakeNumber(bytes + 4);
+        read.position[control] = position == position ? WithinF(position, 0.0f, 1.0f) : 0.0f;
+        ud::ControlSetting setting;
+        setting.target = KnownTarget(target, control) ? static_cast<ud::ControlTarget>(target)
+                                                                                                 : ud::ControlTarget::Off;
+        setting.band = static_cast<std::uint8_t>(Within(static_cast<int>(TakeNumber(bytes + 8) & 0xFF), 1, ud::kBands));
+        const float minimum = TakeFloat(bytes + 12), maximum = TakeFloat(bytes + 16);
+        float least = 0.0f, most = 10.0f;
+        FullRange(FieldOf(setting.target), least, most);
+        setting.minimum = minimum == minimum ? WithinF(minimum, least, most) : least;
+        setting.maximum = maximum == maximum ? WithinF(maximum, least, most) : most;
+        read.control[control] = setting;
+    }
+    if (!ReadBytes(stream, number, 8)) {
+        return false;
+    }
+    const std::uint32_t record = TakeNumber(number), count = TakeNumber(number + 4);
+    if (record < static_cast<std::uint32_t>(kEditedBytes) || record > 65536 || count > static_cast<std::uint32_t>(kPlaces)) {
+        return false;
+    }
+    std::vector<unsigned char> bytes(record);
+    for (std::uint32_t index = 0; index < count; ++index) {
+        if (!ReadBytes(stream, bytes.data(), static_cast<int>(record))) {
+            return false;
+        }
+        const int place = PlaceOfNumber(static_cast<int>(TakeNumber(bytes.data())));
+        if (place < 0) {
+            continue;                               // a patch this list does not have
+        }
+        read.edited_places.push_back(place);
+        read.edited_patches.push_back(TakePatch(bytes.data() + 4, place));
+        read.edited_tempos.push_back(record >= static_cast<std::uint32_t>(kTempoEditedBytes) ? TakeTempo(bytes.data() + 4 + kPatchBytes) : Tempo{});
+    }
+    kept = read;
+    return true;
+}
+
+/// A name of UTF-16 as bytes, low byte first, up to its zero.
+std::wstring TakeName(const unsigned char* from, int room) {
+    std::wstring name;
+    for (int sign = 0; sign < room; ++sign) {
+        const wchar_t letter = static_cast<wchar_t>(from[2 * sign] | (from[2 * sign + 1] << 8));
+        if (letter == 0) {
+            break;
+        }
+        name.push_back(letter < 32 ? L' ' : letter);
+    }
+    return name;
+}
+
+/// What follows the edited patches from version 5 on: the user patches' names. False when it is cut short or makes no
+/// sense: then none of it is taken.
+bool ReadNames(Steinberg_IBStream* stream, Kept& kept) {
+    unsigned char number[8] = {};
+    if (!ReadBytes(stream, number, 8)) {
+        return false;
+    }
+    const std::uint32_t record = TakeNumber(number), count = TakeNumber(number + 4);
+    if (record < 4 || record > 65536 || count > static_cast<std::uint32_t>(kPlaces)) {
+        return false;
+    }
+    std::vector<unsigned char> bytes(record);
+    Kept read = kept;
+    for (std::uint32_t index = 0; index < count; ++index) {
+        if (!ReadBytes(stream, bytes.data(), static_cast<int>(record))) {
+            return false;
+        }
+        const int place = PlaceOfNumber(static_cast<int>(TakeNumber(bytes.data())));
+        if (place < 0 || !IsUser(place)) {
+            continue;
+        }
+        const int room = static_cast<int>((record - 4) / 2) < kNameRoom - 1 ? static_cast<int>((record - 4) / 2) : kNameRoom - 1;
+        read.named_places.push_back(place);
+        read.names.push_back(TakeName(bytes.data() + 4, room));
+    }
+    kept = read;
+    return true;
+}
+
+/// False, and `kept` untouched, when the stream holds something else or a patch the list does not have. Of a version 4
+/// state that is cut short after its first twenty-four bytes, those are taken.
+bool ReadState(Steinberg_IBStream* stream, Kept& kept) {
+    unsigned char bytes[kHeadBytes] = {};           // what an earlier version does not have stays 0: no bypass, 0 dB
+    if (!ReadBytes(stream, bytes, kFirstVersionBytes)) {
+        return false;
+    }
+    const std::uint32_t version = TakeNumber(bytes + 4);
+    if (std::memcmp(bytes, "UDMT", 4) != 0 || version < 1) {
+        return false;
+    }
+    if (version >= 2) {                             // the bypass follows, and from version 3 on LEVEL
+        const int more = (version >= 3 ? kHeadBytes : kSecondVersionBytes) - kFirstVersionBytes;
+        if (!ReadBytes(stream, bytes + kFirstVersionBytes, more)) {
+            return false;
+        }
+    }
+    const int found = PlaceOfNumber(static_cast<int>(TakeNumber(bytes + 8)));
+    if (found < 0) {
+        return false;
+    }
+    Kept read;
+    read.place = found;
+    read.bypassed = TakeNumber(bytes + 16) != 0;
+    read.level_step = LevelStepOfDb(static_cast<double>(static_cast<std::int32_t>(TakeNumber(bytes + 20))) / 10.0);
+    if (version >= 4 && ReadEdits(stream, read) && version >= 5 && ReadNames(stream, read) && version >= 6) {
+        unsigned char settings[8] = {};
+        if (ReadBytes(stream, settings, 4)) {
+            const std::uint32_t length = TakeNumber(settings);
+            if (length >= 4 && length <= 4096 && ReadBytes(stream, settings + 4, 4)) {
+                read.sync = TakeNumber(settings + 4) == 1;
+                std::vector<unsigned char> rest(length - 4);
+                if (!ReadBytes(stream, rest.data(), static_cast<int>(rest.size()))) return false;
+                if (rest.size() >= 4 && std::memcmp(rest.data(), "AB01", 4) == 0 &&
+                    (rest.size() < kCompareBytes || !TakeCompare(rest.data(), read.compare))) return false;
+                if (rest.size() >= kCompareBytes + 4 && std::memcmp(rest.data() + kCompareBytes, "MR01", 4) == 0 &&
+                    (rest.size() < kCompareBytes + kMorphBytes || !TakeMorph(rest.data() + kCompareBytes, read.compare.morph))) return false;
+                constexpr int offset = kCompareBytes + kMorphBytes;
+                if (rest.size() >= offset + 4 && !std::memcmp(rest.data() + offset, "SC01", 4)) {
+                    if (rest.size() < offset + 8) return false;
+                    const auto* ids = rest.data() + offset + 4;
+                    for (int i = 0; i < 4; ++i) if (ids[i] > kShowCount) return false;
+                    read.scene = ids[0];
+                    read.compare.other.scene = ids[1];
+                    read.compare.morph.pin[0].scene = ids[2];
+                    read.compare.morph.pin[1].scene = ids[3];
+                }
+                // Expression (0.3.1): the last twelve bytes, when they are its record.
+                if (rest.size() >= kExpressionBytes && !std::memcmp(rest.data() + rest.size() - kExpressionBytes, "EX01", 4)) {
+                    const unsigned char* record = rest.data() + rest.size() - kExpressionBytes;
+                    const float position = TakeFloat(record + 4);
+                    read.expression = position >= 0.0f && position <= 1.0f ? position : 0.5f;
+                    read.expression_macros = TakeNumber(record + 8) & ((1u << kControls) - 1u);
+                }
+            }
+        }
+    }
+    kept = read;
+    return true;
+}
+
+// ---- the user's patches ----------------------------------------------------------------------------------------------------
+// One file for every project and every copy of the plug-in: %APPDATA%\Arcane Harmonics\Atavachron\user.bank (for the checks,
+// the file the environment variable MULTITAP_USER_BANK names). "UDUB", a version (2), how many slots follow (90) and the
+// bytes of one (500 now), numbers of 32 bits low byte first; then each slot: whether it holds a patch (1), its name -
+// 48 characters of UTF-16 -, the patch (PutPatch) and - from version 2 on - its tempo (PutTempo). Written whole into a file beside it and put in its place, so that
+// a plug-in that reads it meanwhile finds the old one or the new one, never half of each. A reader takes what it
+// knows of a slot and steps over the rest, as with a project.
+
+constexpr int kSlotFirstBytes = 4 + 2 * kNameRoom + kPatchBytes;     // version 1 (0.5.0)
+constexpr int kSlotBytes = kSlotFirstBytes + kTempoBytes;            // version 2 (0.6.0): the tempo behind
+
+struct UserSlot {
+    bool used = false;
+    std::wstring name;
+    ud::Patch patch = ud::BlankPatch();
+    Tempo tempo;
+};
+
+struct UserBank {
+    UserSlot slot[kUserPlaces];
+};
+
+/// Every folder on the way to a file, from the top: Windows makes one level at a time.
+void MakeFoldersFor(const std::wstring& file) {
+    for (std::size_t at = file.find_first_of(L"\\/", 3); at != std::wstring::npos; at = file.find_first_of(L"\\/", at + 1)) {
+        CreateDirectoryW(file.substr(0, at).c_str(), nullptr);      // there already: no matter
+    }
+}
+
+/// The bank lives under the maker's name, in %APPDATA%\Arcane Harmonics\Atavachron. The pedal's editor kept it in
+/// %APPDATA%\MultiTap Delay: the first time a plug-in finds no folder of the new name but a bank or favourites there, it
+/// copies them over - once, and leaves them where they were.
+std::wstring BankPath() {
+    wchar_t path[MAX_PATH + 64] = {};
+    const DWORD named = GetEnvironmentVariableW(L"MULTITAP_USER_BANK", path, MAX_PATH);
+    if (named > 0 && named < MAX_PATH) {
+        return path;
+    }
+    const DWORD found = GetEnvironmentVariableW(L"APPDATA", path, MAX_PATH);
+    if (found == 0 || found >= MAX_PATH) {
+        return L"";
+    }
+    const std::wstring appdata(path);
+    const std::wstring folder = appdata + L"\\Arcane Harmonics\\Atavachron";
+    const std::wstring bank = folder + L"\\user.bank";
+    const auto there = [](const std::wstring& file) { return GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES; };
+    const std::wstring before = appdata + L"\\MultiTap Delay\\user.bank";
+    if (!there(folder) && (there(before) || there(before + L".favorites"))) {
+        MakeFoldersFor(bank);
+        CopyFileW(before.c_str(), bank.c_str(), TRUE);
+        CopyFileW((before + L".favorites").c_str(), (bank + L".favorites").c_str(), TRUE);
+    }
+    return bank;
+}
+
+/// When the file was written last; zero when there is none.
+std::uint64_t BankStamp(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA about = {};
+    if (path.empty() || !GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &about)) {
+        return 0;
+    }
+    return (static_cast<std::uint64_t>(about.ftLastWriteTime.dwHighDateTime) << 32) | about.ftLastWriteTime.dwLowDateTime;
+}
+
+/// The bank from its file. No file: an empty bank, and true. False: the file is there but cannot be read or is no bank
+/// - `bank` is then untouched.
+bool LoadBank(const std::wstring& path, UserBank& bank) {
+    if (path.empty()) {
+        return false;
+    }
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND) {
+            bank = UserBank{};
+            return true;
+        }
+        return false;
+    }
+    LARGE_INTEGER size = {};
+    std::vector<unsigned char> bytes;
+    bool read = GetFileSizeEx(file, &size) && size.QuadPart >= 16 && size.QuadPart < (1 << 24);
+    if (read) {
+        bytes.resize(static_cast<std::size_t>(size.QuadPart));
+        DWORD got = 0;
+        read = ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &got, nullptr) && got == bytes.size();
+    }
+    CloseHandle(file);
+    if (!read || std::memcmp(bytes.data(), "UDUB", 4) != 0 || TakeNumber(bytes.data() + 4) < 1) {
+        return false;
+    }
+    const std::uint32_t count = TakeNumber(bytes.data() + 8), record = TakeNumber(bytes.data() + 12);
+    if (record < static_cast<std::uint32_t>(kSlotFirstBytes) || count > 4096 || 16 + static_cast<std::uint64_t>(count) * record > bytes.size()) {
+        return false;
+    }
+    UserBank taken;
+    for (std::uint32_t index = 0; index < count && index < static_cast<std::uint32_t>(kUserPlaces); ++index) {
+        const unsigned char* at = bytes.data() + 16 + index * record;
+        UserSlot& slot = taken.slot[index];
+        slot.used = TakeNumber(at) == 1;
+        slot.name = TakeName(at + 4, kNameRoom - 1);
+        slot.patch = slot.used ? TakePatch(at + 4 + 2 * kNameRoom) : ud::BlankPatch();
+        slot.tempo = slot.used && record >= static_cast<std::uint32_t>(kSlotBytes) ? TakeTempo(at + kSlotFirstBytes) : Tempo{};
+    }
+    bank = taken;
+    return true;
+}
+
+/// The bank into its file, the folder made when there is none. False: it could not be written; the file is then as it
+/// was.
+bool SaveBank(const std::wstring& path, const UserBank& bank) {
+    if (path.empty()) {
+        return false;
+    }
+    MakeFoldersFor(path);
+    std::vector<unsigned char> bytes(16 + static_cast<std::size_t>(kUserPlaces) * kSlotBytes, 0);
+    std::memcpy(bytes.data(), "UDUB", 4);
+    PutNumber(bytes.data() + 4, 2u);
+    PutNumber(bytes.data() + 8, static_cast<std::uint32_t>(kUserPlaces));
+    PutNumber(bytes.data() + 12, static_cast<std::uint32_t>(kSlotBytes));
+    for (int index = 0; index < kUserPlaces; ++index) {
+        unsigned char* at = bytes.data() + 16 + static_cast<std::size_t>(index) * kSlotBytes;
+        const UserSlot& slot = bank.slot[index];
+        PutNumber(at, slot.used ? 1u : 0u);
+        for (int sign = 0; sign < kNameRoom - 1 && sign < static_cast<int>(slot.name.size()); ++sign) {
+            at[4 + 2 * sign] = static_cast<unsigned char>(slot.name[sign] & 0xFF);
+            at[5 + 2 * sign] = static_cast<unsigned char>((slot.name[sign] >> 8) & 0xFF);
+        }
+        PutPatch(at + 4 + 2 * kNameRoom, slot.used ? slot.patch : ud::BlankPatch());
+        PutTempo(at + kSlotFirstBytes, slot.used ? slot.tempo : Tempo{});
+    }
+    const std::wstring beside = path + L".new";
+    HANDLE file = CreateFileW(beside.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD written = 0;
+    const bool whole = WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) && written == bytes.size()
+                       && FlushFileBuffers(file);
+    CloseHandle(file);
+    if (!whole || !MoveFileExW(beside.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(beside.c_str());
+        return false;
+    }
+    return true;
+}
+
+/// A name as typed: spaces at its ends gone, at most kNameRoom - 1 characters.
+std::wstring TidyName(const std::wstring& typed) {
+    std::size_t first = 0, last = typed.size();
+    while (first < last && typed[first] == L' ') {
+        ++first;
+    }
+    while (last > first && typed[last - 1] == L' ') {
+        --last;
+    }
+    std::wstring name = typed.substr(first, last - first);
+    if (name.size() > static_cast<std::size_t>(kNameRoom - 1)) {
+        name.resize(kNameRoom - 1);
+    }
+    return name;
+}
+
+// ---- the pedal's state, for the window ---------------------------------------------------------------------------------
+
+/// What the window shows of the pedal. Packed into one number, so that the audio thread hands it over whole and
+/// without waiting.
+struct Shown {
+    int place = 0;
+    bool effect_on = true;
+    bool tap_mode = false;
+    bool digital_dry = false;         ///< the dry sound goes through the engine now
+    bool dry_killed = false;          ///< the Kill Dry relay is in
+    int band = 0;
+    ud::LoopState loop = ud::LoopState::Off;
+};
+
+constexpr std::uint32_t Pack(const Shown& shown) {
+    return static_cast<std::uint32_t>(shown.place & 0xFF)
+        | (shown.effect_on ? 1u << 8 : 0u) | (shown.tap_mode ? 1u << 9 : 0u) | (shown.digital_dry ? 1u << 10 : 0u)
+        | (shown.dry_killed ? 1u << 12 : 0u)
+        | (static_cast<std::uint32_t>(shown.band & 7) << 13) | (static_cast<std::uint32_t>(shown.loop) << 16);
+}
+
+constexpr Shown Unpack(std::uint32_t packed) {
+    Shown shown;
+    shown.place = static_cast<int>(packed & 0xFF);
+    shown.effect_on = (packed & (1u << 8)) != 0;
+    shown.tap_mode = (packed & (1u << 9)) != 0;
+    shown.digital_dry = (packed & (1u << 10)) != 0;
+    shown.dry_killed = (packed & (1u << 12)) != 0;
+    shown.band = static_cast<int>((packed >> 13) & 7);
+    shown.loop = static_cast<ud::LoopState>((packed >> 16) & 7);
+    return shown;
+}
+
+/// A patch as the pedal will show it before it has played a block of it: the effect on, or off when bypassed.
+Shown ShownBeforePlaying(int place, const ud::Patch& patch, bool bypassed) {
+    Shown shown;
+    shown.place = place;
+    shown.effect_on = !bypassed;
+    // As BasicPedal::ApplyEffect decides it in the Live mode: the dry sound in the engine - also with the effect off,
+    // at full level -, but for a patch without one (DIRECT LEVEL 0) while the effect is on.
+    shown.digital_dry = bypassed || patch.direct_level > 0.0f;
+    shown.dry_killed = true;
+    return shown;
+}
+
+// ---- an object with several interfaces -------------------------------------------------------------------------------------
+
+/// One interface of an object, as the host holds it: a pointer to this. The table of functions has to come first -
+/// the host calls through it; `self` leads a function back to the object it belongs to.
+struct Face {
+    const void* table = nullptr;
+    void* self = nullptr;
+};
+
+template <typename Object>
+Object& Of(void* face) {
+    return *static_cast<Object*>(static_cast<Face*>(face)->self);
+}
+
+// ---- the window and the audio thread: what they hand each other ------------------------------------------------------------
+
+/// A lock the audio thread only ever TRIES - it never waits; what it could not hand over or take then waits for its next
+/// block. The user-interface thread waits for it by giving its time away: the audio thread holds it for microseconds.
+class Latch {
+  public:
+    bool Try() { return !held_.exchange(true, std::memory_order_acquire); }
+    void Take() {
+        while (!Try()) {
+            SwitchToThread();
+        }
+    }
+    void Give() { held_.store(false, std::memory_order_release); }
+
+  private:
+    std::atomic<bool> held_{false};
+};
+
+// A single block-end snapshot for Vintage, handed over together with the patch. No VST state.
+struct PedalTiming {
+    float turns[ud::kBands] = {};
+    double song_beat = 0;
+    bool rolling = false;
+    unsigned serial = 0;
+};
+
+/// What the window and the audio thread hand each other, under the Latch.
+struct Mailbox {
+    MixHold hold;
+    PedalTiming timing;
+    // From the window: the patches it has changed (a bit for each place), the controls' parameters, and that a project
+    // has been loaded (its patch is then chosen again, even if it is the one that plays).
+    ud::Patch bank[kPlaces];
+    Tempo tempo[kPlaces];
+    std::uint64_t changed[(kPlaces + 63) / 64] = {};
+    ud::ControlSetting control[kControls];
+    bool controls_changed = false;
+    bool reload = false;
+    std::uint8_t scene[kPlaces] = {};               // the demo loaded at each place, 0: none (Expression's recipe)
+    unsigned expression_macros = 0;                 // the macros the user has given Expression, a bit each
+    std::uint32_t edits = 0;                        // counts what the window has handed over
+    // From the audio thread: what the pedal is asked to play now - the patch of its place with what the controls do to
+    // it, and DELAY TIME's scale band by band.
+    int playing_place = -1;
+    ud::Patch playing = ud::BlankPatch();
+    float time_scale[ud::kBands] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    std::uint32_t edits_taken = 0;                  // of the window's changes, up to which it has taken
+};
+
+/// What the window shows of the patch: the one at its place, as the pedal plays it.
+struct Seen {
+    PedalTiming timing;                             // never triggers a whole-window repaint
+    int place = -1;
+    ud::Patch patch = ud::BlankPatch();
+    Tempo tempo;                                    // which values are notes, and the patch's own tempo ...
+    float bpm = kTempoAtFirst;                      // ... and the tempo they are worked out at now
+    bool host_tempo = false;                        // ... the host's
+    float time_scale[ud::kBands] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    bool edited = false;
+    bool playing = false;                           // what the pedal plays, controls and all - not only what is set
+};
+
+// ---- the plug-in ------------------------------------------------------------------------------------------------------------
+
+// Stereo sample peaks, in signal order: input L/R, output L/R. No VST parameter or saved state.
+// The audio thread publishes just the maxima. All timing, conversion to dB and drawing are on the UI thread.
+class SignalMeters {
+  public:
+    static constexpr float floor_db = -60.0f;
+    struct Lane {
+        float bar = floor_db;
+        float peak = floor_db;
+        std::uint64_t release_at = 0;
+        std::uint64_t overload_until = 0;
+        bool overload = false;
+    };
+    struct Block {
+        float peak[4] = {};
+
+        void Observe(int offset, const float* left, const float* right, std::size_t count) {
+            for (std::size_t i = 0; i < count; ++i) {
+                const float l = std::fabs(left[i]), r = std::fabs(right[i]);
+                if (l > peak[offset]) {
+                    peak[offset] = l;
+                }
+                if (r > peak[offset + 1]) {
+                    peak[offset + 1] = r;
+                }
+            }
+        }
+    };
+
+    bool Enabled() const { return enabled_.load(std::memory_order_relaxed); }
+    void Publish(const Block& block) {
+        // Exactly one producer. The only concurrent write is exchange(0) by the UI. If a larger
+        // pending sample won this comparison it was either kept or already collected by that UI tick.
+        for (int i = 0; i < 4; ++i) {
+            const float next = block.peak[i];
+            if (next > pending_[i].load(std::memory_order_relaxed)) {
+                pending_[i].store(next, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    // All functions below are UI-only. Multiple editor windows share the same envelope, not competing reads.
+    void Attach() {
+        if (++readers_ == 1) {
+            for (int i = 0; i < 4; ++i) {
+                pending_[i].store(0, std::memory_order_relaxed);
+                lanes_[i] = Lane{};
+            }
+            last_tick_ = NowMs();
+            enabled_.store(true, std::memory_order_relaxed);
+        }
+    }
+    void Detach() {
+        if (--readers_ == 0) {
+            enabled_.store(false, std::memory_order_relaxed);
+        }
+    }
+    const Lane& operator[](int i) const { return lanes_[i]; }
+    unsigned Update() {
+        const std::uint64_t now = NowMs();
+        const float fall = 0.026f * static_cast<float>(now - last_tick_); // 26 dB per second
+        bool changed = false;
+        for (int i = 0; i < 4; ++i) {
+            auto& lane = lanes_[i];
+            const Lane before = lane;
+            const float input = pending_[i].exchange(0, std::memory_order_relaxed);
+            const float db = input > 0.001f ? std::fmin(99.0f, 20.0f * std::log10(input)) : floor_db;
+            lane.bar = std::fmax(db, lane.bar - fall);
+            if (now > lane.release_at) {
+                const std::uint64_t start = lane.release_at > last_tick_ ? lane.release_at : last_tick_;
+                lane.peak = std::fmax(floor_db, lane.peak - 0.026f * static_cast<float>(now - start));
+            }
+            if (db >= lane.peak && db > floor_db) {
+                lane.peak = db;
+                lane.release_at = now + 1000;
+            }
+            if (input >= 1.0f) {
+                lane.overload_until = now + 1600;
+            }
+            lane.overload = now < lane.overload_until;
+            changed = changed || lane.bar != before.bar || lane.peak != before.peak || lane.overload != before.overload;
+        }
+        last_tick_ = now;
+        if (changed) {
+            ++revision_;
+        }
+        return revision_;
+    }
+
+  private:
+    static_assert(std::atomic<float>::is_always_lock_free && std::atomic<bool>::is_always_lock_free,
+                  "meter publication must not block audio");
+    std::atomic<bool> enabled_{false};
+    std::atomic<float> pending_[4] = {{0.0f}, {0.0f}, {0.0f}, {0.0f}};
+    Lane lanes_[4];
+    int readers_ = 0;
+    unsigned revision_ = 0;
+    std::uint64_t last_tick_ = 0;
+};
+
+// A temporary audition of tap outputs, independent of the patch, host parameters and delay memory.
+// UI communicates only a bitmask. The audio thread alone owns the 5 ms output crossfade.
+class TapMonitor {
+  public:
+    void Reset() { *this = TapMonitor{}; }
+    bool Target(unsigned mask, int rate) {
+        if (mask != mask_) {
+            mask_ = mask;
+            remaining_ = rate >= 200 ? rate / 200 : 1;
+            for (int i = 0; i <= ud::kBands; ++i) {
+                const float to = TargetGain(i);
+                step_[i] = (to - gain_[i]) / static_cast<float>(remaining_);
+            }
+        }
+        return mask_ != 0 || remaining_ != 0;
+    }
+    void Advance() {
+        if (remaining_ > 0) {
+            --remaining_;
+            for (int i = 0; i <= ud::kBands; ++i) {
+                gain_[i] = remaining_ ? gain_[i] + step_[i] : TargetGain(i);
+            }
+        }
+    }
+    void ObserveLine(int, float) const {}           // no telemetry in the Solo-only path
+    float Tap(int band) const { return gain_[band]; }
+    float Direct() const { return gain_[ud::kBands]; }
+
+  private:
+    float TargetGain(int i) const {
+        return !mask_ || (i < ud::kBands && (mask_ & (1u << i))) ? 1.0f : 0.0f;
+    }
+    unsigned mask_ = 0;
+    int remaining_ = 0;
+    float gain_[ud::kBands + 1] = {1,1,1,1,1,1,1,1,1};
+    float step_[ud::kBands + 1] = {};
+};
+
+// Peak of the incoming signal for each delay group. A probe lives on the audio stack for
+// one host block. Solo still affects only the final mix, not what travels through CONNECT.
+struct FlowProbe {
+    TapMonitor& monitor;
+    float peak[ud::kBands] = {};
+    void Advance() { monitor.Advance(); }
+    float Direct() const { return monitor.Direct(); }
+    float Tap(int index) const { return monitor.Tap(index); }
+    void ObserveLine(int head, float input) {
+        const float magnitude = std::fabs(input);
+        if (magnitude > peak[head]) {
+            peak[head] = magnitude;
+        }
+    }
+};
+
+class FlowMeter {
+  public:
+    // Audio side: no allocation, timer calls, retries or per-sample atomics.
+    bool Active() const { return active_.load(std::memory_order_relaxed); }
+    void Publish(const FlowProbe& block) {
+        for (int i = 0; i < ud::kBands; ++i) {
+            const float value = block.peak[i];
+            if (value > 0.001f && value > pending_[i].load(std::memory_order_relaxed)) {
+                pending_[i].store(value, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    // UI side: only Modern subscribes. A second editor can see the same event.
+    struct Sample {
+        unsigned serial = 0;
+        float strength = 0;
+    };
+    void Attach() { ++readers_; Refresh(); }
+    void Detach() { --readers_; Refresh(); }
+    bool Enabled() const { return enabled_; }
+    void Set(bool enabled) {
+        enabled_ = enabled;
+        Refresh();
+    }
+    void Update() {
+        for (int i = 0; i < ud::kBands; ++i) {
+            const float peak = pending_[i].exchange(0, std::memory_order_relaxed);
+            if (peak > 0.001f) {
+                ++samples_[i].serial;
+                samples_[i].strength = WithinF(1.0f + std::log10(peak) / 3.0f, 0.0f, 1.0f);
+            }
+        }
+    }
+    const Sample& operator[](int i) const { return samples_[i]; }
+
+  private:
+    void Refresh() {
+        const bool wanted = enabled_ && readers_ > 0;
+        if (wanted != Active()) {
+            for (auto& pending : pending_) {
+                pending.store(0, std::memory_order_relaxed);
+            }
+            active_.store(wanted, std::memory_order_relaxed);
+        }
+    }
+    std::atomic<bool> active_{false};
+    std::atomic<float> pending_[ud::kBands] = {};
+    Sample samples_[ud::kBands];
+    int readers_ = 0;
+    bool enabled_ = true;
+};
+
+// Layout preference belongs to the editor, never to a patch or the processor's state.
+enum class UiMode : unsigned { Compact = 0, Wide = 1, Matrix = 2, Modern = 3, Vintage = 4 };
+
+// Both values belong to the view controller, not the DSP/patch or the host's automation list.
+enum class MotionSetting { Speed, Brightness };
+struct MotionSettings {
+    int speed = 100;
+    int brightness = 100;
+    static constexpr int Minimum(MotionSetting which) { return which == MotionSetting::Speed ? 25 : 10; }
+    static constexpr int maximum = 200;
+    static bool Valid(MotionSetting which, unsigned value) {
+        return value >= static_cast<unsigned>(Minimum(which)) && value <= maximum;
+    }
+    int Value(MotionSetting which) const { return which == MotionSetting::Speed ? speed : brightness; }
+};
+
+class Plugin {
+  public:
+    Plugin();
+    ~Plugin();
+
+    std::uint32_t Keep() { return references_.fetch_add(1, std::memory_order_relaxed) + 1; }
+    std::uint32_t Drop() {
+        const std::uint32_t left = references_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (left == 0) {
+            delete this;
+        }
+        return left;
+    }
+
+    // ---- for the window (the user-interface thread) -----------------------------------------------------------------------
+    int shown_place() const { return shown_place_.load(std::memory_order_relaxed); }
+    bool shown_bypass() const { return shown_bypass_.load(std::memory_order_relaxed); }
+    int shown_level() const { return shown_level_.load(std::memory_order_relaxed); }
+    float shown_position(int control) const { return shown_position_[control].load(std::memory_order_relaxed); }
+    std::uint32_t pedal_state() const { return pedal_state_.load(std::memory_order_relaxed); }
+    unsigned solo() const { return solo_mask_.load(std::memory_order_relaxed); }
+    void ClearSolo() { solo_mask_.store(0, std::memory_order_relaxed); }
+    void SoloInWindow(int band, bool additive) {
+        if (band < 0 || band >= ud::kBands || shown_bypass() || !patch_view(shown_place()).band[band].on) {
+            return;
+        }
+        const unsigned bit = 1u << band;
+        const unsigned before = solo();
+        const unsigned next = additive ? (before ^ bit) : (before == bit ? 0u : bit);
+        solo_mask_.store(next, std::memory_order_relaxed);
+    }
+    void EditorOpened() { ++editors_; }
+    void EditorClosed() {
+        if (--editors_ == 0) {
+            ClearSolo();
+        }
+    }
+    SignalMeters& meters() { return meters_; }
+    FlowMeter& flow() { return flow_; }
+    void WatchTiming(bool start) {
+        if (start) {
+            clock_readers_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            clock_readers_.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+    const MotionSettings& motion() const { return motion_; }
+    void SetMotion(MotionSetting which, int value) {
+        int& current = which == MotionSetting::Speed ? motion_.speed : motion_.brightness;
+        const int next = Within(value, MotionSettings::Minimum(which), MotionSettings::maximum);
+        if (current != next) {
+            current = next;
+            Dirty();
+        }
+    }
+    void ToggleFlow() {
+        flow_.Set(!flow_.Enabled());
+        Dirty();
+    }
+    std::uint32_t blocks_played() const { return blocks_played_.load(std::memory_order_relaxed); }
+    int sample_rate() const { return sample_rate_.load(std::memory_order_relaxed); }
+    bool edited(int place) const { return edited_[place] || (place == shown_place() && OffsetActive()); }
+    /// The patch at a place as the window has it now.
+    const ud::Patch& patch_view(int place) const { return bank_view_[place]; }
+
+    /// The patch at a place as it is kept: the factory's; for a user patch what the user's bank holds - nothing
+    /// sounds from an empty slot but the input.
+    ud::Patch Stored(int place) const {
+        if (!IsUser(place)) {
+            return FactoryPatch(place);
+        }
+        const UserSlot& slot = user_.slot[UserIndex(place)];
+        return slot.used ? slot.patch : ud::BlankPatch();
+    }
+    /// The tempo a place keeps: the factory's patches have none of their own (120, no notes).
+    Tempo StoredTempo(int place) const {
+        if (!IsUser(place)) {
+            return Tempo{};
+        }
+        const UserSlot& slot = user_.slot[UserIndex(place)];
+        return slot.used ? slot.tempo : Tempo{};
+    }
+    const Tempo& tempo_view(int place) const { return tempo_view_[place]; }
+    bool sync_host() const { return sync_host_.load(std::memory_order_relaxed); }
+    /// The host's tempo as the audio thread saw it last; 0: the host gives none (or no sound has run).
+    float host_bpm() const { return host_bpm_.load(std::memory_order_relaxed); }
+    /// The tempo a place's notes are worked out at in the window: the host's, when synced and it gives one, else the
+    /// patch's own.
+    float ShownBpm(int place) const {
+        const float host = host_bpm();
+        return sync_host() && host > 0.0f ? host : (Locks() & MixHold::Bpm) ? compare_.hold.bpm : tempo_view_[place].bpm;
+    }
+
+    /// A band's TIME, TAP or SPEED becomes a note - or a number again (`note` 0). TIME and TAP keep, as numbers, what the
+    /// note comes to now: a note let go of leaves the value where it was.
+    void NoteInWindow(int band, Field field, int note) {
+        ParameterStep(band, field);
+        const int place = shown_place();
+        const int owner = OwnerOf(bank_view_[place], band, field);
+        if (!CanBeNote(field) || owner < 0 || owner >= ud::kBands) {
+            return;
+        }
+        Tempo& tempo = tempo_view_[place];
+        const double bpm = ShownBpm(place);
+        const ud::Patch before = Resolve(bank_view_[place], tempo, bpm);
+        SetNote(tempo, owner, field, note);
+        const ud::Patch after = Resolve(bank_view_[place], tempo, bpm);
+        ud::Patch& patch = bank_view_[place];
+        if (field == Field::Time) {
+            patch.band[owner].time_ms = (note != 0 ? after : before).band[owner].time_ms;
+        } else if (field == Field::Tap) {
+            patch.band[owner].tap = (note != 0 ? after : before).band[owner].tap;
+        }
+        for (int other = 0; other < ud::kBands; ++other) {        // the TAPs that are notes follow a TIME that moved
+            if (tempo.tap[other] != 0) {
+                patch.band[other].tap = after.band[other].tap;
+            }
+        }
+        Post(place, false);
+    }
+
+    /// The patch's own tempo, moved in the window.
+    void TempoInWindow(float bpm) {
+        const int place = shown_place();
+        BeginStep(L"Tempo");
+        if (Locks() & MixHold::Bpm) {
+            compare_.hold.bpm = WithinF(bpm, kTempoLeast, kTempoMost);
+            Post(-1, false);
+            return;
+        }
+        tempo_view_[place].bpm = WithinF(bpm, kTempoLeast, kTempoMost);
+        Post(place, false);
+    }
+
+    /// Sync to host, switched in the window: the plug-in's, not a patch's.
+    void SyncInWindow(bool on) {
+        BeginStep(L"Host sync");
+        if (Locks() & MixHold::Sync) compare_.hold.sync = on;
+        else sync_base_ = on;
+        RefreshSync();
+        Dirty();
+    }
+
+    /// The user's bank holds a patch at this place.
+    bool user_used(int place) const { return IsUser(place) && user_.slot[UserIndex(place)].used; }
+    /// A user patch's name: the bank's; for an empty slot the one the project brought with it, if any.
+    std::wstring UserName(int place) const {
+        const int index = UserIndex(place);
+        return user_.slot[index].used ? user_.slot[index].name : kept_name_[index];
+    }
+    /// The patch's name alone. An empty user slot has none.
+    std::wstring Name(int place) const {
+        if (IsUser(place)) {
+            return UserName(place);
+        }
+        wchar_t wide[128];
+        PutText(wide, NameOf(place));
+        return wide;
+    }
+    /// "1 Legacy Chorus 01", "U3 My Chorus", "U4 (empty)": the patch counted in the list, and its name.
+    /// (The original's number, 011 for the first, is what a project keeps; the window and the host show this one.)
+    std::wstring Label(int place) const {
+        wchar_t count[16];
+        CountOf(place, count, 16);
+        const std::wstring name = Name(place);
+        return std::wstring(count) + L" " + (name.empty() ? std::wstring(L"(empty)") : name);
+    }
+
+    /// Another plug-in - or this one in another project - may have written the user's bank: when its file is newer
+    /// than what was read, it is read again. A user patch the window has not changed follows it; one it has changed
+    /// keeps its changes, its star now saying how it stands against the new one. True: the bank was read again.
+    bool RefreshBank() {
+        const std::uint64_t stamp = BankStamp(bank_path_);
+        if (stamp == bank_stamp_) {
+            return false;
+        }
+        UserBank read;
+        if (!LoadBank(bank_path_, read)) {
+            return false;                           // being written just now, perhaps: the next look
+        }
+        bank_stamp_ = stamp;
+        TakeBank(read);
+        return true;
+    }
+
+    /// The patch the window shows at `from` goes into the user's slot at `to`, with a name. The bank is read anew first
+    /// and only that slot changes in it. The place it came from is kept as before (a factory patch goes back to the
+    /// factory's: what was changed in it is in the slot now). False: the file could not be written - nothing changes.
+    bool SaveInWindow(int from, int to, const std::wstring& name) {
+        if (!IsUser(to) || from < 0 || from >= kPlaces) {
+            return false;
+        }
+        ud::Patch patch = bank_view_[from];
+        if (from == shown_place()) PreviewMacros(patch, tempo_view_[from], from);
+        const Tempo tempo = tempo_view_[from];
+        UserBank bank = user_;
+        LoadBank(bank_path_, bank);
+        UserSlot& slot = bank.slot[UserIndex(to)];
+        slot.used = true;
+        slot.name = TidyName(name);
+        slot.patch = patch;
+        slot.tempo = tempo;
+        if (!SaveBank(bank_path_, bank)) {
+            return false;
+        }
+        if (from == shown_place()) SetupMacros(false);
+        LeaveShow(from);
+        bank_stamp_ = BankStamp(bank_path_);
+        bank_view_[to] = patch;
+        tempo_view_[to] = tempo;
+        Post(to, false);
+        TakeBank(bank);
+        if (from != to) {
+            bank_view_[from] = Stored(from);
+            tempo_view_[from] = StoredTempo(from);
+            Post(from, false);
+        }
+        return true;
+    }
+
+    /// A user patch named anew, in the bank.
+    bool RenameInWindow(int place, const std::wstring& name) {
+        if (!user_used(place)) {
+            return false;
+        }
+        UserBank bank = user_;
+        LoadBank(bank_path_, bank);
+        if (!bank.slot[UserIndex(place)].used) {
+            return false;
+        }
+        bank.slot[UserIndex(place)].name = TidyName(name);
+        if (!SaveBank(bank_path_, bank)) {
+            return false;
+        }
+        bank_stamp_ = BankStamp(bank_path_);
+        TakeBank(bank);
+        TitlesChanged();
+        return true;
+    }
+
+    /// A user slot emptied, in the bank: its patch is gone - also from the window, which then plays the input alone.
+    bool ClearInWindow(int place) {
+        if (!IsUser(place)) {
+            return false;
+        }
+        UserBank bank = user_;
+        LoadBank(bank_path_, bank);
+        bank.slot[UserIndex(place)] = UserSlot{};
+        if (!SaveBank(bank_path_, bank)) {
+            return false;
+        }
+        bank_stamp_ = BankStamp(bank_path_);
+        LeaveShow(place);
+        kept_name_[UserIndex(place)].clear();
+        TakeBank(bank);
+        bank_view_[place] = Stored(place);
+        tempo_view_[place] = StoredTempo(place);
+        Post(place, false);
+        return true;
+    }
+    const ud::ControlSetting& assignment(int control) const { return assignment_[control]; }
+    const std::wstring& bank_path() const { return bank_path_; }
+    /// The window's zoom, kept for the project in the controller's state.
+    UiMode mode() const { return mode_; }
+    UiMode previous_mode() const { return previous_mode_; }
+    void RememberView(UiMode current, UiMode previous) {
+        mode_ = current;
+        previous_mode_ = previous;
+    }
+    /// Modern's palette: 0 mint, 1 Dusk's sunset, 2 Atavachron (the album's slate, silver and red). The View menu lists
+    /// all three and marks the one in use.
+    static constexpr unsigned kThemes = 3;
+    unsigned theme() const { return theme_; }
+    bool dusk() const { return theme_ == 1; }
+    void SetTheme(unsigned theme) {
+        if (theme < kThemes && theme != theme_) {
+            theme_ = theme;
+            Dirty();
+        }
+    }
+    bool tooltips() const { return tooltips_; }
+    void ToggleTooltips() {
+        tooltips_ = !tooltips_;
+        Dirty();
+    }
+    float view_zoom(UiMode mode) const { return view_zoom_[static_cast<unsigned>(mode)]; }
+    void set_view_zoom(UiMode mode, float zoom) { view_zoom_[static_cast<unsigned>(mode)] = ZoomWithin(zoom); }
+
+    // Only an explicit load from the editor reads the saved sound. A/B and history install
+    // snapshots instead, and automation of the host's Patch parameter is not a browser click.
+    void LoadPresetInWindow(int place) {
+        const int from = shown_place();
+        if (place == from && !edited_[place] && !OffsetActive()) return;
+        BeginStep(place == from ? L"Reload preset" : L"Select preset");
+        step_.navigation = true;
+        SetupMacros(false);
+        LeaveShow(from);
+        if (from != place) LeaveShow(place);
+        const bool reset = ResetDraft(place);
+        if (reset) Post(place, false, false);
+        if (from != place) {
+            SwitchProgram(place);
+        } else if (reset) {
+            Dirty(); // same parameter value, different sound
+        }
+    }
+
+    // No bank writes. Keep a project-only user patch when its bank slot no longer exists:
+    // it is the only copy and there is no stored preset to reload in that slot.
+    bool ResetDraft(int place) {
+        if (!edited_[place]) return false;
+        if (IsUser(place) && !user_used(place) && !kept_name_[UserIndex(place)].empty()) return false;
+        LeaveShow(place);
+        bank_view_[place] = Stored(place);
+        tempo_view_[place] = StoredTempo(place);
+        return true;
+    }
+
+    // The outgoing sound has already been captured in history or parked on the other
+    // A/B side. Do not leave its unsaved edits in the inactive slot or in a new project.
+    void SwitchProgram(int place) {
+        const int from = shown_place();
+        ClearSolo();
+        shown_place_.store(place, std::memory_order_relaxed);
+        if (handler_ == nullptr || replaying_) wanted_place_.store(place, std::memory_order_relaxed);
+        if (handler_ != nullptr) TellHost(kPatchParameter, NormalizedOf(place));
+        if (ResetDraft(from)) Post(from, false, false);
+    }
+
+    // The pedal footswitch uses the very same bypass parameter and gesture as the host.
+    void BypassInWindow(bool bypass) {
+        BeginStep(L"Bypass");
+        if (bypass) {
+            ClearSolo();
+        }
+        shown_bypass_.store(bypass, std::memory_order_relaxed);
+        if (handler_ == nullptr) {
+            wanted_bypass_.store(bypass, std::memory_order_relaxed);
+        } else {
+            TellHost(kBypassParameter, bypass ? 1.0 : 0.0);
+        }
+    }
+
+    /// LEVEL moved in the window - one gesture of the mouse from `begin` to `end`, with as many steps between as it
+    /// takes; the host is told of each, inside one beginEdit and endEdit.
+    void LevelInWindow(int step, bool begin, bool end) {
+        BeginStep(L"Output");
+        shown_level_.store(step, std::memory_order_relaxed);
+        if (handler_ == nullptr) {
+            wanted_level_.store(step, std::memory_order_relaxed);
+            return;
+        }
+        Gesture(kLevelParameter, NormalizedOfLevelStep(step), begin, end);
+    }
+
+    /// A control moved in the window - its bar, or a value it is assigned to: as LEVEL's bar, one gesture.
+    void ControlInWindow(int control, float position, bool begin, bool end) {
+        BeginStep(L"Move control");
+        shown_position_[control].store(position, std::memory_order_relaxed);
+        if (handler_ == nullptr) {
+            wanted_position_[control].store(position, std::memory_order_relaxed);
+            return;
+        }
+        Gesture(kFirstControlParameter + static_cast<Steinberg_Vst_ParamID>(control), position, begin, end);
+    }
+
+    float shown_expression() const { return shown_expression_.load(std::memory_order_relaxed); }
+    unsigned expression_macros() const { return expression_macros_; }
+    /// What Expression moves at a place, and its name there ("Tape Speed"; empty: nothing).
+    ExpressionPlan expression_plan(int place) const { return PlanOf(place, scene_[place], expression_macros_); }
+    std::wstring ExpressionName(int place) const { return ExpressionNameOf(expression_plan(place), place); }
+    /// Expression moved in the window: one gesture of the host's parameter. Not a step of Undo - a pedal, not an edit.
+    void ExpressionInWindow(float position, bool begin, bool end) {
+        shown_expression_.store(position, std::memory_order_relaxed);
+        if (handler_ == nullptr) {
+            wanted_expression_.store(position, std::memory_order_relaxed);
+            return;
+        }
+        Gesture(kExpressionParameter, position, begin, end);
+    }
+    /// The user gives Expression a macro or takes it back - where the patch has no recipe of the sheet's. The project
+    /// keeps it. False: the patch has its own.
+    bool ToggleExpressionMacro(int macro) {
+        if (expression_plan(shown_place()).recipe != nullptr || macro < 0 || macro >= kControls) {
+            return false;
+        }
+        expression_macros_ ^= 1u << macro;
+        PostControls();
+        return true;
+    }
+
+    // Eight independent paths from IN: no chain of feedback loops. The rhythms
+    // use real note records so a subsequent host tempo change still follows.
+    void BuildPattern(ud::Patch& patch, Tempo& tempo, int kind, int size, int width, float bpm) const {
+        const float span = size == 0 ? 160.f : size == 1 ? 360.f : 660.f;
+        const float spread = 2.5f * (width + 2);
+        constexpr int rhythm[][8] = {
+            {21,19,20,16,17,13,14,10}, {19,16,15,13,12,14,10,11}, {16,15,13,12,14,10,11,7}
+        };
+        for (int i = 0; i < ud::kBands; ++i) {
+            auto& b = patch.band[i];
+            b.on = b.input_on = true;
+            b.connect = ud::kConnectIn;
+            b.group_first = b.group_last = static_cast<std::uint8_t>(i + 1);
+            b.tap = 100.f;
+            tempo.tap[i] = tempo.time[i] = 0;
+            const float t = i / 7.f, side = i & 1 ? 1.f : -1.f;
+            float time = span * (i + 1) / 8.f;
+            b.pan = side * spread;
+            if (kind == 1 || kind == 5) {
+                b.pan = spread * (2.f * t - 1.f) * (kind == 5 ? -1.f : 1.f);
+            } else if (kind == 2) {
+                int note = rhythm[size][i];
+                // Shrink the entire grid by octaves if the longest note won't fit.
+                int shift = 0;
+                while (shift < 6 && NoteMs(rhythm[size][7] + shift, bpm) > LongestTimeMs(patch, i)) shift += 3;
+                const double duration = NoteWholes(note) / (1 << (shift / 3));
+                note = 0;
+                for (int n = 1; n <= kNoteCount; ++n) {
+                    if (std::fabs(NoteWholes(n) - duration) < 0.000001) note = n;
+                }
+                tempo.time[i] = static_cast<std::uint8_t>(note);
+                time = static_cast<float>(duration * 240000.0 / bpm);
+                b.pan *= 0.5f + 0.5f * t;
+            } else if (kind == 3) {
+                time = span * std::pow(0.618033989f, static_cast<float>(7 - i));
+                b.pan = spread * (2.f * std::fmod(0.618033989f * (i + 1), 1.f) - 1.f);
+            } else if (kind == 4) {
+                time = span * (.60f + .12f * t);
+                b.pan = side * spread * (1.f - 0.55f * t);
+            }
+            b.time_ms = WithinF(time, ud::scale::kMinTimeMs, LongestTimeMs(patch, i));
+            b.level = (kind == 4 ? 4.5f : 7.f) * (1.f - t * .6f);
+            b.feedback = WithinF(b.feedback, 0.f, 4.f);
+        }
+    }
+    void WriteDesign(const ud::Patch& patch, const Tempo& tempo, const wchar_t* title) {
+        const int p = shown_place();
+        BeginStep(title);
+        bank_view_[p] = patch;
+        tempo_view_[p] = tempo;
+        Post(p, false);
+    }
+
+    // UI-only recipe. Never randomize on state load or in the audio callback.
+    unsigned locks[9] = {};
+    int intensity = 1;
+    std::uint32_t noise = static_cast<std::uint32_t>(NowMs()) | 1u;
+    static Field VariationField(int row) {
+        constexpr Field fields[] = {Field::Time, Field::Tap, Field::Level, Field::Pan, Field::Feedback,
+                                    Field::LowCut, Field::HighCut, Field::Speed, Field::Depth};
+        return fields[row];
+    }
+    bool Protected(int row, int i) const {
+        const int p = shown_place();
+        const auto& patch = bank_view_[p];
+        const Field field = VariationField(row);
+        const int owner = OwnerOf(patch, i, field);
+        const auto& tempo = tempo_view_[p];
+        if (NoteOf(tempo, owner, field) || ControlOf(patch, owner, field) >= 0) return true;
+        if (field == Field::Speed && patch.band[i].sync) return true;
+        if (field == Field::Time) {
+            for (int j = owner; j <= ud::GroupEnd(patch, owner); ++j) {
+                if (tempo.tap[j]) return true;
+            }
+        }
+        for (int j = 0; j < 8; ++j) {
+            if (patch.band[j].on && OwnerOf(patch, j, field) == owner) return false;
+        }
+        return true;
+    }
+    unsigned Linked(int row, int i) const {
+        const auto& patch = bank_view_[shown_place()];
+        const Field field = VariationField(row);
+        const int owner = OwnerOf(patch, i, field);
+        unsigned bits = 0;
+        for (int j = 0; j < 8; ++j) {
+            if (OwnerOf(patch, j, field) == owner) bits |= 1u << j;
+        }
+        return bits;
+    }
+    void Randomize() {
+        const int p = shown_place();
+        ud::Patch patch = bank_view_[p];
+        const float amount = intensity == 0 ? 0.13f : intensity == 1 ? 0.38f : 0.82f;
+        const auto draw = [&]() {
+            noise ^= noise << 13;
+            noise ^= noise >> 17;
+            noise ^= noise << 5;
+            return static_cast<float>(noise >> 8) / 8388608.f - 1.f;
+        };
+        for (int row = 0; row < 9; ++row) {
+            const auto field = VariationField(row);
+            for (int i = 0; i < 8; ++i) {
+                if (i != OwnerOf(patch, i, field) || (locks[row] & Linked(row, i)) || Protected(row, i)) continue;
+                const float d = .5f * amount * (draw() + draw());
+                float v = ValueOf(patch, i, field);
+                switch (field) {
+                    case Field::Time: v = OnTimeGrid(v * std::exp2(d * .7f)); break;
+                    case Field::Tap: v += 24.f * d; break;
+                    case Field::Level: v *= std::exp2(d * .5f); break;
+                    case Field::Pan: v += 8.f * d; break;
+                    case Field::Feedback:
+                        if (v >= 8.f) continue;
+                        v = WithinF(v + 2.8f * d, 0.f, 8.f);
+                        break;
+                    case Field::LowCut: case Field::HighCut: v += 3.2f * d; break;
+                    case Field::Speed: v += 2.5f * d; break;
+                    case Field::Depth: v += 3.f * d; break;
+                    default: continue;
+                }
+                SetValue(patch, i, field, field == Field::Time ? v : Whole(v * 100.f) * .01f);
+            }
+        }
+        if (!SamePatch(patch, bank_view_[p])) WriteDesign(patch, tempo_view_[p], L"Smart randomize");
+    }
+
+    bool OffsetActive() const {
+        for (int i = 0; i < kControls; ++i) {
+            if (IsMacro(assignment_[i]) && shown_position(i) != 0.5f) return true;
+        }
+        return false;
+    }
+    void PreviewMacros(ud::Patch& patch, const Tempo& tempo, int place) const {
+        float positions[kControls];
+        for (int i = 0; i < kControls; ++i) positions[i] = shown_position(i);
+        ShapeVoices(patch, tempo, place, assignment_, positions);
+    }
+    // Mapping never takes a host lane away from a manual assignment. Centering is
+    // one undoable action. Keep host IDs even when the preset changes the recipe.
+    void SetupMacros(bool map, int only = -1) {
+        bool added = false;
+        for (int i = 0; i < kControls; ++i) {
+            if (only >= 0 && only != i) continue;
+            auto& lane = assignment_[i];
+            if (map ? lane.target != ud::ControlTarget::Off : !IsMacro(lane) || shown_position(i) == 0.5f) continue;
+            BeginStep(map ? L"Map macros" : L"Center macros");
+            if (map) {
+                lane = ud::ControlSetting{};
+                lane.source = ud::ControlSource::AssignableControl;
+                lane.target = static_cast<ud::ControlTarget>(kMacroBase + i);
+                lane.band = i == 1 ? SceneRole(Scene(shown_place())) : 1;
+                added = true;
+            }
+            wanted_position_[i].store(0.5f, std::memory_order_relaxed);
+            ControlInWindow(i, 0.5f, true, true);
+        }
+        if (added) {
+            PostControls();
+            TitlesChanged();
+        }
+    }
+
+    /// What the window is to show of the place it shows: the patch as the pedal plays it - with what the controls do to
+    /// it - once the audio thread has taken everything the window has changed; until then (and while no sound runs)
+    /// the window's own. True: that is not what `seen` held.
+    bool Look(Seen& seen) {
+        Seen now;
+        now.place = shown_place();
+        now.edited = edited_[now.place];
+        now.tempo = tempo_view_[now.place];
+        if (Locks() & MixHold::Bpm) now.tempo.bpm = compare_.hold.bpm;
+        now.bpm = ShownBpm(now.place);
+        now.host_tempo = sync_host() && host_bpm() > 0.0f;
+        latch_.Take();
+        now.timing = mail_.timing;
+        now.playing = mail_.playing_place == now.place && mail_.edits_taken == edits_;
+        now.patch = now.playing ? mail_.playing : Resolve(bank_view_[now.place], now.tempo, now.bpm);
+        for (int band = 0; band < ud::kBands; ++band) {
+            now.time_scale[band] = now.playing ? mail_.time_scale[band] : 1.0f;
+        }
+        latch_.Give();
+        compare_.hold.Apply(now.patch);
+        if (!now.playing) {
+            PreviewMacros(now.patch, now.tempo, now.place);
+            ShapeExpression(now.patch, now.tempo, now.place, expression_plan(now.place), shown_expression());
+        }
+        now.edited |= OffsetActive();
+        bool same = now.place == seen.place && now.edited == seen.edited && now.playing == seen.playing && SamePatch(now.patch, seen.patch)
+            && SameTempo(now.tempo, seen.tempo) && now.bpm == seen.bpm && now.host_tempo == seen.host_tempo;
+        for (int band = 0; band < ud::kBands; ++band) {
+            same = same && now.time_scale[band] == seen.time_scale[band];
+        }
+        seen = now;
+        return !same;
+    }
+
+    /// The control (0..7) that has `field` of `band` - or of the band that band takes it from -, or -1.
+    int ControlOf(const ud::Patch& patch, int band, Field field) const {
+        const ud::ControlTarget target = TargetOf(field);
+        if (target == ud::ControlTarget::Off) {
+            return -1;
+        }
+        const int owner = OfPatch(field) ? 0 : OwnerOf(patch, band, field);
+        for (int control = 0; control < kControls; ++control) {
+            if (assignment_[control].target == target && (OfPatch(field) || assignment_[control].band == owner + 1)) {
+                return control;
+            }
+        }
+        return -1;
+    }
+
+    /// A value moved in the window, of the place it shows. One a control is assigned to moves the control - DELAY TIME
+    /// excepted, which a control only scales -, and the host writes it down as automation; anything else is the
+    /// patch's own: the place's patch changes, and the pedal hears of it. `begin` and `end`: the mouse's gesture.
+    void EditInWindow(int band, Field field, float value, bool begin, bool end) {
+        if (field == Field::DirectLevel && (Locks() & MixHold::Send)) return;
+        ParameterStep(band, field);
+        if (Locks() & MixHold::Bit(field)) {
+            auto& h = compare_.hold;
+            if (field == Field::EffectLevel) h.effect = WithinF(value, 0, 10);
+            if (field == Field::DirectLevel) h.direct = WithinF(value, 0, 10);
+            if (field == Field::DirectPan) h.pan = WithinF(value, -10, 10);
+            if (field == Field::PatchLevel) h.level = ud::LevelInRange(value);
+            Post(-1, false);
+            return;
+        }
+        const int place = shown_place();
+        const int control = ControlOf(bank_view_[place], band, field);
+        if (control >= 0 && field != Field::Time) {
+            ControlInWindow(control, PositionOf(assignment_[control], value), begin, end);
+            return;
+        }
+        SetValue(bank_view_[place], band, field, value);
+        Post(place, false);
+    }
+
+    /// The place's patch as it is kept again: the factory's, or the user's bank's.
+    void RevertInWindow(int place) {
+        BeginStep(L"Revert preset", place);
+        bank_view_[place] = Stored(place);
+        tempo_view_[place] = StoredTempo(place);
+        if (place == shown_place()) SetupMacros(false);
+        LeaveShow(place);
+        Post(place, false);
+    }
+
+    /// Control `control` takes over `field` of `band` (ChowMatrix's "Assign"), over the parameter's whole range, and
+    /// stands where the parameter stands now (`seen`: as the window shows it), so that nothing jumps. A parameter has
+    /// one control: one that had it lets go, and what this control had keeps the value it has.
+    void AssignInWindow(int control, int band, Field field, const Seen& seen) {
+        BeginStep(L"Assign control");
+        const ud::ControlTarget target = TargetOf(field);
+        if (target == ud::ControlTarget::Off || control < 0 || control >= kControls) {
+            return;
+        }
+        const int owner = OfPatch(field) ? 0 : OwnerOf(seen.patch, band, field);
+        for (int other = 0; other < kControls; ++other) {
+            const ud::ControlSetting& had = assignment_[other];
+            if (other == control || (had.target == target && (OfPatch(field) || had.band == owner + 1))) {
+                LetGo(other, seen);
+            }
+        }
+        ud::ControlSetting setting;
+        setting.source = ud::ControlSource::AssignableControl;
+        setting.target = target;
+        setting.band = static_cast<std::uint8_t>(owner + 1);
+        FullRange(field, setting.minimum, setting.maximum);
+        assignment_[control] = setting;
+        const float now = field == Field::Time ? 100.0f * seen.time_scale[owner] : ValueOf(seen.patch, owner, field);
+        const float position = PositionOf(setting, now);
+        // The processor hears of the position before it hears of the new parameter: then nothing jumps, whatever the
+        // host does with the gesture.
+        wanted_position_[control].store(position, std::memory_order_relaxed);
+        ControlInWindow(control, position, true, true);
+        PostControls();
+        TitlesChanged();
+    }
+
+    /// The control lets go of its parameter, which keeps the value the control gave it - DELAY TIME excepted: that
+    /// is back to what is set.
+    void ReleaseInWindow(int control, const Seen& seen) {
+        BeginStep(L"Release control");
+        LetGo(control, seen);
+        PostControls();
+        TitlesChanged();
+    }
+
+    /// The values at a control's two ends.
+    void RangeInWindow(int control, float minimum, float maximum) {
+        BeginStep(L"Control range");
+        assignment_[control].minimum = minimum;
+        assignment_[control].maximum = maximum;
+        PostControls();
+    }
+
+    int Scene(int p) const { return scene_[p]; }
+    std::wstring DraftName(int p) const {
+        return Scene(p) ? std::wstring(kShows[Scene(p) - 1].title) : Name(p);
+    }
+    void DraftNumber(int p, wchar_t* text, int room) const {
+        if (Scene(p)) std::swprintf(text, room, L"D%02d", Scene(p));
+        else CountOf(p, text, room);
+    }
+    // The project stores both composed ends. Assigned host controllers and the
+    // Compare partner are the player's, not part of the bank. Respect Mix Lock.
+    void LoadShow(int id) {
+        if (id < 1 || id > kShowCount) return;
+        BeginStep(kShows[id - 1].title);
+        const auto before = CapturePoint();
+        auto next = before;
+        auto& pair = next.compare.morph;
+        pair = MorphMemory{};
+        pair.duration = kShows[id - 1].duration;
+        for (int end = 0; end < 2; ++end) {
+            auto& pin = pair.pin[end];
+            pin = before.current;
+            ScoreScene(pin, id, end == 1);
+            for (int i = 0; i < kControls; ++i) {
+                auto& map = pin.control[i];
+                if (!IsMacro(map) && map.target != ud::ControlTarget::Off) continue;
+                map = ud::ControlSetting{};
+                map.source = ud::ControlSource::AssignableControl;
+                map.target = static_cast<ud::ControlTarget>(kMacroBase + i);
+                map.band = i == 1 ? SceneRole(id) : 1;
+                pin.position[i] = .5f;
+            }
+        }
+        next.current = pair.pin[0];
+        ClearSolo();
+        RestorePoint(next, before);
+    }
+    void LeaveShow(int p) {
+        if (!scene_[p]) return;
+        scene_[p] = 0;
+        if (p == shown_place() && IsMacro(assignment_[1]) && assignment_[1].band != 1) {
+            assignment_[1].band = 1;
+            PostControls();
+            TitlesChanged();
+        }
+    }
+
+    bool SideB() const { return compare_.side_b; }
+    bool HaveOther() const { return compare_.other.place >= 0; }
+    const MorphMemory& Morph() const { return compare_.morph; }
+    void PinMorph(int action) {
+        if (action == 2 && !HaveOther()) return;
+        BeginStep(action < 2 ? L"Capture endpoint" : action == 2 ? L"Pin A/B" : L"Morph settings");
+        auto& m = compare_.morph;
+        if (action < 2) {
+            m.pin[action] = CaptureSound(shown_place());
+            m.position = static_cast<float>(action);
+        } else if (action == 2) {
+            const int side = SideB() ? 1 : 0;
+            m.pin[side] = CaptureSound(shown_place());
+            m.pin[1 - side] = compare_.other;
+            m.position = static_cast<float>(side);
+        } else if (action == 3) m = MorphMemory{};
+        else if (action < 7) m.switches = action - 4;
+        else m.duration = action - 7;
+        Dirty();
+    }
+    // No interpolation of routing, group topology, sync or waveform enums. Take
+    // the entire discrete layer from ONE pin, never an invalid hybrid signal path.
+    void MorphTo(float fraction) {
+        const auto& m = Morph();
+        if (!m.Ready()) return;
+        const float t = WithinF(fraction, 0.f, 1.f);
+        const bool right = m.switches == 0 ? t > 0.f : m.switches == 1 ? t >= .5f : t >= 1.f;
+        const auto& a = m.pin[0];
+        const auto& b = m.pin[1];
+        const auto from = CapturePoint();
+        auto to = from;
+        auto& out = to.current;
+        out = m.pin[right ? 1 : 0];
+        out.place = from.current.place; // edit the current draft, not a program change
+        to.compare.morph.position = t;
+        if (t > 0.f && t < 1.f) {
+            const auto mix = [t](float x, float y) { return x + (y - x) * t; };
+            auto& patch = out.patch;
+            patch.effect_level = mix(a.patch.effect_level, b.patch.effect_level);
+            patch.direct_level = mix(a.patch.direct_level, b.patch.direct_level);
+            patch.direct_pan = mix(a.patch.direct_pan, b.patch.direct_pan);
+            patch.level_db = ud::LevelInRange(mix(a.patch.level_db, b.patch.level_db));
+            out.tempo.bpm = mix(a.tempo.bpm, b.tempo.bpm);
+            for (int i = 0; i < ud::kBands; ++i) {
+                auto& band = patch.band[i];
+                const auto& x = a.patch.band[i];
+                const auto& y = b.patch.band[i];
+                if (x.group_first == y.group_first && x.group_last == y.group_last) {
+                    if (!a.tempo.time[i] && !b.tempo.time[i]) {
+                        // Equal relative movement per octave for very different delays.
+                        band.time_ms = x.time_ms == y.time_ms ? x.time_ms : std::exp2(mix(std::log2(x.time_ms), std::log2(y.time_ms)));
+                        if (ud::GroupHead(patch, i) == i) band.time_ms = WithinF(band.time_ms, ud::scale::kMinTimeMs, LongestTimeMs(patch, i));
+                    }
+                    band.low_cut = mix(x.low_cut, y.low_cut);
+                    band.high_cut = mix(x.high_cut, y.high_cut);
+                    band.feedback = mix(x.feedback, y.feedback);
+                }
+                if (!a.tempo.tap[i] && !b.tempo.tap[i]) band.tap = mix(x.tap, y.tap);
+                if (x.sync == y.sync && !a.tempo.speed[i] && !b.tempo.speed[i]) band.speed = mix(x.speed, y.speed);
+                band.depth = mix(x.depth, y.depth);
+                band.pan = mix(x.pan, y.pan);
+                band.level = mix(x.level, y.level);
+            }
+            for (int i = 0; i < kControls; ++i) {
+                if (SameMapping(a.control[i], b.control[i])) out.position[i] = mix(a.position[i], b.position[i]);
+            }
+        }
+        BeginStep(L"Morph");
+        RestorePoint(to, from);
+    }
+
+    unsigned Locks() const { return compare_.hold.mask; }
+    unsigned EditRevision() const { return history_revision_; }
+    bool CanUndo() const { return cursor_ > 0; }
+    bool CanRedo() const { return cursor_ < history_.size(); }
+    int HistoryCount(bool redo) const { return static_cast<int>(redo ? history_.size() - cursor_ : cursor_); }
+    const wchar_t* HistoryTitle(bool redo, int offset) const {
+        return history_[redo ? cursor_ + offset : cursor_ - 1 - offset].title.c_str();
+    }
+    const wchar_t* StepTitle(bool redo) const {
+        if (redo ? !CanRedo() : !CanUndo()) return redo ? L"Nothing to redo." : L"Nothing to undo.";
+        return history_[redo ? cursor_ : cursor_ - 1].title.c_str();
+    }
+    void RefreshSync() {
+        const auto& hold = compare_.hold;
+        sync_host_.store((hold.mask & MixHold::Sync) ? hold.sync : sync_base_, std::memory_order_relaxed);
+    }
+    SoundSlot CaptureSound(int place) const {
+        SoundSlot sound;
+        sound.place = place;
+        sound.scene = scene_[place];
+        sound.patch = bank_view_[place];
+        sound.tempo = tempo_view_[place];
+        sound.sync = sync_base_;
+        for (int i = 0; i < kControls; ++i) {
+            sound.position[i] = shown_position(i);
+            sound.control[i] = assignment_[i];
+        }
+        return sound;
+    }
+    EditPoint CapturePoint() const {
+        return {CaptureSound(shown_place()), compare_, shown_level(), shown_bypass()};
+    }
+    // History lives on the UI thread only. Start at the first actual write, not the mouse down:
+    // selecting a tap, moving over the editor and incoming DAW automation are not edits.
+    void BeginStep(const wchar_t* title, int place = -1) {
+        if (pending_ || replaying_) return;
+        step_ = EditStep{};
+        step_.before = CapturePoint();
+        if (place >= 0 && place != shown_place()) {
+            step_.before.current = CaptureSound(place);
+            step_.background = true;
+        }
+        step_.title = title;
+        pending_ = true;
+    }
+    void EndStep() {
+        if (!pending_) return;
+        pending_ = false;
+        auto& a = step_.before;
+        auto& b = step_.after;
+        b = CapturePoint();
+        if (step_.background) b.current = CaptureSound(a.current.place);
+        // A host program change in the middle of a drag is not an editor preset selection.
+        if (a.current.place != b.current.place && !step_.navigation) return;
+        if (a.output == b.output && a.bypass == b.bypass && a.compare.side_b == b.compare.side_b
+            && a.compare.hold.Same(b.compare.hold) && SameSound(a.compare.other, b.compare.other)
+            && SameMorph(a.compare.morph, b.compare.morph)
+            && SameSound(a.current, b.current)) return;
+        history_.resize(cursor_);
+        if (history_.size() == 100) history_.erase(history_.begin());
+        history_.push_back(step_);
+        cursor_ = history_.size();
+        ++history_revision_;
+    }
+    void ClearHistory() {
+        history_.clear();
+        pending_ = false;
+        cursor_ = 0;
+        ++history_revision_;
+    }
+    // Install one resolved editor transaction. Leave gain, bypass and automation lanes out of
+    // unrelated edits, even if the host moved them between an edit and its undo.
+    void RestorePoint(const EditPoint& to, const EditPoint& from, bool background = false) {
+        replaying_ = true;
+        const auto& target = to.current;
+        const auto& prior = from.current;
+        const bool program = target.place != prior.place;
+        const bool comparing = to.compare.side_b != from.compare.side_b;
+        const bool write_patch = program || comparing || !SamePatch(target.patch, prior.patch) || !SameTempo(target.tempo, prior.tempo);
+        scene_[target.place] = target.scene;
+        if (write_patch) {
+            bank_view_[target.place] = target.patch;
+            tempo_view_[target.place] = target.tempo;
+        }
+        compare_ = to.compare;
+        if (target.sync != prior.sync || comparing) sync_base_ = target.sync;
+        RefreshSync();
+        bool titles = false;
+        for (int i = 0; i < kControls; ++i) {
+            const bool mapping = !SameMapping(target.control[i], prior.control[i]);
+            if (mapping || comparing) assignment_[i] = target.control[i];
+            titles = titles || mapping;
+            if ((mapping || comparing || target.position[i] != prior.position[i]) && target.position[i] != shown_position(i)) {
+                wanted_position_[i].store(target.position[i], std::memory_order_relaxed);
+                ControlInWindow(i, target.position[i], true, true);
+            }
+        }
+        if (to.output != from.output) {
+            wanted_level_.store(to.output, std::memory_order_relaxed);
+            LevelInWindow(to.output, true, true);
+        }
+        if (to.bypass != from.bypass) {
+            wanted_bypass_.store(to.bypass, std::memory_order_relaxed);
+            BypassInWindow(to.bypass);
+        }
+        // Publish the snapshot before notifying the host of a program change, never a fresh load.
+        Post(write_patch ? target.place : -1, titles || comparing, false);
+        if (!background && write_patch && target.place != shown_place()) SwitchProgram(target.place);
+        Dirty();
+        if (titles) TitlesChanged();
+        replaying_ = false;
+    }
+    bool Traverse(bool redo) {
+        if (replaying_ || pending_ || (redo ? !CanRedo() : !CanUndo())) return false;
+        const auto& step = history_[redo ? cursor_++ : --cursor_];
+        RestorePoint(redo ? step.after : step.before, redo ? step.before : step.after, step.background);
+        ++history_revision_;
+        return true;
+    }
+    void SelectSide(bool b) {
+        if (b == SideB()) return;
+        BeginStep(b ? L"Compare B" : L"Compare A");
+        step_.navigation = true;
+        const auto from = CapturePoint();
+        auto to = from;
+        if (HaveOther()) to.current = compare_.other;
+        to.compare.other = from.current;
+        to.compare.side_b = b;
+        RestorePoint(to, from);
+    }
+    void CopySide() {
+        BeginStep(SideB() ? L"Copy B to A" : L"Copy A to B");
+        compare_.other = CaptureSound(shown_place());
+        Dirty();
+    }
+    void SwapSides() {
+        if (!HaveOther()) return;
+        // Swap names, not what the listener hears. The lit button follows the sound.
+        BeginStep(L"Swap A and B");
+        compare_.side_b = !SideB();
+        Dirty();
+    }
+    void SetLocks(unsigned next, const Seen& seen) {
+        auto& h = compare_.hold;
+        if (next == h.mask || next > MixHold::All) return;
+        BeginStep(L"Mix Lock");
+        const unsigned added = next & ~h.mask;
+        if (added & MixHold::Effect) h.effect = seen.patch.effect_level;
+        if (added & MixHold::Direct) h.direct = (h.mask & MixHold::Send) ? bank_view_[shown_place()].direct_level : seen.patch.direct_level;
+        if (added & MixHold::Pan) h.pan = seen.patch.direct_pan;
+        if (added & MixHold::Level) h.level = seen.patch.level_db;
+        if (added & MixHold::Bpm) h.bpm = seen.tempo.bpm;
+        if (added & MixHold::Sync) h.sync = sync_host();
+        h.mask = next;
+        if (!next) h = MixHold{};
+        RefreshSync();
+        Post(-1, false);
+    }
+    void ParameterStep(int band, Field field) {
+        if (pending_ || replaying_) return;
+        wchar_t name[64];
+        if (OfPatch(field)) {
+            std::swprintf(name, 64, L"Edit %ls", ShortNameOf(field));
+        } else {
+            std::swprintf(name, 64, L"Tap %d  /  %ls", band + 1, ShortNameOf(field));
+        }
+        BeginStep(name);
+    }
+
+    // ---- every interface: FUnknown ---------------------------------------------------------------------------------------
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Query(void* face, const Steinberg_TUID iid, void** object) {
+        Plugin& plugin = Of<Plugin>(face);
+        if (object == nullptr) {
+            return Steinberg_kInvalidArgument;
+        }
+        Face* found = nullptr;
+        if (SameId(iid, Steinberg_FUnknown_iid) || SameId(iid, Steinberg_IPluginBase_iid) || SameId(iid, Steinberg_Vst_IComponent_iid)) {
+            found = &plugin.component_;
+        } else if (SameId(iid, Steinberg_Vst_IAudioProcessor_iid)) {
+            found = &plugin.processor_;
+        } else if (SameId(iid, Steinberg_Vst_IEditController_iid)) {
+            found = &plugin.controller_;
+        } else if (SameId(iid, Steinberg_Vst_IProcessContextRequirements_iid)) {
+            found = &plugin.requirements_;
+        }
+        *object = found;
+        if (found == nullptr) {
+            return Steinberg_kNoInterface;
+        }
+        plugin.Keep();
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_uint32 SMTG_STDMETHODCALLTYPE AddRef(void* face) { return Of<Plugin>(face).Keep(); }
+    static Steinberg_uint32 SMTG_STDMETHODCALLTYPE Release(void* face) { return Of<Plugin>(face).Drop(); }
+
+    // ---- IPluginBase: component and controller are one object, a host may come by either door -----------------------
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Initialize(void* face, Steinberg_FUnknown* context) {
+        Plugin& plugin = Of<Plugin>(face);
+        if (plugin.initialized_) {
+            return Steinberg_kResultFalse;          // the second door: nothing more to do, as the SDK's own classes say
+        }
+        plugin.initialized_ = true;
+        plugin.context_ = context;
+        if (context != nullptr) {
+            context->lpVtbl->addRef(context);
+        }
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Terminate(void* face) {
+        Plugin& plugin = Of<Plugin>(face);
+        plugin.initialized_ = false;
+        plugin.LetGoOfHost();
+        return Steinberg_kResultOk;
+    }
+
+    // ---- IComponent -----------------------------------------------------------------------------------------------------------
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetControllerClassId(void*, Steinberg_TUID) {
+        return Steinberg_kNotImplemented;           // there is no second class: ask this object for IEditController
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE SetIoMode(void*, Steinberg_Vst_IoMode) { return Steinberg_kNotImplemented; }
+    static Steinberg_int32 SMTG_STDMETHODCALLTYPE GetBusCount(void*, Steinberg_Vst_MediaType type, Steinberg_Vst_BusDirection) {
+        return type == Steinberg_Vst_MediaTypes_kAudio ? 1 : 0;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetBusInfo(void*, Steinberg_Vst_MediaType type, Steinberg_Vst_BusDirection direction,
+                                                             Steinberg_int32 index, Steinberg_Vst_BusInfo* bus) {
+        if (type != Steinberg_Vst_MediaTypes_kAudio || index != 0 || bus == nullptr
+            || (direction != Steinberg_Vst_BusDirections_kInput && direction != Steinberg_Vst_BusDirections_kOutput)) {
+            return Steinberg_kInvalidArgument;
+        }
+        bus->mediaType = Steinberg_Vst_MediaTypes_kAudio;
+        bus->direction = direction;
+        bus->channelCount = 2;
+        PutText(bus->name, direction == Steinberg_Vst_BusDirections_kInput ? "Stereo In" : "Stereo Out");
+        bus->busType = Steinberg_Vst_BusTypes_kMain;
+        bus->flags = Steinberg_Vst_BusInfo_BusFlags_kDefaultActive;
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetRoutingInfo(void*, Steinberg_Vst_RoutingInfo*, Steinberg_Vst_RoutingInfo*) {
+        return Steinberg_kNotImplemented;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE ActivateBus(void*, Steinberg_Vst_MediaType type, Steinberg_Vst_BusDirection,
+                                                              Steinberg_int32 index, Steinberg_TBool) {
+        // A bus switched off simply comes without channels: process() plays silence in, or nowhere.
+        return type == Steinberg_Vst_MediaTypes_kAudio && index == 0 ? Steinberg_kResultOk : Steinberg_kInvalidArgument;
+    }
+    /// Active: the pedal's power comes on, at the sample rate setupProcessing() gave, with the patch that is wanted - as
+    /// the window has edited it - and its effect off when the host's bypass is on. What the controls do is asked for
+    /// at once and given a quarter of a second to settle, in silence. Memory is taken here, not in process(); the audio
+    /// thread stands still meanwhile.
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE SetActive(void* face, Steinberg_TBool state) {
+        Plugin& plugin = Of<Plugin>(face);
+        if (!state) {
+            return Steinberg_kResultOk;
+        }
+        plugin.TakeMail();
+        const int place = plugin.wanted_place_.load(std::memory_order_relaxed);
+        const bool bypassed = plugin.wanted_bypass_.load(std::memory_order_relaxed);
+        plugin.ResolvePlace(place);
+        try {
+            plugin.pedal_.PowerUp(static_cast<float>(plugin.sample_rate()), place, PluginBoard(), !bypassed, plugin.bank_, kPlaces);
+        } catch (...) {
+            return Steinberg_kOutOfMemory;
+        }
+        plugin.tap_monitor_.Reset();
+        plugin.asked_place_ = place;
+        plugin.asking_ = false;
+        plugin.reload_ = false;
+        plugin.asked_bypass_ = bypassed;
+        plugin.asking_effect_ = false;
+        for (float& rate : plugin.sent_rate_) {
+            rate = 0.0f;                            // the engine starts every modulation at its SPEED's pace
+        }
+        plugin.phase_due_ = plugin.rolling_;
+        for (int control = 0; control < kControls; ++control) {
+            plugin.position_[control] = plugin.wanted_position_[control].load(std::memory_order_relaxed);
+        }
+        plugin.expression_ = plugin.wanted_expression_.load(std::memory_order_relaxed);
+        plugin.LoadPlaying(place);
+        if (plugin.SendChanges()) {
+            try {
+                plugin.pedal_.Rest(0.25f);
+            } catch (...) {
+                return Steinberg_kOutOfMemory;
+            }
+        }
+        plugin.level_now_ = plugin.LevelTarget();       // the level starts where it is to be: no glide at the start
+        plugin.level_step_ = static_cast<float>(1.0 - std::exp(-1.0 / (0.005 * static_cast<double>(plugin.sample_rate()))));
+        plugin.Publish();
+        plugin.ShowPlaying();
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE SetState(void* face, Steinberg_IBStream* state) {
+        Plugin& plugin = Of<Plugin>(face);
+        Kept kept;
+        if (state == nullptr || !ReadState(state, kept)) {
+            return Steinberg_kResultFalse;
+        }
+        plugin.wanted_place_.store(kept.place, std::memory_order_relaxed);
+        plugin.wanted_bypass_.store(kept.bypassed, std::memory_order_relaxed);
+        plugin.wanted_level_.store(kept.level_step, std::memory_order_relaxed);
+        for (int control = 0; control < kControls; ++control) {
+            plugin.wanted_position_[control].store(kept.position[control], std::memory_order_relaxed);
+        }
+        plugin.wanted_expression_.store(kept.expression, std::memory_order_relaxed);
+        plugin.TakeKept(kept);
+        plugin.PostAll();
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetState(void* face, Steinberg_IBStream* state) {
+        Plugin& plugin = Of<Plugin>(face);
+        if (state == nullptr) {
+            return Steinberg_kInvalidArgument;
+        }
+        Kept kept;
+        kept.place = plugin.wanted_place_.load(std::memory_order_relaxed);
+        kept.scene = plugin.scene_[kept.place];
+        kept.bypassed = plugin.wanted_bypass_.load(std::memory_order_relaxed);
+        kept.level_step = plugin.wanted_level_.load(std::memory_order_relaxed);
+        for (int control = 0; control < kControls; ++control) {
+            kept.position[control] = plugin.wanted_position_[control].load(std::memory_order_relaxed);
+            kept.control[control] = plugin.assignment_[control];
+        }
+        for (int place = 0; place < kPlaces; ++place) {
+            if (plugin.edited_[place] || (IsUser(place) && place == kept.place)) {
+                kept.edited_places.push_back(place);
+                kept.edited_patches.push_back(plugin.bank_view_[place]);
+                kept.edited_tempos.push_back(plugin.tempo_view_[place]);
+                if (IsUser(place)) {
+                    kept.named_places.push_back(place);
+                    kept.names.push_back(plugin.UserName(place));
+                }
+            }
+        }
+        kept.sync = plugin.sync_base_;
+        kept.compare = plugin.compare_;
+        kept.expression = plugin.wanted_expression_.load(std::memory_order_relaxed);
+        kept.expression_macros = plugin.expression_macros_;
+        return WriteState(state, kept) ? Steinberg_kResultOk : Steinberg_kResultFalse;
+    }
+
+    // ---- IAudioProcessor ------------------------------------------------------------------------------------------------------
+    /// Stereo in, stereo out and nothing else: the pedal has two jacks each way.
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE SetBusArrangements(void*, Steinberg_Vst_SpeakerArrangement* inputs, Steinberg_int32 input_count,
+                                                                     Steinberg_Vst_SpeakerArrangement* outputs, Steinberg_int32 output_count) {
+        const bool stereo = input_count == 1 && output_count == 1 && inputs != nullptr && outputs != nullptr
+            && inputs[0] == Steinberg_Vst_SpeakerArr_kStereo && outputs[0] == Steinberg_Vst_SpeakerArr_kStereo;
+        return stereo ? Steinberg_kResultTrue : Steinberg_kResultFalse;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetBusArrangement(void*, Steinberg_Vst_BusDirection, Steinberg_int32 index,
+                                                                    Steinberg_Vst_SpeakerArrangement* arrangement) {
+        if (index != 0 || arrangement == nullptr) {
+            return Steinberg_kInvalidArgument;
+        }
+        *arrangement = Steinberg_Vst_SpeakerArr_kStereo;
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE CanProcessSampleSize(void*, Steinberg_int32 size) {
+        return size == Steinberg_Vst_SymbolicSampleSizes_kSample32 ? Steinberg_kResultTrue : Steinberg_kResultFalse;
+    }
+    static Steinberg_uint32 SMTG_STDMETHODCALLTYPE GetLatencySamples(void*) { return 0; }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE SetupProcessing(void* face, Steinberg_Vst_ProcessSetup* setup) {
+        Plugin& plugin = Of<Plugin>(face);
+        if (setup == nullptr || setup->symbolicSampleSize != Steinberg_Vst_SymbolicSampleSizes_kSample32 || !(setup->sampleRate >= 1000.0)) {
+            return Steinberg_kResultFalse;
+        }
+        plugin.sample_rate_.store(static_cast<int>(setup->sampleRate + 0.5), std::memory_order_relaxed);
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE SetProcessing(void*, Steinberg_TBool) { return Steinberg_kResultOk; }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Process(void* face, Steinberg_Vst_ProcessData* data) {
+        return Of<Plugin>(face).Play(data);
+    }
+    /// Without end: a delay with FEEDBACK at 10 rings for ever, and the modulation runs whether sound comes in or not.
+    static Steinberg_uint32 SMTG_STDMETHODCALLTYPE GetTailSamples(void*) { return Steinberg_Vst_kInfiniteTail; }
+
+    // ---- IProcessContextRequirements: the host's tempo, its transport and where in the song it is (the notes) ---------------
+    static Steinberg_uint32 SMTG_STDMETHODCALLTYPE GetProcessContextRequirements(void*) {
+        return Steinberg_Vst_IProcessContextRequirements_Flags_kNeedTempo | Steinberg_Vst_IProcessContextRequirements_Flags_kNeedProjectTimeMusic
+            | Steinberg_Vst_IProcessContextRequirements_Flags_kNeedTransportState;
+    }
+
+    // ---- IEditController ----------------------------------------------------------------------------------------------------------
+    /// The host shows the controller what it has just given the component. They are one here, and setState() has done
+    /// all of it already; a host may rely on this call alone to set what the controller shows, so that is set again.
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE SetComponentState(void* face, Steinberg_IBStream* state) {
+        Plugin& plugin = Of<Plugin>(face);
+        Kept kept;
+        if (state == nullptr || !ReadState(state, kept)) {
+            return Steinberg_kResultFalse;
+        }
+        plugin.TakeKept(kept);
+        return Steinberg_kResultOk;
+    }
+    // UDMV v9 appends the Modern Dusk preference to v8 (Vintage zoom).
+    // A legacy project reopens in its original mint palette; new instances start in Dusk.
+    // Read and validate all layout indices before using them in the independent per-view zoom array.
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE SetControllerState(void* face, Steinberg_IBStream* state) {
+        unsigned char bytes[60] = {};
+        if (!state || !ReadBytes(state, bytes, 12) || std::memcmp(bytes, "UDMV", 4) != 0) {
+            return Steinberg_kResultFalse;
+        }
+        const auto version = TakeNumber(bytes + 4);
+        const unsigned last_layout = version >= 8 ? 4u : version >= 5 ? 3u : 2u;
+        if (!version || (version >= 2 && (!ReadBytes(state, bytes + 12, 8) || TakeNumber(bytes + 12) > 1))
+            || (version >= 3 && (!ReadBytes(state, bytes + 20, 4) || TakeNumber(bytes + 20) > 1))
+            || (version >= 4 && (!ReadBytes(state, bytes + 24, 12) || TakeNumber(bytes + 24) > last_layout
+                || TakeNumber(bytes + 28) > last_layout || TakeNumber(bytes + 24) == TakeNumber(bytes + 28)))
+            || (version >= 5 && !ReadBytes(state, bytes + 36, 4))
+            || (version >= 6 && (!ReadBytes(state, bytes + 40, 4) || TakeNumber(bytes + 40) > 1))
+            || (version >= 7 && (!ReadBytes(state, bytes + 44, 8)
+                || !MotionSettings::Valid(MotionSetting::Speed, TakeNumber(bytes + 44))
+                || !MotionSettings::Valid(MotionSetting::Brightness, TakeNumber(bytes + 48))))
+            || (version >= 8 && !ReadBytes(state, bytes + 52, 4))
+            || (version >= 9 && (!ReadBytes(state, bytes + 56, 4) || TakeNumber(bytes + 56) > 2))) {
+            return Steinberg_kResultFalse;
+        }
+        const UiMode mode = version >= 4 ? static_cast<UiMode>(TakeNumber(bytes + 24))
+                                        : TakeNumber(bytes + 12) ? UiMode::Wide : UiMode::Compact;
+        const UiMode previous = version >= 4 ? static_cast<UiMode>(TakeNumber(bytes + 28))
+                                            : mode == UiMode::Compact ? UiMode::Wide : UiMode::Compact;
+        Plugin& plugin = Of<Plugin>(face);
+        plugin.theme_ = version >= 9 ? TakeNumber(bytes + 56) : 0u;     // 2, Atavachron, from 0.4.0 (0.3 refuses it)
+        plugin.tooltips_ = version < 3 || TakeNumber(bytes + 20) != 0;
+        plugin.flow_.Set(version < 6 || TakeNumber(bytes + 40) != 0);
+        plugin.motion_ = version >= 7 ? MotionSettings{static_cast<int>(TakeNumber(bytes + 44)), static_cast<int>(TakeNumber(bytes + 48))}
+                                      : MotionSettings{};
+        plugin.set_view_zoom(UiMode::Compact, TakeFloat(bytes + 8));
+        plugin.set_view_zoom(UiMode::Wide, version >= 2 ? TakeFloat(bytes + 16) : 1.0f);
+        plugin.set_view_zoom(UiMode::Matrix, version >= 4 ? TakeFloat(bytes + 32) : 1.0f);
+        plugin.set_view_zoom(UiMode::Modern, version >= 5 ? TakeFloat(bytes + 36) : 1.0f);
+        plugin.set_view_zoom(UiMode::Vintage, version >= 8 ? TakeFloat(bytes + 52) : 1.0f);
+        plugin.RememberView(mode, previous);
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetControllerState(void* face, Steinberg_IBStream* state) {
+        if (!state) {
+            return Steinberg_kInvalidArgument;
+        }
+        const Plugin& plugin = Of<Plugin>(face);
+        unsigned char bytes[60] = {'U', 'D', 'M', 'V'};
+        PutNumber(bytes + 4, 9);
+        PutFloat(bytes + 8, plugin.view_zoom(UiMode::Compact));
+        PutNumber(bytes + 12, plugin.mode() == UiMode::Compact ? 0 : 1);
+        PutFloat(bytes + 16, plugin.view_zoom(UiMode::Wide));
+        PutNumber(bytes + 20, plugin.tooltips() ? 1 : 0);
+        PutNumber(bytes + 24, static_cast<unsigned>(plugin.mode()));
+        PutNumber(bytes + 28, static_cast<unsigned>(plugin.previous_mode()));
+        PutFloat(bytes + 32, plugin.view_zoom(UiMode::Matrix));
+        PutFloat(bytes + 36, plugin.view_zoom(UiMode::Modern));
+        PutNumber(bytes + 40, plugin.flow_.Enabled() ? 1 : 0);
+        PutNumber(bytes + 44, plugin.motion_.speed);
+        PutNumber(bytes + 48, plugin.motion_.brightness);
+        PutFloat(bytes + 52, plugin.view_zoom(UiMode::Vintage));
+        PutNumber(bytes + 56, plugin.theme());
+        Steinberg_int32 written = 0;
+        return state->lpVtbl->write(state, bytes, sizeof(bytes), &written) == Steinberg_kResultOk && written == sizeof(bytes)
+                   ? Steinberg_kResultOk : Steinberg_kResultFalse;
+    }
+    static Steinberg_int32 SMTG_STDMETHODCALLTYPE GetParameterCount(void*) { return kParameterCount; }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetParameterInfo(void* face, Steinberg_int32 index, Steinberg_Vst_ParameterInfo* info) {
+        if (index < 0 || index >= kParameterCount || info == nullptr) {
+            return Steinberg_kInvalidArgument;
+        }
+        std::memset(info, 0, sizeof(*info));
+        info->unitId = Steinberg_Vst_kRootUnitId;
+        info->defaultNormalizedValue = 0.0;
+        PutText(info->units, "");
+        if (index == 0) {
+            info->id = kPatchParameter;
+            PutText(info->title, "Patch");
+            PutText(info->shortTitle, "Patch");
+            info->stepCount = kPlaces - 1;
+            info->flags = Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate | Steinberg_Vst_ParameterInfo_ParameterFlags_kIsList;
+        } else if (index == 1) {
+            // The host's bypass: one of its kind, a switch - and nothing else may be said of it but that it can be
+            // automated (the SDK's validator insists).
+            info->id = kBypassParameter;
+            PutText(info->title, "Bypass");
+            PutText(info->shortTitle, "Bypass");
+            info->stepCount = 1;
+            info->flags = Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate | Steinberg_Vst_ParameterInfo_ParameterFlags_kIsBypass;
+        } else if (index == 2) {
+            // LEVEL: decibels in steps of 0.5, 0 dB where a new plug-in starts.
+            info->id = kLevelParameter;
+            PutText(info->title, "Level");
+            PutText(info->shortTitle, "Level");
+            PutText(info->units, "dB");
+            info->stepCount = kLevelSteps - 1;
+            info->defaultNormalizedValue = NormalizedOfLevelStep(kLevelZeroStep);
+            info->flags = Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate;
+        } else if (index == kParameterCount - 1) {
+            // Expression: a pedal, 0..1 without steps, the patch as it is kept at its middle. What it moves follows the
+            // patch, so its text says that, not its title (which a host keeps).
+            info->id = kExpressionParameter;
+            PutText(info->title, "Expression");
+            PutText(info->shortTitle, "Expr");
+            PutText(info->units, "%");
+            info->stepCount = 0;
+            info->defaultNormalizedValue = 0.5;
+            info->flags = Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate;
+        } else {
+            // A control: no steps, 0..1. Its title names what it is assigned to (the host is told when that changes).
+            const int control = index - 3;
+            const Plugin& plugin = Of<Plugin>(face);
+            info->id = kFirstControlParameter + static_cast<Steinberg_Vst_ParamID>(control);
+            wchar_t title[128];
+            const ud::ControlSetting& setting = plugin.assignment_[control];
+            if (setting.target == ud::ControlTarget::Off) {
+                std::swprintf(title, 128, L"Control %d", control + 1);
+            } else if (IsMacro(setting)) {
+                std::swprintf(title, 128, L"Control %d: %ls", control + 1, MacroName(control, plugin.shown_place(), setting.band));
+            } else if (OfPatch(FieldOf(setting.target))) {
+                std::swprintf(title, 128, L"Control %d: %ls", control + 1, NameOf(FieldOf(setting.target)));
+            } else {
+                std::swprintf(title, 128, L"Control %d: B%d %ls", control + 1, static_cast<int>(setting.band), NameOf(FieldOf(setting.target)));
+            }
+            PutWide(info->title, 128, title);
+            wchar_t short_title[16];
+            std::swprintf(short_title, 16, L"Ctl %d", control + 1);
+            PutWide(info->shortTitle, 128, short_title);
+            info->stepCount = 0;
+            info->flags = Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate;
+        }
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetParamStringByValue(void* face, Steinberg_Vst_ParamID id, Steinberg_Vst_ParamValue normalized,
+                                                                        Steinberg_Vst_TChar* text) {
+        const bool control = IsControlParameter(id);
+        if ((id != kPatchParameter && id != kBypassParameter && id != kLevelParameter && !control && id != kExpressionParameter) || text == nullptr) {
+            return Steinberg_kInvalidArgument;
+        }
+        if (id == kExpressionParameter) {
+            const Plugin& plugin = Of<Plugin>(face);
+            wchar_t wide[96];
+            ExpressionText(plugin.expression_plan(plugin.shown_place()), plugin.shown_place(), PositionOfNormalized(normalized), wide, 96);
+            PutWide(text, 128, wide);
+            return Steinberg_kResultOk;
+        }
+        if (control) {
+            wchar_t wide[64];
+            const double position = normalized > 0.0 ? (normalized < 1.0 ? normalized : 1.0) : 0.0;
+            ControlText(Of<Plugin>(face).assignment_[id - kFirstControlParameter], position, wide, 64);
+            PutWide(text, 128, wide);
+            return Steinberg_kResultOk;
+        }
+        if (id == kBypassParameter) {
+            PutText(text, 128, BypassOf(normalized) ? "On" : "Off");
+            return Steinberg_kResultOk;
+        }
+        if (id == kLevelParameter) {
+            char level[24];
+            LevelText(LevelStepOf(normalized), level, sizeof(level));
+            PutText(text, 128, level);
+            return Steinberg_kResultOk;
+        }
+        PutWide(text, 128, Of<Plugin>(face).Label(PlaceOf(normalized)).c_str());
+        return Steinberg_kResultOk;
+    }
+    /// The patch: "45", "U12", or a whole label as GetParamStringByValue gives it - what counts is the number in front;
+    /// the original's number is read too ("533", "011", "011d" - a name of 0.2.0's). The bypass: "On" or "Off". LEVEL: "-3.5", "-3.5 dB", "+2 dB" ... A control:
+    /// its text as GetParamStringByValue writes it, or a number alone - a value of what it is assigned to, or with "%"
+    /// (and for a control assigned to nothing) where it stands.
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetParamValueByString(void* face, Steinberg_Vst_ParamID id, Steinberg_Vst_TChar* text,
+                                                                        Steinberg_Vst_ParamValue* normalized) {
+        const bool control = IsControlParameter(id);
+        if ((id != kPatchParameter && id != kBypassParameter && id != kLevelParameter && !control && id != kExpressionParameter) || text == nullptr
+            || normalized == nullptr) {
+            return Steinberg_kInvalidArgument;
+        }
+        if (id == kExpressionParameter) {
+            // "63", "63%", "Tape Speed 63%": the first number, a percentage of the pedal's travel.
+            int at = 0;
+            while (text[at] != 0 && !(text[at] >= u'0' && text[at] <= u'9') && text[at] != u'.') {
+                ++at;
+            }
+            double number = 0.0, scale = 1.0;
+            int digits = 0;
+            bool point = false;
+            for (; (text[at] >= u'0' && text[at] <= u'9') || (text[at] == u'.' && !point); ++at) {
+                if (text[at] == u'.') {
+                    point = true;
+                    continue;
+                }
+                ++digits;
+                if (point) {
+                    scale *= 0.1;
+                    number += (text[at] - u'0') * scale;
+                } else {
+                    number = number * 10.0 + (text[at] - u'0');
+                }
+            }
+            if (digits == 0 || number > 100.0) {
+                return Steinberg_kResultFalse;
+            }
+            *normalized = number / 100.0;
+            return Steinberg_kResultOk;
+        }
+        if (control) {
+            float position = 0.0f;
+            if (!ControlPositionOfText(Of<Plugin>(face).assignment_[id - kFirstControlParameter], text, position)) {
+                return Steinberg_kResultFalse;
+            }
+            *normalized = position;
+            return Steinberg_kResultOk;
+        }
+        if (id == kBypassParameter) {
+            bool bypassed = false;
+            if (!BypassOfText(text, bypassed)) {
+                return Steinberg_kResultFalse;
+            }
+            *normalized = bypassed ? 1.0 : 0.0;
+            return Steinberg_kResultOk;
+        }
+        if (id == kLevelParameter) {
+            int step = 0;
+            if (!LevelStepOfText(text, step)) {
+                return Steinberg_kResultFalse;
+            }
+            *normalized = NormalizedOfLevelStep(step);
+            return Steinberg_kResultOk;
+        }
+        int at = 0;
+        while (text[at] == u' ') {
+            ++at;
+        }
+        const bool user = text[at] == u'U' || text[at] == u'u';
+        if (user) {
+            ++at;
+        }
+        int number = 0, digits = 0;
+        for (; text[at] >= u'0' && text[at] <= u'9' && digits < 4; ++at, ++digits) {
+            number = number * 10 + (text[at] - u'0');
+        }
+        // 1..90: the patch counted in the list, as the window shows it; with a leading zero or three figures, the
+        // original's number (011, 533 - and "011d", a name of 0.2.0's).
+        // U1 .. U90: the user's patches.
+        const bool original = !user && (digits >= 3 || (digits > 0 && text[at - digits] == u'0'));
+        int place = -1;
+        if (digits > 0 && user) {
+            place = number >= 1 && number <= kUserPlaces ? kFactoryPlaces + number - 1 : -1;
+        } else if (digits > 0) {
+            place = original ? ud::PedalPlace(ud::kPedalPatches, number) : (number >= 1 && number <= kFactoryPlaces ? number - 1 : -1);
+        }
+        if (place < 0) {
+            return Steinberg_kResultFalse;
+        }
+        *normalized = NormalizedOf(place);
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_Vst_ParamValue SMTG_STDMETHODCALLTYPE NormalizedParamToPlain(void*, Steinberg_Vst_ParamID id, Steinberg_Vst_ParamValue normalized) {
+        if (id == kBypassParameter) {
+            return BypassOf(normalized) ? 1.0 : 0.0;
+        }
+        if (id == kLevelParameter) {
+            return static_cast<double>(DbOfLevelStep(LevelStepOf(normalized)));
+        }
+        return id == kPatchParameter ? static_cast<double>(PlaceOf(normalized)) : normalized;
+    }
+    static Steinberg_Vst_ParamValue SMTG_STDMETHODCALLTYPE PlainParamToNormalized(void*, Steinberg_Vst_ParamID id, Steinberg_Vst_ParamValue plain) {
+        if (id == kBypassParameter) {
+            return plain >= 0.5 ? 1.0 : 0.0;
+        }
+        if (id == kLevelParameter) {
+            return NormalizedOfLevelStep(LevelStepOfDb(plain));
+        }
+        if (id != kPatchParameter) {
+            return plain;
+        }
+        const double place = plain < 0.0 ? 0.0 : (plain > kPlaces - 1 ? kPlaces - 1 : plain);
+        return place / static_cast<double>(kPlaces - 1);
+    }
+    static Steinberg_Vst_ParamValue SMTG_STDMETHODCALLTYPE GetParamNormalized(void* face, Steinberg_Vst_ParamID id) {
+        const Plugin& plugin = Of<Plugin>(face);
+        if (IsControlParameter(id)) {
+            return plugin.shown_position(static_cast<int>(id - kFirstControlParameter));
+        }
+        if (id == kExpressionParameter) {
+            return plugin.shown_expression();
+        }
+        if (id == kBypassParameter) {
+            return plugin.shown_bypass() ? 1.0 : 0.0;
+        }
+        if (id == kLevelParameter) {
+            return NormalizedOfLevelStep(plugin.shown_level());
+        }
+        return id == kPatchParameter ? NormalizedOf(plugin.shown_place()) : 0.0;
+    }
+    /// The host tells the controller where a parameter stands (automation that plays, a value typed in, its bypass
+    /// button). The processor hears of the same through process(): this one only moves what the window shows.
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE SetParamNormalized(void* face, Steinberg_Vst_ParamID id, Steinberg_Vst_ParamValue normalized) {
+        Plugin& plugin = Of<Plugin>(face);
+        if (id == kPatchParameter) {
+            if (PlaceOf(normalized) != plugin.shown_place()) {
+                plugin.ClearSolo();
+            }
+            plugin.shown_place_.store(PlaceOf(normalized), std::memory_order_relaxed);
+        } else if (id == kBypassParameter) {
+            if (BypassOf(normalized)) {
+                plugin.ClearSolo();
+            }
+            plugin.shown_bypass_.store(BypassOf(normalized), std::memory_order_relaxed);
+        } else if (id == kLevelParameter) {
+            plugin.shown_level_.store(LevelStepOf(normalized), std::memory_order_relaxed);
+        } else if (IsControlParameter(id)) {
+            plugin.shown_position_[id - kFirstControlParameter].store(PositionOfNormalized(normalized), std::memory_order_relaxed);
+        } else if (id == kExpressionParameter) {
+            plugin.shown_expression_.store(PositionOfNormalized(normalized), std::memory_order_relaxed);
+        } else {
+            return Steinberg_kInvalidArgument;
+        }
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE SetComponentHandler(void* face, Steinberg_Vst_IComponentHandler* handler) {
+        Plugin& plugin = Of<Plugin>(face);
+        if (handler != nullptr) {
+            handler->lpVtbl->addRef(handler);
+        }
+        if (plugin.handler_ != nullptr) {
+            plugin.handler_->lpVtbl->release(plugin.handler_);
+        }
+        plugin.handler_ = handler;
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_IPlugView* SMTG_STDMETHODCALLTYPE CreateView(void* face, Steinberg_FIDString name);
+
+  private:
+    /// A parameter moved in the window: begin, perform, end - one gesture.
+    void TellHost(Steinberg_Vst_ParamID id, double value) { Gesture(id, value, true, true); }
+
+    void Gesture(Steinberg_Vst_ParamID id, double value, bool begin, bool end) {
+        if (begin) {
+            handler_->lpVtbl->beginEdit(handler_, id);
+        }
+        handler_->lpVtbl->performEdit(handler_, id, value);
+        if (end) {
+            handler_->lpVtbl->endEdit(handler_, id);
+        }
+    }
+
+    /// The host is told that the project has changed where no parameter shows it - a patch edited, a control assigned
+    /// or let go of (IComponentHandler2::setDirty) -, so that it asks to save it before it closes.
+    void Dirty() {
+        if (handler_ == nullptr) {
+            return;
+        }
+        void* object = nullptr;
+        if (handler_->lpVtbl->queryInterface(handler_, Steinberg_Vst_IComponentHandler2_iid, &object) == Steinberg_kResultOk && object != nullptr) {
+            Steinberg_Vst_IComponentHandler2* handler = static_cast<Steinberg_Vst_IComponentHandler2*>(object);
+            handler->lpVtbl->setDirty(handler, 1);
+            handler->lpVtbl->release(handler);
+        }
+    }
+
+    /// The host is to read the controls' titles again: what they are assigned to has changed.
+    void TitlesChanged() {
+        if (handler_ != nullptr) {
+            handler_->lpVtbl->restartComponent(handler_, Steinberg_Vst_RestartFlags_kParamTitlesChanged);
+        }
+    }
+
+    void LetGoOfHost() {
+        if (handler_ != nullptr) {
+            handler_->lpVtbl->release(handler_);
+            handler_ = nullptr;
+        }
+        if (context_ != nullptr) {
+            context_->lpVtbl->release(context_);
+            context_ = nullptr;
+        }
+    }
+
+    // ---- the window's patches (the user-interface thread) ------------------------------------------------------------------
+
+    /// The window's patch at `place` has changed - or with `controls` its controls - and goes to the audio thread.
+    /// `dirty`: the host hears that the project has changed (not when only the user's bank has, by another plug-in).
+    void Post(int place, bool controls, bool dirty = true) {
+        // If the last soloed tap is switched off, return to the mix instead of going silent.
+        if (place == shown_place() && solo()) {
+            unsigned enabled = 0;
+            for (int band = 0; band < ud::kBands; ++band) {
+                if (bank_view_[place].band[band].on) {
+                    enabled |= 1u << band;
+                }
+            }
+            solo_mask_.fetch_and(enabled, std::memory_order_relaxed);
+        }
+        if (place >= 0) {
+            edited_[place] = !SamePatch(bank_view_[place], Stored(place)) || !SameTempo(tempo_view_[place], StoredTempo(place));
+        }
+        latch_.Take();
+        mail_.hold = compare_.hold;
+        if (place >= 0) {
+            mail_.bank[place] = bank_view_[place];
+            mail_.tempo[place] = tempo_view_[place];
+            mail_.changed[place / 64] |= std::uint64_t{1} << (place % 64);
+        }
+        if (controls) {
+            for (int control = 0; control < kControls; ++control) {
+                mail_.control[control] = assignment_[control];
+            }
+            mail_.controls_changed = true;
+        }
+        PostExpressionPlan();
+        mail_.edits = ++edits_;
+        latch_.Give();
+        if (dirty) {
+            Dirty();
+        }
+    }
+
+    void PostControls() { Post(-1, true); }
+
+    /// A project's patches, controls and their positions, as the window has them (the audio thread: PostAll).
+    void TakeKept(const Kept& kept) {
+        ClearSolo();
+        shown_place_.store(kept.place, std::memory_order_relaxed);
+        shown_bypass_.store(kept.bypassed, std::memory_order_relaxed);
+        shown_level_.store(kept.level_step, std::memory_order_relaxed);
+        for (int control = 0; control < kControls; ++control) {
+            shown_position_[control].store(kept.position[control], std::memory_order_relaxed);
+            assignment_[control] = kept.control[control];
+        }
+        for (int place = 0; place < kPlaces; ++place) {
+            bank_view_[place] = Stored(place);
+            tempo_view_[place] = StoredTempo(place);
+        }
+        for (std::size_t index = 0; index < kept.edited_places.size(); ++index) {
+            bank_view_[kept.edited_places[index]] = kept.edited_patches[index];
+            tempo_view_[kept.edited_places[index]] = index < kept.edited_tempos.size() ? kept.edited_tempos[index] : Tempo{};
+        }
+        compare_ = kept.compare;
+        for (int& id : scene_) id = 0;
+        scene_[kept.place] = kept.scene;
+        sync_base_ = kept.sync;
+        shown_expression_.store(kept.expression, std::memory_order_relaxed);
+        expression_macros_ = kept.expression_macros;
+        RefreshSync();
+        ClearHistory();
+        for (int index = 0; index < kUserPlaces; ++index) {
+            kept_name_[index].clear();
+        }
+        for (std::size_t index = 0; index < kept.named_places.size(); ++index) {
+            kept_name_[UserIndex(kept.named_places[index])] = kept.names[index];
+        }
+        for (int place = 0; place < kPlaces; ++place) {
+            edited_[place] = !SamePatch(bank_view_[place], Stored(place)) || !SameTempo(tempo_view_[place], StoredTempo(place));
+        }
+        TitlesChanged();
+    }
+
+    /// Everything to the audio thread: every patch, the controls, and the patch to be chosen again.
+    void PostAll() {
+        latch_.Take();
+        mail_.hold = compare_.hold;
+        for (int place = 0; place < kPlaces; ++place) {
+            mail_.bank[place] = bank_view_[place];
+            mail_.tempo[place] = tempo_view_[place];
+        }
+        for (std::uint64_t& word : mail_.changed) {
+            word = ~std::uint64_t{0};
+        }
+        for (int control = 0; control < kControls; ++control) {
+            mail_.control[control] = assignment_[control];
+        }
+        mail_.controls_changed = true;
+        mail_.reload = true;
+        PostExpressionPlan();
+        mail_.edits = ++edits_;
+        latch_.Give();
+    }
+
+    /// What decides Expression's doing, into the mail (under the latch): the demos loaded and the user's macros.
+    void PostExpressionPlan() {
+        for (int place = 0; place < kPlaces; ++place) {
+            mail_.scene[place] = static_cast<std::uint8_t>(scene_[place]);
+        }
+        mail_.expression_macros = expression_macros_;
+    }
+
+    /// A user's bank, read or written: the user patches the window had not changed follow it; the others keep their
+    /// changes. The host is told that the patches' names may have changed.
+    void TakeBank(const UserBank& bank) {
+        bool was_kept[kUserPlaces];
+        for (int index = 0; index < kUserPlaces; ++index) {
+            was_kept[index] = !edited_[kFactoryPlaces + index];
+        }
+        user_ = bank;
+        for (int index = 0; index < kUserPlaces; ++index) {
+            const int place = kFactoryPlaces + index;
+            if (was_kept[index] && (!SamePatch(bank_view_[place], Stored(place)) || !SameTempo(tempo_view_[place], StoredTempo(place)))) {
+                bank_view_[place] = Stored(place);
+                tempo_view_[place] = StoredTempo(place);
+                Post(place, false, false);
+            } else {
+                edited_[place] = !SamePatch(bank_view_[place], Stored(place)) || !SameTempo(tempo_view_[place], StoredTempo(place));
+            }
+        }
+        if (handler_ != nullptr) {
+            handler_->lpVtbl->restartComponent(handler_, Steinberg_Vst_RestartFlags_kParamValuesChanged);
+        }
+    }
+
+    /// A control lets go of its parameter. What it gave a parameter stays, written into the patch the window shows -
+    /// all but DELAY TIME's scale.
+    void LetGo(int control, const Seen& seen) {
+        const ud::ControlSetting setting = assignment_[control];
+        assignment_[control] = ud::ControlSetting{};
+        if (IsMacro(setting) || setting.target == ud::ControlTarget::Off || setting.target == ud::ControlTarget::Time || seen.place < 0) {
+            return;
+        }
+        const Field field = FieldOf(setting.target);
+        if ((Locks() & MixHold::Bit(field)) || (field == Field::DirectLevel && (Locks() & MixHold::Send))) return;
+        const int band = OfPatch(field) ? 0 : static_cast<int>(setting.band) - 1;
+        const float now = ValueOf(seen.patch, band, field);
+        if (now != ValueOf(bank_view_[seen.place], band, field)) {
+            SetValue(bank_view_[seen.place], band, field, now);
+            Post(seen.place, false);
+        }
+    }
+
+    // ---- the audio thread ---------------------------------------------------------------------------------------------------
+
+    /// The patch, the bypass, LEVEL and the controls that automation, the window or the host's button ask for in this
+    /// block. Only the last value of each counts: a change of patch takes the pedal some 30 ms, it is not a thing to do
+    /// twice in one block - and the block is short enough for a bypass to come at its start (VST3 allows that, "audio
+    /// block based").
+    void TakeChanges(Steinberg_Vst_IParameterChanges* changes) {
+        if (changes == nullptr) {
+            return;
+        }
+        const Steinberg_int32 count = changes->lpVtbl->getParameterCount(changes);
+        for (Steinberg_int32 index = 0; index < count; ++index) {
+            Steinberg_Vst_IParamValueQueue* queue = changes->lpVtbl->getParameterData(changes, index);
+            if (queue == nullptr) {
+                continue;
+            }
+            const Steinberg_Vst_ParamID id = queue->lpVtbl->getParameterId(queue);
+            if (id != kPatchParameter && id != kBypassParameter && id != kLevelParameter && !IsControlParameter(id) && id != kExpressionParameter) {
+                continue;
+            }
+            const Steinberg_int32 points = queue->lpVtbl->getPointCount(queue);
+            Steinberg_int32 offset = 0;
+            Steinberg_Vst_ParamValue value = 0.0;
+            if (points > 0 && queue->lpVtbl->getPoint(queue, points - 1, &offset, &value) == Steinberg_kResultOk) {
+                if (id == kPatchParameter) {
+                    if (PlaceOf(value) != wanted_place_.load(std::memory_order_relaxed)) {
+                        ClearSolo();
+                    }
+                    wanted_place_.store(PlaceOf(value), std::memory_order_relaxed);
+                } else if (id == kBypassParameter) {
+                    if (BypassOf(value)) {
+                        ClearSolo();
+                    }
+                    wanted_bypass_.store(BypassOf(value), std::memory_order_relaxed);
+                } else if (id == kLevelParameter) {
+                    wanted_level_.store(LevelStepOf(value), std::memory_order_relaxed);
+                } else if (id == kExpressionParameter) {
+                    wanted_expression_.store(PositionOfNormalized(value), std::memory_order_relaxed);
+                } else {
+                    wanted_position_[id - kFirstControlParameter].store(PositionOfNormalized(value), std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+
+    /// What the window has handed over: the patches it changed, the controls' parameters, a project loaded. Taken at
+    /// the start of a block - unless the window is handing something over just then: then with the next.
+    void TakeMail() {
+        if (!latch_.Try()) {
+            return;
+        }
+        const bool mix_changed = !mail_.hold.Same(mix_audio_);
+        mix_audio_ = mail_.hold;
+        if (mix_changed) ResolvePlace(asked_place_);
+        bool reload_playing = mix_changed;
+        for (int word = 0; word < (kPlaces + 63) / 64; ++word) {
+            for (int bit = 0; bit < 64; ++bit) {
+                const int place = word * 64 + bit;
+                if ((mail_.changed[word] >> bit & 1u) != 0 && place < kPlaces) {
+                    raw_[place] = mail_.bank[place];
+                    tempo_[place] = mail_.tempo[place];
+                    ResolvePlace(place);
+                    reload_playing = reload_playing || place == asked_place_;
+                }
+            }
+            mail_.changed[word] = 0;
+        }
+        const bool controls_changed = mail_.controls_changed;
+        if (controls_changed) {
+            for (int control = 0; control < kControls; ++control) {
+                control_[control] = mail_.control[control];
+            }
+            mail_.controls_changed = false;
+        }
+        reload_ = reload_ || mail_.reload;
+        mail_.reload = false;
+        if (mail_.expression_macros != expression_macros_now_ || mail_.scene[asked_place_] != scene_now_[asked_place_]) {
+            reload_playing = true;
+        }
+        expression_macros_now_ = mail_.expression_macros;
+        std::memcpy(scene_now_, mail_.scene, sizeof(scene_now_));
+        edits_taken_ = mail_.edits;
+        latch_.Give();
+        if (controls_changed) {
+            UntimeBands();
+        }
+        if (reload_playing || controls_changed) {
+            ReloadPlaying();
+        }
+    }
+
+    /// The wanted patch reaches the pedal: one request at a time. Asked for faster than the pedal changes, it
+    /// would line them up and play each for a moment; this way it goes straight to the one wanted last. A project that
+    /// was loaded has its patch chosen again even when it is the one that plays: what is in it may be another.
+    void FollowWanted() {
+        const ud::Status status = pedal_.status();
+        if (asking_ && status.patch == asked_place_ && !status.changing_patch) {
+            asking_ = false;
+        }
+        const int wanted = wanted_place_.load(std::memory_order_relaxed);
+        if (!asking_ && (wanted != asked_place_ || reload_)) {
+            ResolvePlace(wanted);                   // refresh locks before the pedal sees this slot
+            if (pedal_.Select(wanted)) {
+                asked_place_ = wanted;
+                asking_ = true;
+                reload_ = false;
+                phase_due_ = rolling_;
+                LoadPlaying(wanted);
+            }
+        }
+        // The bypass the same way: the pedal's effect off, as footswitch 1 switches it.
+        if (asking_effect_ && status.effect_on != asked_bypass_) {
+            asking_effect_ = false;
+        }
+        const bool bypassed = wanted_bypass_.load(std::memory_order_relaxed);
+        if (!asking_effect_ && bypassed != asked_bypass_ && pedal_.SetEffect(!bypassed)) {
+            asked_bypass_ = bypassed;
+            asking_effect_ = true;
+        }
+    }
+
+    /// The host's tempo and where its transport stands, from the block's context - if it gives them.
+    void ReadTransport(const Steinberg_Vst_ProcessContext* context, Steinberg_int32 frames) {
+        float host = 0.0f;
+        bool rolling = false;
+        double beat = 0.0;
+        if (context != nullptr) {
+            const Steinberg_uint32 state = context->state;
+            if ((state & Steinberg_Vst_ProcessContext_StatesAndFlags_kTempoValid) != 0 && context->tempo >= 1.0 && context->tempo <= 1000.0) {
+                host = static_cast<float>(context->tempo);
+            }
+            if ((state & Steinberg_Vst_ProcessContext_StatesAndFlags_kProjectTimeMusicValid) != 0) {
+                beat = context->projectTimeMusic;
+                rolling = (state & Steinberg_Vst_ProcessContext_StatesAndFlags_kPlaying) != 0;
+            }
+        }
+        host_bpm_now_ = host;
+        host_bpm_.store(host, std::memory_order_relaxed);
+        // Started, or put somewhere else in the song: SPEEDs that are notes start their turns where the song says.
+        if (rolling && (!rolling_ || std::fabs(beat - next_beat_) > 0.02)) {
+            phase_due_ = true;
+        }
+        rolling_ = rolling;
+        beat_ = beat;
+        const double rate = static_cast<double>(sample_rate_.load(std::memory_order_relaxed));
+        next_beat_ = beat + static_cast<double>(frames) * (host > 0.0f ? host : kTempoAtFirst) / 60.0 / (rate > 0.0 ? rate : 48000.0);
+    }
+
+    /// The tempo the notes of a place play at: the host's when synced and it gives one, else the patch's own.
+    float PlayBpm(int place) const {
+        if (sync_host_.load(std::memory_order_relaxed) && host_bpm_now_ > 0.0f) return host_bpm_now_;
+        return (mix_audio_.mask & MixHold::Bpm) ? mix_audio_.bpm : tempo_[place].bpm;
+    }
+
+    /// bank_[place] from the patch as kept, its notes worked out at the tempo of now.
+    void ResolvePlace(int place) {
+        const float bpm = PlayBpm(place);
+        bank_[place] = AnyNote(tempo_[place]) ? Resolve(raw_[place], tempo_[place], bpm) : raw_[place];
+        mix_audio_.Apply(bank_[place]);
+        resolved_bpm_[place] = bpm;
+    }
+
+    /// The same when the tempo has changed since. True: it had.
+    bool Retempo(int place) {
+        if (PlayBpm(place) == resolved_bpm_[place]) {
+            return false;
+        }
+        ResolvePlace(place);
+        return AnyNote(tempo_[place]);
+    }
+
+    /// The paces of the SPEEDs that are notes to the engine, and - when due - their places in the turn, in step with the
+    /// song: a turn that is a quarter note long begins on every beat, one of a bar on every bar (counted from the
+    /// song's start). Only with Sync to host and a host that gives its tempo - a patch's own tempo has no song to keep
+    /// step with. A request the pedal has no room for waits for the next block.
+    void SendTempo() {
+        const Tempo& tempo = tempo_[asked_place_];
+        const float bpm = PlayBpm(asked_place_);
+        ud::Request request;
+        for (int band = 0; band < ud::kBands; ++band) {
+            const float rate = RateOf(tempo, band, bpm);
+            if (rate == sent_rate_[band]) {
+                continue;
+            }
+            request.kind = ud::Request::Kind::SetRate;
+            request.number = band;
+            request.value = rate;
+            if (!pedal_.Ask(request)) {
+                return;
+            }
+            sent_rate_[band] = rate;
+        }
+        if (!phase_due_) {
+            return;
+        }
+        if (!sync_host_.load(std::memory_order_relaxed) || host_bpm_now_ <= 0.0f || !rolling_) {
+            phase_due_ = false;
+            return;
+        }
+        for (int band = 0; band < ud::kBands; ++band) {
+            if (tempo.speed[band] == 0) {
+                continue;
+            }
+            const double quarters = NoteWholes(tempo.speed[band]) * 4.0;
+            const double turns = beat_ / quarters;
+            request.kind = ud::Request::Kind::SetPhase;
+            request.number = band;
+            request.value = static_cast<float>(turns - std::floor(turns));
+            if (!pedal_.Ask(request)) {
+                return;
+            }
+        }
+        phase_due_ = false;
+    }
+
+    /// The pedal has been asked for the patch at `place`: it will play bank_[place] as it is, and what the controls
+    /// do to it is to follow (SendChanges).
+    void LoadPlaying(int place) {
+        sent_ = bank_[place];
+        for (int band = 0; band < ud::kBands; ++band) {
+            sent_scale_[band] = 1.0f;
+        }
+        ReloadPlaying();
+    }
+
+    /// What the pedal is to play: the patch of its place, and every control's doing on top.
+    void ReloadPlaying() {
+        playing_ = bank_[asked_place_];
+        ShapeVoices(playing_, tempo_[asked_place_], asked_place_, control_, position_);
+        ShapeExpression(playing_, tempo_[asked_place_], asked_place_, PlanOf(asked_place_, scene_now_[asked_place_], expression_macros_now_), expression_);
+        for (int band = 0; band < ud::kBands; ++band) {
+            scale_[band] = 1.0f;
+        }
+        for (int control = 0; control < kControls; ++control) {
+            ApplyControl(control);
+        }
+        ++playing_changes_;
+    }
+
+    /// A control's doing, by the firmware's own rule (ud::MoveControl): DELAY TIME scaled, anything else set.
+    void ApplyControl(int control) {
+        const ud::ControlSetting& setting = control_[control];
+        if (IsMacro(setting) || setting.target == ud::ControlTarget::Off) {
+            return;
+        }
+        const unsigned bit = MixHold::Bit(FieldOf(setting.target));
+        if ((mix_audio_.mask & bit) || (bit == MixHold::Direct && (mix_audio_.mask & MixHold::Send))) return;
+        const ud::ControlResult result = ud::MoveControl(setting, position_[control], playing_);
+        if (result.command.kind == ud::Command::Kind::SetTimeScale && result.command.band < ud::kBands) {
+            scale_[result.command.band] = result.command.value;
+        }
+        ++playing_changes_;
+    }
+
+    /// The controls the host has moved.
+    void FollowControls() {
+        bool reshape = false;
+        for (int control = 0; control < kControls; ++control) {
+            const float wanted = wanted_position_[control].load(std::memory_order_relaxed);
+            if (wanted != position_[control]) {
+                position_[control] = wanted;
+                reshape |= IsMacro(control_[control]);
+                ApplyControl(control);
+            }
+        }
+        const float expression = wanted_expression_.load(std::memory_order_relaxed);
+        if (expression != expression_) {
+            expression_ = expression;
+            reshape |= PlanOf(asked_place_, scene_now_[asked_place_], expression_macros_now_).any;
+        }
+        if (reshape) ReloadPlaying();
+    }
+
+    /// A band whose DELAY TIME no control scales any more has the whole of it again.
+    void UntimeBands() {
+        for (int band = 0; band < ud::kBands; ++band) {
+            bool scaled = false;
+            for (int control = 0; control < kControls; ++control) {
+                scaled = scaled || (control_[control].target == ud::ControlTarget::Time && control_[control].band == band + 1);
+            }
+            if (!scaled && scale_[band] != 1.0f) {
+                scale_[band] = 1.0f;
+                ++playing_changes_;
+            }
+        }
+    }
+
+    /// The pedal catches up with playing_: a band at a time, as the firmware's main loop asks for an edited band
+    /// (Request::Kind::Change), then the levels of the patch and DELAY TIME's scale. The pedal takes a request a
+    /// block (two samples); what its queue has no room for is asked with the next block. True: something was asked.
+    bool SendChanges() {
+        bool asked = false;
+        ud::Request request;
+        request.kind = ud::Request::Kind::Change;
+        for (int band = 0; band < ud::kBands; ++band) {
+            if (SameBand(playing_.band[band], sent_.band[band])) {
+                continue;
+            }
+            request.command.kind = ud::Command::Kind::SetBand;
+            request.command.band = static_cast<std::uint8_t>(band);
+            request.command.params = playing_.band[band];
+            if (!pedal_.Ask(request)) {
+                return asked;
+            }
+            const bool regrouped = playing_.band[band].group_first != sent_.band[band].group_first
+                || playing_.band[band].group_last != sent_.band[band].group_last;
+            sent_.band[band] = playing_.band[band];
+            asked = true;
+            if (regrouped) {                         // a group that is new starts with the whole of its time (Rebuild)
+                for (int other = 0; other < ud::kBands; ++other) {
+                    sent_scale_[other] = 1.0f;
+                }
+            }
+        }
+        if (playing_.effect_level != sent_.effect_level) {
+            request.command.kind = ud::Command::Kind::SetEffectLevel;
+            request.command.value = playing_.effect_level;
+            if (!pedal_.Ask(request)) {
+                return asked;
+            }
+            sent_.effect_level = playing_.effect_level;
+            asked = true;
+        }
+        ud::Request direct;
+        if (playing_.direct_level != sent_.direct_level) {
+            direct.kind = ud::Request::Kind::SetDirectLevel;
+            direct.value = playing_.direct_level;
+            if (!pedal_.Ask(direct)) {
+                return asked;
+            }
+            sent_.direct_level = playing_.direct_level;
+            asked = true;
+        }
+        if (playing_.direct_pan != sent_.direct_pan) {
+            direct.kind = ud::Request::Kind::SetDirectPan;
+            direct.value = playing_.direct_pan;
+            if (!pedal_.Ask(direct)) {
+                return asked;
+            }
+            sent_.direct_pan = playing_.direct_pan;
+            asked = true;
+        }
+        if (playing_.level_db != sent_.level_db) {     // the patch's LEVEL: the pedal glides to it
+            direct.kind = ud::Request::Kind::SetLevel;
+            direct.value = playing_.level_db;
+            if (!pedal_.Ask(direct)) {
+                return asked;
+            }
+            sent_.level_db = playing_.level_db;
+            asked = true;
+        }
+        for (int band = 0; band < ud::kBands; ++band) {
+            if (scale_[band] == sent_scale_[band]) {
+                continue;
+            }
+            request.command.kind = ud::Command::Kind::SetTimeScale;
+            request.command.band = static_cast<std::uint8_t>(band);
+            request.command.value = scale_[band];
+            if (!pedal_.Ask(request)) {
+                return asked;
+            }
+            sent_scale_[band] = scale_[band];
+            asked = true;
+        }
+        return asked;
+    }
+
+    /// What the pedal is asked to play, for the window - when it has changed, and the window is not handing anything
+    /// over just then.
+    void ShowPlaying(bool realtime_block = false) {
+        const bool timing = realtime_block && clock_readers_.load(std::memory_order_relaxed) != 0;
+        const bool changed = playing_changes_ != shown_changes_ || edits_taken_ != shown_edits_ || asked_place_ != shown_playing_place_;
+        if ((!changed && !timing) || !latch_.Try()) {
+            return;                                 // never delay audio for the editor
+        }
+        if (timing) {
+            for (int i = 0; i < ud::kBands; ++i) {
+                mail_.timing.turns[i] = pedal_.modulation_phase(i);
+            }
+            mail_.timing.song_beat = next_beat_;
+            mail_.timing.rolling = rolling_ && host_bpm_now_ > 0 && std::isfinite(next_beat_);
+            ++mail_.timing.serial;
+        }
+        if (changed) {
+            mail_.playing_place = asked_place_;
+            mail_.playing = playing_;
+            for (int band = 0; band < ud::kBands; ++band) {
+                mail_.time_scale[band] = scale_[band];
+            }
+            mail_.edits_taken = edits_taken_;
+            shown_changes_ = playing_changes_;
+            shown_edits_ = edits_taken_;
+            shown_playing_place_ = asked_place_;
+        }
+        latch_.Give();
+    }
+
+    /// The gain the level glides to: LEVEL while the effect is on; with the host's bypass none - the input is to pass
+    /// as it came.
+    float LevelTarget() const {
+        return wanted_bypass_.load(std::memory_order_relaxed) ? 1.0f : ud::LevelGain(DbOfLevelStep(wanted_level_.load(std::memory_order_relaxed)));
+    }
+
+    /// The level, gliding as the firmware's own values glide (ud_engine.h, Smooth): each sample the share of the way
+    /// left that makes a time constant of 5 ms - but never less than kLevelLeast. A float that only steps a share of a
+    /// shrinking distance stops short of its target for good, a few millionths away (its last steps are smaller than
+    /// it can resolve); with the floor it ARRIVES, exactly, within some 50 ms. At 0 dB the bits pass untouched.
+    void ApplyLevel(float* left, float* right, std::size_t count) {
+        const float target = LevelTarget();
+        float now = level_now_;
+        for (std::size_t n = 0; n < count; ++n) {
+            const float to_go = target - now;
+            if (to_go != 0.0f) {
+                const float move = level_step_ * to_go;
+                if (move >= kLevelLeast || move <= -kLevelLeast) {
+                    now += move;
+                } else if (to_go > kLevelLeast) {
+                    now += kLevelLeast;
+                } else if (to_go < -kLevelLeast) {
+                    now -= kLevelLeast;
+                } else {
+                    now = target;
+                }
+            }
+            left[n] *= now;
+            right[n] *= now;
+        }
+        level_now_ = now;
+    }
+
+    /// The pedal's state, for the window.
+    void Publish() {
+        const ud::Status status = pedal_.status();
+        Shown shown;
+        shown.place = status.patch;
+        shown.effect_on = status.effect_on;
+        shown.tap_mode = status.tap_mode;
+        shown.digital_dry = status.digital_dry;
+        shown.dry_killed = pedal_.levels().dry_kill;
+        shown.band = status.band;
+        shown.loop = status.loop;
+        pedal_state_.store(Pack(shown), std::memory_order_relaxed);
+    }
+
+    Steinberg_tresult Play(Steinberg_Vst_ProcessData* data) {
+        if (data == nullptr) {
+            return Steinberg_kInvalidArgument;
+        }
+        TakeChanges(data->inputParameterChanges);   // also when the host only passes values on and no sound
+        const Steinberg_int32 frames = data->numSamples;
+        ReadTransport(data->processContext, frames > 0 ? frames : 0);
+        if (frames <= 0 || data->symbolicSampleSize != Steinberg_Vst_SymbolicSampleSizes_kSample32) {
+            return Steinberg_kResultOk;
+        }
+        const float* in[2] = {nullptr, nullptr};
+        float* out[2] = {nullptr, nullptr};
+        if (data->numInputs > 0 && data->inputs != nullptr && data->inputs[0].Steinberg_Vst_AudioBusBuffers_channelBuffers32 != nullptr) {
+            for (int channel = 0; channel < 2 && channel < data->inputs[0].numChannels; ++channel) {
+                in[channel] = data->inputs[0].Steinberg_Vst_AudioBusBuffers_channelBuffers32[channel];
+            }
+        }
+        if (data->numOutputs > 0 && data->outputs != nullptr && data->outputs[0].Steinberg_Vst_AudioBusBuffers_channelBuffers32 != nullptr) {
+            for (int channel = 0; channel < 2 && channel < data->outputs[0].numChannels; ++channel) {
+                out[channel] = data->outputs[0].Steinberg_Vst_AudioBusBuffers_channelBuffers32[channel];
+            }
+        }
+        if (out[0] == nullptr && out[1] == nullptr) {
+            return Steinberg_kResultOk;
+        }
+
+        // Numbers too small for a float's normal form - the last of a sound dying away in a delay - cost some
+        // processors a hundred times the time of others. They are taken for zero while the pedal plays: more
+        // than 750 dB below full scale, where the firmware's arithmetic and this one then differ.
+        const unsigned int arithmetic = _mm_getcsr();
+        _mm_setcsr(arithmetic | 0x8040u);           // "flush to zero" and "denormals are zero"
+
+        if (pedal_.powered()) {
+            TakeMail();
+            FollowWanted();
+            if (Retempo(asked_place_)) {            // the tempo moved: TIMEs and TAPs that are notes glide after it
+                ReloadPlaying();
+            }
+            FollowControls();
+            SendChanges();
+            SendTempo();
+        }
+        // In pieces, so that a channel the host did not bring can be stood in for from the stack. A piece is a
+        // whole number of the pedal's blocks: cutting the host's block up changes nothing.
+        constexpr int kPiece = 256;
+        const float silence[kPiece] = {};
+        float spare_left[kPiece], spare_right[kPiece];
+        // Audition is for monitoring only. Never print a solo (or its release ramp) into an offline bounce.
+        const bool offline = data->processMode == Steinberg_Vst_ProcessModes_kOffline;
+        if (offline) {
+            tap_monitor_.Reset();
+        }
+        const bool bypass = wanted_bypass_.load(std::memory_order_relaxed);
+        const bool trace = !offline && !bypass && flow_.Active();
+        FlowProbe probe{tap_monitor_};
+        const unsigned mask = bypass ? 0u : solo();
+        const bool monitor = !offline && tap_monitor_.Target(mask, sample_rate());
+        const bool metering = meters_.Enabled();
+        SignalMeters::Block peaks;
+        bool silent_left = true, silent_right = true;
+        for (Steinberg_int32 start = 0; start < frames; start += kPiece) {
+            const std::size_t count = static_cast<std::size_t>(frames - start < kPiece ? frames - start : kPiece);
+            // One cable in: the jacks put the same signal on both inputs.
+            const float* in_left = in[0] != nullptr ? in[0] + start : (in[1] != nullptr ? in[1] + start : silence);
+            const float* in_right = in[1] != nullptr ? in[1] + start : in_left;
+            float* out_left = out[0] != nullptr ? out[0] + start : spare_left;
+            float* out_right = out[1] != nullptr ? out[1] + start : spare_right;
+            if (metering) {
+                // Hosts may use the same buffers for input and output; sample before writing either channel.
+                peaks.Observe(0, in_left, in_right, count);
+            }
+            if (pedal_.powered()) {
+                if (trace) {
+                    pedal_.Play(in_left, in_right, out_left, out_right, count, &probe);
+                } else if (monitor) {
+                    pedal_.Play(in_left, in_right, out_left, out_right, count, &tap_monitor_);
+                } else {
+                    pedal_.Play(in_left, in_right, out_left, out_right, count);
+                }
+                ApplyLevel(out_left, out_right, count);
+            } else {
+                for (std::size_t n = 0; n < count; ++n) {       // never switched on: jack to jack, as without power
+                    const float left = in_left[n], right = in_right[n];
+                    out_left[n] = left;
+                    out_right[n] = right;
+                }
+            }
+            if (metering) {
+                peaks.Observe(2, out[0] ? out_left : silence, out[1] ? out_right : silence, count);
+            }
+            for (std::size_t n = 0; n < count; ++n) {
+                silent_left = silent_left && out_left[n] == 0.0f;
+                silent_right = silent_right && out_right[n] == 0.0f;
+            }
+        }
+        // The host is told which channels are nothing but zeros: it may then spare itself work behind the plug-in.
+        data->outputs[0].silenceFlags = (out[0] != nullptr && silent_left ? 1u : 0u) | (out[1] != nullptr && silent_right ? 2u : 0u);
+        if (pedal_.powered()) {
+            Publish();
+            ShowPlaying(!offline);
+        }
+        if (trace) {
+            flow_.Publish(probe);
+        }
+        if (metering) {
+            meters_.Publish(peaks);
+        }
+        blocks_played_.fetch_add(1, std::memory_order_relaxed);
+        _mm_setcsr(arithmetic);
+        return Steinberg_kResultOk;
+    }
+
+    Face component_, processor_, controller_, requirements_;
+    std::atomic<std::uint32_t> references_{1};
+
+    // The user-interface thread's.
+    bool initialized_ = false;
+    CompareState compare_;
+    bool sync_base_ = false;
+    std::vector<EditStep> history_;
+    std::size_t cursor_ = 0;
+    unsigned history_revision_ = 0;
+    EditStep step_;
+    bool pending_ = false, replaying_ = false;
+    Steinberg_FUnknown* context_ = nullptr;
+    Steinberg_Vst_IComponentHandler* handler_ = nullptr;
+    ud::Patch bank_view_[kPlaces];                  // every place's patch as the window has edited it ...
+    bool edited_[kPlaces] = {};                     // ... and whether it is the factory's no longer
+    int scene_[kPlaces] = {};
+    ud::ControlSetting assignment_[kControls];      // what the controls are assigned to
+    unsigned expression_macros_ = 0;                // the macros the user has given Expression, a bit each
+    std::uint32_t edits_ = 0;                       // counts what the window has handed the audio thread
+    std::wstring bank_path_;                        // the user's bank: its file ...
+    std::uint64_t bank_stamp_ = 0;                  // ... when it was written, as last read ...
+    UserBank user_;                                 // ... and what it held then
+    std::wstring kept_name_[kUserPlaces];           // names a project brought for user patches
+    Tempo tempo_view_[kPlaces];                     // every place's tempo and notes, as the window has them
+
+    // What the threads tell each other.
+    std::atomic<int> shown_place_{0};               // the parameters as the controller has them: what the window shows
+    std::atomic<bool> shown_bypass_{false};
+    UiMode mode_ = UiMode::Wide;
+    UiMode previous_mode_ = UiMode::Compact;
+    unsigned theme_ = 1;                           // Modern only (0 mint, 1 sunset, 2 Atavachron); no audio or preset state
+    bool tooltips_ = true;                         // editor preference, not an audio parameter
+    float view_zoom_[5] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};     // indexed by UiMode, UI thread only
+    std::atomic<int> shown_level_{kLevelZeroStep};
+    std::atomic<float> shown_position_[kControls];
+    std::atomic<int> wanted_place_{0};              // ... and as the processor has them: what the pedal is to do
+    std::atomic<bool> wanted_bypass_{false};
+    std::atomic<int> wanted_level_{kLevelZeroStep};
+    std::atomic<float> wanted_position_[kControls];
+    std::atomic<float> shown_expression_{0.5f};     // Expression: as the controller has it ...
+    std::atomic<float> wanted_expression_{0.5f};    // ... and as the processor has it
+    std::atomic<std::uint32_t> pedal_state_{Pack(ShownBeforePlaying(0, FactoryPatch(0), false))};
+    SignalMeters meters_;
+    FlowMeter flow_;
+    std::atomic<unsigned> clock_readers_{0};
+    MotionSettings motion_;                          // UI only, in percent of the original animation
+    static_assert(std::atomic<unsigned>::is_always_lock_free, "solo mask must be real-time safe");
+    std::atomic<unsigned> solo_mask_{0};
+    int editors_ = 0;                              // UI thread
+    TapMonitor tap_monitor_;                        // audio thread
+    std::atomic<std::uint32_t> blocks_played_{0};   // counts process(): the window sees by it that sound runs
+    std::atomic<int> sample_rate_{48000};
+    std::atomic<bool> sync_host_{false};            // Sync to host: the window's switch, the audio thread's to follow
+    std::atomic<float> host_bpm_{0.0f};             // the host's tempo as the audio thread saw it last; 0: none
+    Latch latch_;
+    Mailbox mail_;
+
+    // The audio thread's (and setActive's, while that one stands still).
+    host::PedalOnBoard<> pedal_;
+    ud::Patch bank_[kPlaces];                       // the pedal's list, as the window has edited it - notes worked out ...
+    ud::Patch raw_[kPlaces];                        // ... from these, the patches as they are kept ...
+    Tempo tempo_[kPlaces];                          // ... with their notes ...
+    float resolved_bpm_[kPlaces] = {};              // ... at this tempo
+    MixHold mix_audio_;
+    float host_bpm_now_ = 0.0f;                     // the host's tempo in this block; 0: none
+    bool rolling_ = false;                          // the host's transport runs ...
+    double beat_ = 0.0, next_beat_ = 0.0;           // ... at this quarter note of the song, and the next block at this one
+    bool phase_due_ = false;                        // SPEEDs that are notes are to be put in step with the song
+    float sent_rate_[ud::kBands] = {};              // the paces the engine has been given for SPEEDs that are notes
+    ud::Patch playing_ = ud::BlankPatch();          // what the pedal is to play: its place's patch and the controls' doing
+    ud::Patch sent_ = ud::BlankPatch();             // ... and what it has been asked for so far
+    float scale_[ud::kBands] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};   // DELAY TIME's scale, by a control ...
+    float sent_scale_[ud::kBands] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    ud::ControlSetting control_[kControls];         // the controls, as the window has assigned them ...
+    float position_[kControls] = {};                // ... and where they stand
+    float expression_ = 0.5f;                       // where Expression stands ...
+    unsigned expression_macros_now_ = 0;            // ... the macros the user has given it ...
+    std::uint8_t scene_now_[kPlaces] = {};          // ... and the demos loaded, which set aside the sheet's recipes
+    bool reload_ = false;                           // a project was loaded: its patch is to be chosen again
+    std::uint32_t edits_taken_ = 0;
+    std::uint32_t playing_changes_ = 0, shown_changes_ = 0xFFFFFFFFu, shown_edits_ = 0xFFFFFFFFu;
+    int shown_playing_place_ = -1;
+    int asked_place_ = 0;                           // the patch the pedal was asked for last ...
+    bool asking_ = false;                           // ... and it has not arrived there yet
+    bool asked_bypass_ = false;                     // the same for its effect: off asked for last ...
+    bool asking_effect_ = false;                    // ... and not yet done
+    float level_now_ = 1.0f;                        // the level's gain where it has glided to
+    float level_step_ = 1.0f;                       // the share of the way still to go a sample moves it
+    static constexpr float kLevelLeast = 1.0e-6f;   // ... and the least it moves: -120 dB a sample, as the engine's values
+};
+
+const Steinberg_Vst_IComponentVtbl kComponentTable = {
+    &Plugin::Query, &Plugin::AddRef, &Plugin::Release,
+    &Plugin::Initialize, &Plugin::Terminate,
+    &Plugin::GetControllerClassId, &Plugin::SetIoMode, &Plugin::GetBusCount, &Plugin::GetBusInfo, &Plugin::GetRoutingInfo,
+    &Plugin::ActivateBus, &Plugin::SetActive, &Plugin::SetState, &Plugin::GetState,
+};
+
+const Steinberg_Vst_IAudioProcessorVtbl kProcessorTable = {
+    &Plugin::Query, &Plugin::AddRef, &Plugin::Release,
+    &Plugin::SetBusArrangements, &Plugin::GetBusArrangement, &Plugin::CanProcessSampleSize, &Plugin::GetLatencySamples,
+    &Plugin::SetupProcessing, &Plugin::SetProcessing, &Plugin::Process, &Plugin::GetTailSamples,
+};
+
+const Steinberg_Vst_IEditControllerVtbl kControllerTable = {
+    &Plugin::Query, &Plugin::AddRef, &Plugin::Release,
+    &Plugin::Initialize, &Plugin::Terminate,
+    &Plugin::SetComponentState, &Plugin::SetControllerState, &Plugin::GetControllerState,
+    &Plugin::GetParameterCount, &Plugin::GetParameterInfo, &Plugin::GetParamStringByValue, &Plugin::GetParamValueByString,
+    &Plugin::NormalizedParamToPlain, &Plugin::PlainParamToNormalized, &Plugin::GetParamNormalized, &Plugin::SetParamNormalized,
+    &Plugin::SetComponentHandler, &Plugin::CreateView,
+};
+
+const Steinberg_Vst_IProcessContextRequirementsVtbl kRequirementsTable = {
+    &Plugin::Query, &Plugin::AddRef, &Plugin::Release,
+    &Plugin::GetProcessContextRequirements,
+};
+
+Plugin::Plugin() {
+    component_ = Face{&kComponentTable, this};
+    processor_ = Face{&kProcessorTable, this};
+    controller_ = Face{&kControllerTable, this};
+    requirements_ = Face{&kRequirementsTable, this};
+    bank_path_ = BankPath();
+    bank_stamp_ = BankStamp(bank_path_);
+    LoadBank(bank_path_, user_);
+    for (int place = 0; place < kPlaces; ++place) {
+        bank_view_[place] = Stored(place);
+        tempo_view_[place] = StoredTempo(place);
+        raw_[place] = Stored(place);
+        tempo_[place] = StoredTempo(place);
+        mail_.bank[place] = Stored(place);
+        mail_.tempo[place] = StoredTempo(place);
+        ResolvePlace(place);
+    }
+    for (int control = 0; control < kControls; ++control) {
+        shown_position_[control].store(0.0f, std::memory_order_relaxed);
+        wanted_position_[control].store(0.0f, std::memory_order_relaxed);
+    }
+    objects_alive.fetch_add(1, std::memory_order_relaxed);
+}
+
+Plugin::~Plugin() {
+    LetGoOfHost();
+    objects_alive.fetch_sub(1, std::memory_order_relaxed);
+}
+
+// The keys a host hands over, as VST3 numbers them (pluginterfaces/base/keycodes.h; not in the C header).
+constexpr int kKeyReturn = 4, kKeyEscape = 6, kKeyEnd = 9, kKeyHome = 10, kKeyUp = 12, kKeyDown = 14, kKeyPageUp = 15, kKeyPageDown = 16;
+constexpr int kKeyBack = 1, kKeyTab = 2, kKeySpace = 7, kKeyEnter = 19, kKeyDelete = 22;
+
+constexpr UINT_PTR kTimerId = 1;
+constexpr UINT kTimerMs = 40;
+constexpr int kQuietTicks = 8;                      // so many ticks without a block played: no sound runs
+
+int windows_open = 0;                               // the user-interface thread's: the window class lives while > 0
+
+void ClassName(wchar_t* to) {
+    // Its own name for every copy of the plug-in file a process may load.
+    wsprintfW(to, L"MultiTapDelayView_%p", static_cast<void*>(module_handle));
+}
+
+/// How much larger than at 96 dots an inch things are to be drawn in this window (or, without one, on the screen).
+float ScaleOf(HWND window) {
+    using DpiOfWindow = UINT(WINAPI*)(HWND);
+    static const DpiOfWindow dpi_of_window = reinterpret_cast<DpiOfWindow>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow")));    // Windows 10 on
+    if (window != nullptr && dpi_of_window != nullptr) {
+        const UINT dpi = dpi_of_window(window);
+        if (dpi >= 48) {
+            return static_cast<float>(dpi) / 96.0f;
+        }
+    }
+    HDC screen = GetDC(nullptr);
+    const int dpi = GetDeviceCaps(screen, LOGPIXELSX);
+    ReleaseDC(nullptr, screen);
+    return dpi >= 48 ? static_cast<float>(dpi) / 96.0f : 1.0f;
+}
+
+bool Inside(const RECT& box, int x, int y) { return x >= box.left && x < box.right && y >= box.top && y < box.bottom; }
+
+void Fill(HDC canvas, const RECT& box, COLORREF colour) {
+    HBRUSH brush = CreateSolidBrush(colour);
+    FillRect(canvas, &box, brush);
+    DeleteObject(brush);
+}
+
+
+/// Text in a box, in a colour: `how` is DrawText's.
+
+constexpr UINT kCentred = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
+constexpr UINT kLeft = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
+
+// ---- the graph of CONNECT ------------------------------------------------------------------------------------------------
+// ChowMatrix's way of showing its delays (gui/MatrixView): the input at the bottom, every delay a circle joined to what
+// it listens to, dragged to change its time and its pan. ChowMatrix puts a delay as far from its parent as its time and
+// at the angle of its pan; the UD-Stomp's patches pan their taps hard left and right, and on such angles taps of
+// similar times would lie on top of each other. Here the same picture stands upright: across is PAN (L10 at the left,
+// r10 at the right), up is WHEN the band is heard after the input - its own time (TIME, scaled by a control, times
+// its TAP) added to that of what it listens to, so that a band in a row is as high as its echo comes late. The scale
+// of time opens up the short ones (a flanger's milliseconds) and keeps the longest in sight. The bands of a group
+// listen where their head does.
+
+constexpr double kRiseTau = 10.0;                   // ms: where the scale of time turns from straight to logarithmic
+
+/// How far up the graph a band heard `ms` after the input is, 0..1 of its height, when the top stands for `longest`.
+double Rise(double ms, double longest) {
+    return std::log(1.0 + (ms > 0.0 ? ms : 0.0) / kRiseTau) / std::log(1.0 + longest / kRiseTau);
+}
+
+double MsOfRise(double rise, double longest) {
+    return kRiseTau * (std::exp((rise > 0.0 ? rise : 0.0) * std::log(1.0 + longest / kRiseTau)) - 1.0);
+}
+
+/// The graph's scale: the box the bands are placed in - PAN across it, time up it - and what its top stands for.
+struct GraphFrame {
+    double longest_ms = 700.0;
+    double left = 0.0, right = 1.0, top = 0.0, bottom = 1.0;
+    double in_x() const { return (left + right) / 2.0; }
+    double in_y() const { return bottom; }
+};
+
+/// Where the bands are, and what each listens to.
+struct GraphNodes {
+    double x[ud::kBands] = {}, y[ud::kBands] = {};
+    int parent[ud::kBands] = {};                    // the band it listens to, or -1: IN
+    bool opened[ud::kBands] = {};                   // ... where the engine opens a ring of CONNECTs, IN in its place
+    double heard_ms[ud::kBands] = {};               // how long after what it listens to the band is heard
+    double group_ms[ud::kBands] = {};               // the time of its group, scaled
+    double arrival_ms[ud::kBands] = {};             // how long after the input
+    bool tray[ud::kBands] = {};                     // off, and nothing in the graph hangs on it: kept aside, in a row
+    // Taps on one point (graph::Spread): the lowest tap of the stack a tap is in, or -1; for that lowest tap the
+    // number of taps in the stack.
+    int stack[ud::kBands] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    int stack_size[ud::kBands] = {1, 1, 1, 1, 1, 1, 1, 1};
+    // The true points, before graph::Spread moved anything; and, while a hovered group opens (graph::Bloom), the
+    // stack each tap is in when closed and how far open it is (0..1).
+    double tx[ud::kBands] = {}, ty[ud::kBands] = {};
+    int home[ud::kBands] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    double bloom[ud::kBands] = {};
+};
+static_assert(ud::kBands == 8, "GraphNodes' stack initialisers");
+
+/// What each band listens to, as the engine routes it (ud_engine.h, Rebuild and SortGroups): a group's head names
+/// it; a band inside the group itself is IN; a ring of groups listening to each other is opened at its lowest group.
+void Routing(const ud::Patch& patch, GraphNodes& nodes) {
+    int head_of[ud::kBands] = {}, end_of[ud::kBands] = {};
+    int heads[ud::kBands] = {}, count = 0;
+    for (int at = 0; at < ud::kBands;) {
+        const int end = ud::GroupEnd(patch, at);
+        for (int member = at; member <= end; ++member) {
+            head_of[member] = at;
+            end_of[member] = end;
+        }
+        heads[count++] = at;
+        at = end + 1;
+    }
+    int source[ud::kBands] = {};
+    bool opened[ud::kBands] = {};
+    for (int group = 0; group < count; ++group) {
+        const int head = heads[group];
+        const int wanted = static_cast<int>(patch.band[head].connect) - 1;
+        source[group] = (wanted < 0 || wanted >= ud::kBands || (wanted >= head && wanted <= end_of[head])) ? -1 : wanted;
+    }
+    bool placed[ud::kBands] = {};
+    int done = 0;
+    while (done < count) {
+        bool progress = false;
+        for (int group = 0; group < count; ++group) {
+            if (placed[group]) {
+                continue;
+            }
+            int source_group = -1;
+            for (int other = 0; other < count && source[group] >= 0; ++other) {
+                source_group = heads[other] == head_of[source[group]] ? other : source_group;
+            }
+            if (source[group] < 0 || placed[source_group]) {
+                placed[group] = true;
+                ++done;
+                progress = true;
+            }
+        }
+        if (!progress) {                            // a ring: opened at its lowest group
+            for (int group = 0; group < count; ++group) {
+                if (!placed[group]) {
+                    source[group] = -1;
+                    opened[group] = true;
+                    break;
+                }
+            }
+        }
+    }
+    for (int band = 0; band < ud::kBands; ++band) {
+        for (int group = 0; group < count; ++group) {
+            if (heads[group] == head_of[band]) {
+                nodes.parent[band] = source[group];
+                nodes.opened[band] = opened[group];
+            }
+        }
+    }
+}
+
+/// The time a band's group runs at: what is set, within the group's memory, scaled by a control.
+double GroupMs(const Seen& seen, int band) {
+    const int head = ud::GroupHead(seen.patch, band);
+    const int end = ud::GroupEnd(seen.patch, head);
+    double scale = 1.0;
+    for (int member = head; member <= end; ++member) {
+        scale = seen.time_scale[member] != 1.0f ? seen.time_scale[member] : scale;
+    }
+    const double set = WithinF(seen.patch.band[head].time_ms, 0.0f, LongestTimeMs(seen.patch, head));
+    return set * scale;
+}
+
+/// The bands in a frame. A band that is off and that nothing in the graph listens to is marked for the tray: placed
+/// as it would be, but not drawn there.
+GraphNodes Place(const Seen& seen, const GraphFrame& frame) {
+    GraphNodes nodes;
+    Routing(seen.patch, nodes);
+    bool shown[ud::kBands] = {};
+    for (int band = 0; band < ud::kBands; ++band) {
+        shown[band] = seen.patch.band[band].on;
+    }
+    for (int round = 0; round < ud::kBands; ++round) {   // what a band in the graph listens to, and its group's head
+        for (int band = 0; band < ud::kBands; ++band) {
+            if (shown[band] && nodes.parent[band] >= 0) {
+                shown[nodes.parent[band]] = true;
+            }
+            if (shown[band]) {
+                shown[ud::GroupHead(seen.patch, band)] = true;
+            }
+        }
+    }
+    bool done[ud::kBands] = {};
+    for (int round = 0; round < ud::kBands; ++round) {
+        for (int band = 0; band < ud::kBands; ++band) {
+            const int parent = nodes.parent[band];
+            if (done[band] || (parent >= 0 && !done[parent])) {
+                continue;
+            }
+            nodes.tray[band] = !shown[band];
+            nodes.group_ms[band] = GroupMs(seen, band);
+            nodes.heard_ms[band] = nodes.group_ms[band] * seen.patch.band[band].tap / 100.0;
+            nodes.arrival_ms[band] = (parent >= 0 ? nodes.arrival_ms[parent] : 0.0) + nodes.heard_ms[band];
+            nodes.x[band] = frame.in_x() + seen.patch.band[band].pan / 10.0 * (frame.right - frame.left) / 2.0;
+            nodes.y[band] = frame.bottom - Rise(nodes.arrival_ms[band], frame.longest_ms) * (frame.bottom - frame.top);
+            done[band] = true;
+        }
+    }
+    return nodes;
+}
+
+// ---- one VST3 window, interchangeable editor surfaces --------------------------------------------------------------------
+// View owns the HWND and all VST3 faces. Only the UI thread touches these objects. A surface borrows the
+// window and the editor state; it neither owns a second Plugin nor serialises a second copy of the patch.
+
+struct EditorLayout {
+    int width;
+    int content_height;
+    int bottom_margin;                              // Expert rounds the bottom margin separately at fractional DPI
+
+    Steinberg_ViewRect SizeAt(float scale) const {
+        const auto at = [scale](int n) { return static_cast<int>(static_cast<float>(n) * scale + 0.5f); };
+        return Steinberg_ViewRect{0, 0, at(width), at(content_height) + at(bottom_margin)};
+    }
+
+    float ZoomFor(int w, int h, float base_scale, float from) const {
+        const float by_width = static_cast<float>(w) / (static_cast<float>(width) * base_scale);
+        const float by_height = static_cast<float>(h) / (static_cast<float>(content_height + bottom_margin) * base_scale);
+        // Use the side the user moved further, even when the frame moves only horizontally or vertically.
+        return ZoomWithin(std::fabs(by_width - from) >= std::fabs(by_height - from) ? by_width : by_height);
+    }
+};
+
+/// The surface may request a resize. Only View can negotiate it with the host or change the HWND.
+/// The shape of the mouse pointer a surface asks for; Default leaves it to the platform.
+enum class Cursor : std::uint8_t { Default, Arrow, Hand, Text, Forbidden, Move, ResizeDiagonal };
+/// Modifier keys held at this moment.
+struct HeldKeys {
+    bool shift = false, control = false, alt = false;
+};
+
+/// What a surface may ask of the platform that shows it: the window's services, in the window's device pixels.
+/// The Win32 View implements it; nothing of Win32 reaches a surface through it.
+class EditorHost {
+  public:
+    float Scale() const { return scale_; }
+    float Zoom() const { return zoom_; }
+    virtual void AskZoom(float wanted) = 0;
+    virtual bool SwitchView(UiMode mode) = 0;
+    virtual Steinberg_ViewRect SizeAt(float zoom) const = 0;
+    virtual float ZoomFor(int width, int height, float from) const = 0;
+    virtual bool Shown() const = 0;                 // a window exists to draw in and take input
+    virtual void Invalidate(const RECT* area) = 0;   // draw this part again soon (nullptr: all)
+    virtual void CapturePointer() = 0;              // keep the pointer's events while a button is held
+    virtual void ReleasePointer() = 0;
+    virtual bool WatchPointerLeaving() = 0;         // PointerLeft() follows when it leaves the window
+    virtual POINT PointerAt() const = 0;
+    virtual HeldKeys Held() const = 0;
+    virtual void TakeFocus() = 0;                   // the keyboard to this window (a name or value typed)
+    virtual void ReturnFocus() = 0;                 // back to where it was, if this window still has it
+    virtual void SetTitle(const wchar_t* title) = 0;
+    virtual RECT Client() const = 0;
+    virtual void OpenLink(const wchar_t* url) = 0;  // a web page in the user's browser
+
+  protected:
+    ~EditorHost() = default;
+    float scale_ = 1.0f;                            // device scale times the user's zoom
+    float zoom_ = 1.0f;
+};
+
+// Preset browsing is private to the editor. Results hold actual bank places, never host
+// parameter indices derived from a filtered row. Only stars are shared between sessions.
+struct PresetLibrary {
+    enum Bank { All, Factory, Legacy, User };
+    enum Family { Any, Delay, Chorus, Reverb, Mod, Rhythm, Other, FamilyCount };
+    static constexpr const wchar_t* banks[] = {L"All", L"Factory", L"Legacy", L"User"};
+    static constexpr const wchar_t* types[] = {L"All types", L"Delay", L"Chorus", L"Reverb", L"Mod", L"Rhythm", L"Other"};
+    Bank bank = All;
+    Family family = Any;
+    bool only_stars = false;
+    std::wstring query;
+    bool star[kPlaces] = {};
+    int places[kPlaces] = {};
+    unsigned tags[kPlaces] = {};
+    int count = 0;
+
+    static constexpr unsigned Mask(int type) { return 1u << type; }
+    static unsigned Types(int place, const std::wstring& title) {
+        const auto has = [&](const wchar_t* word) { return title.find(word) != std::wstring::npos; };
+        unsigned result = 0;
+        if (has(L"delay") || has(L"echo") || has(L"slapback") || has(L"doubling") || has(L"ping pong")) result |= Mask(Delay);
+        if (has(L"chorus")) result |= Mask(Chorus);
+        if (has(L"reverb") || has(L"verb")) result |= Mask(Reverb);
+        if (has(L"flang") || has(L"tremolo") || has(L"rotary") || has(L"modulation") || has(L"phaser")) result |= Mask(Mod);
+        if (has(L"rhythm") || has(L"beat") || has(L"dotted") || has(L"accelerando") || has(L"ritardando")) result |= Mask(Rhythm);
+        if (!IsUser(place) && NumberOf(place) == 832) result |= Mask(Mod); // Doppler
+        return result ? result : Mask(Other);
+    }
+    static std::wstring Lower(std::wstring text) {
+        if (!text.empty()) CharLowerBuffW(text.data(), static_cast<DWORD>(text.size()));
+        return text;
+    }
+    bool Filtered() const { return only_stars || !query.empty() || bank != All || family != Any; }
+    void Reset() {
+        bank = All;
+        family = Any;
+        only_stars = false;
+        query.clear();
+    }
+    int Index(int place) const {
+        for (int i = 0; i < count; ++i) {
+            if (places[i] == place) return i;
+        }
+        return -1;
+    }
+    void Build(const Plugin& plugin, bool saving) {
+        count = 0;
+        const auto filter = Lower(query);
+        const bool slot_query = !filter.empty() && filter.find_first_not_of(L"0123456789") == std::wstring::npos;
+        const bool user_query = filter.size() > 1 && filter[0] == L'u' && filter.find_first_not_of(L"0123456789", 1) == std::wstring::npos;
+        for (int p = 0; p < kPlaces; ++p) {
+            if (saving) {
+                if (IsUser(p)) places[count++] = p;
+                continue;
+            }
+            const bool user = IsUser(p), legacy = !user && NumberOf(p) <= 233;
+            if ((only_stars && !star[p]) || (bank == User && !user) || (bank == Factory && user) || (bank == Legacy && !legacy)) continue;
+            auto name = Lower(plugin.Name(p));
+            if (name.empty() && Filtered()) continue;
+            tags[p] = Types(p, name);
+            if (family != Any && !(tags[p] & Mask(family))) continue;
+            if (slot_query || user_query) {
+                // The displayed index wins over an incidental number in a name. Three digits recall original IDs.
+                wchar_t slot[16];
+                CountOf(p, slot, 16);
+                if (slot_query && filter.size() == 3 && !user) std::swprintf(slot, 16, L"%03d", NumberOf(p));
+                if (Lower(slot) != filter) continue;
+            } else if (!filter.empty()) {
+                wchar_t number[40];
+                if (user) std::swprintf(number, 40, L" u%d user", UserIndex(p) + 1);
+                else std::swprintf(number, 40, L" %d %03d factory", p + 1, NumberOf(p));
+                name += number;
+                bool match = true;
+                for (auto at = filter.find_first_not_of(L' '); at != std::wstring::npos;) {
+                    const auto next = filter.find(L' ', at);
+                    if (name.find(filter.substr(at, next - at)) == std::wstring::npos) {
+                        match = false;
+                        break;
+                    }
+                    at = next == std::wstring::npos ? next : filter.find_first_not_of(L' ', next);
+                }
+                if (!match) continue;
+            }
+            places[count++] = p;
+        }
+    }
+
+    // Stable factory IDs and U-slot IDs in a sidecar. Never change the shared bank or
+    // the processor chunk. Re-read before each mutation to merge other instances' edits.
+    bool Load(const std::wstring& path) {
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            const auto error = GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return false;
+            for (bool& flag : star) flag = false;
+            return true;
+        }
+        unsigned char data[5 + kPlaces * 4] = {};
+        DWORD length = 0;
+        const bool read = ReadFile(file, data, sizeof(data), &length, nullptr) != FALSE;
+        CloseHandle(file);
+        if (!read || length < 4 || length % 4 || std::memcmp(data, "AHF1", 4) != 0) return false;
+        for (bool& flag : star) flag = false;
+        for (DWORD i = 4; i < length; i += 4) {
+            const int p = PlaceOfNumber(static_cast<int>(TakeNumber(data + i)));
+            if (p >= 0) star[p] = true;
+        }
+        return true;
+    }
+    static std::wstring PathFor(const Plugin& plugin) {
+        return plugin.bank_path().empty() ? std::wstring{} : plugin.bank_path() + L".favorites";
+    }
+    bool SetStar(const Plugin& plugin, int place, bool wanted) {
+        const auto path = PathFor(plugin);
+        if (path.empty() || place < 0 || place >= kPlaces) return false;
+        MakeFoldersFor(path);
+        const auto temp = path + L".new";
+        HANDLE out = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (out == INVALID_HANDLE_VALUE) return false;
+        bool ok = Load(path);
+        if (ok) {
+            unsigned char data[4 + kPlaces * 4] = {'A','H','F','1'};
+            DWORD size = 4, written = 0;
+            for (int i = 0; i < kPlaces; ++i) {
+                if (i == place ? wanted : star[i]) {
+                    PutNumber(data + size, NumberOf(i));
+                    size += 4;
+                }
+            }
+            ok = WriteFile(out, data, size, &written, nullptr) && written == size && FlushFileBuffers(out);
+        }
+        CloseHandle(out);
+        if (!ok || !MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(temp.c_str());
+            return false;
+        }
+        star[place] = wanted;
+        return true;
+    }
+};
+
+/// Per editor, not per patch. Switching surfaces must preserve the selected tap, never focus, hover or drag.
+struct EditorState {
+    PresetLibrary library;
+    Seen seen;
+    unsigned last_solo = 0;
+    int selected_band = 0;
+
+    void Attached() { place_seen_ = -1; }          // always publish the title to a newly created HWND
+
+    std::uint32_t pedal_state = 0;
+    bool running = false;
+    int rate = 0;
+
+    struct Changes {
+        bool place;
+        bool repaint;
+    };
+
+    /// Detect changes from automation, audio, edits in the window and other instances' user-bank writes.
+    Changes Poll(Plugin& plugin) {
+        if (++bank_ticks_ >= 25) {
+            bank_ticks_ = 0;
+            if (plugin.RefreshBank()) {
+                place_seen_ = -1;                   // the slot may now have a different name
+            }
+        }
+        const int place = plugin.shown_place();
+        const bool changed_place = place != place_seen_;
+        place_seen_ = place;
+        const int level = plugin.shown_level();
+        const unsigned mask = plugin.solo();
+        bool repaint = changed_place || level != level_seen_ || mask != last_solo;
+        last_solo = mask;
+        level_seen_ = level;
+        for (int i = 0; i < kControls; ++i) {
+            const float position = plugin.shown_position(i);
+            repaint = repaint || position != positions_seen_[i];
+            positions_seen_[i] = position;
+        }
+        const float expression = plugin.shown_expression();
+        repaint = repaint || expression != expression_seen_;
+        expression_seen_ = expression;
+        // Refresh even during continuous automation, before the next paint.
+        repaint = plugin.Look(seen) || repaint;
+        const std::uint32_t blocks = plugin.blocks_played();
+        if (blocks != blocks_seen_) {
+            blocks_seen_ = blocks;
+            quiet_ticks_ = 0;
+        } else if (quiet_ticks_ < kQuietTicks) {
+            ++quiet_ticks_;
+        }
+        const bool playing = quiet_ticks_ < kQuietTicks;
+        const std::uint32_t state = playing ? plugin.pedal_state()
+                                            : Pack(ShownBeforePlaying(place, plugin.patch_view(place), plugin.shown_bypass()));
+        const int sample_rate = plugin.sample_rate();
+        repaint = repaint || state != pedal_state || playing != running || rate != sample_rate;
+        pedal_state = state;
+        running = playing;
+        rate = sample_rate;
+        return {changed_place, repaint};
+    }
+
+  private:
+    int place_seen_ = -1;
+    int level_seen_ = -1;
+    float positions_seen_[kControls] = {};
+    float expression_seen_ = 0.5f;
+    int bank_ticks_ = 0;
+    std::uint32_t blocks_seen_ = 0;
+    int quiet_ticks_ = kQuietTicks;
+};
+
+/// One active surface per View. Per-surface resources are ready before the first paint and released on detach.
+// Render to the same offscreen DC for WM_PAINT and WM_PRINTCLIENT. All coordinates are physical pixels;
+// the view converts its logical units exactly once, including when the DAW supplies fractional scaling.
+/// The drawing every surface does, whatever draws it on the screen: the primitives each platform's canvas gives
+/// (Direct2D on Windows), and what is made of them here - shadows, the signal on a route, routes and links - so that
+/// a new platform has only the primitives to write. Coordinates are the window's device pixels; radii, weights and
+/// sizes given in design units are multiplied by Scale().
+class VectorCanvas {
+  public:
+    virtual ~VectorCanvas() = default;
+
+    enum Face { Caption, Regular, Strong, Header, Brand, Large, Title, Value, Logo, Lcd, Digits, Maker,
+                // The text of the shared popups (menus, tips, typed values, About) in every layout - the sizes of
+                // the layout's own rows, so that Compact keeps its smaller type.
+                UiRow, UiName, UiCell, UiSmall, UiNode, UiValue, UiWordmark, FaceCount };
+    enum Align { Left, Centre, Right };
+    enum LineStyle { Solid, Dashed, Dotted };
+    static constexpr unsigned kNoFill = 0xffffffffu;
+
+    // ---- the primitives a platform's canvas draws ---------------------------------------------------------------
+    virtual void Compact(bool compact) = 0;         // Compact's smaller UI type; the other layouts use the Wide sizes
+    virtual void Origin(int x, int y) = 0;          // what follows is moved by (x, y)
+    virtual void PushClip(const RECT& box) = 0;
+    virtual void PopClip() = 0;
+    virtual void Block(const RECT& r, unsigned rgb, float radius = 0) = 0;
+    virtual void Frame(const RECT& r, unsigned rgb, float weight = 1, float radius = 0) = 0;
+    virtual void Stroke(double x, double y, double x1, double y1, unsigned rgb, float weight = 1) = 0;
+    virtual void Disc(double x, double y, float radius, unsigned rgb, float thickness = 0) = 0;
+    virtual void Label(const RECT& box, const wchar_t* text, Face face, unsigned rgb, Align align = Centre, bool ellipsis = true) = 0;
+    virtual void Bloom(float x, float y, float rx, float ry, unsigned colour, float opacity) = 0;
+    virtual void Shade(const RECT& r, unsigned top, unsigned bottom, float radius) = 0;
+    virtual void Polygon(const POINT* points, int count, unsigned rgb) = 0;
+    virtual void Line(double x, double y, double x1, double y1, unsigned rgb, float width = 1, LineStyle style = Solid) = 0;
+    virtual void Circle(double x, double y, float radius, unsigned fill, unsigned outline, float width = 1) = 0;
+    /// A cubic Bezier from (x, y) to (x3, y3); false when it cannot be drawn (a straight line is used instead).
+    virtual bool Curve(double x, double y, double x1, double y1, double x2, double y2, double x3, double y3, unsigned rgb, float weight,
+                       LineStyle style = Solid) = 0;
+    virtual int Measure(const wchar_t* text, Face face) = 0;
+
+    float Scale() const { return scale_; }
+    /// What follows is drawn at this opacity until it is set back to 1.
+    void Opacity(float alpha) { opacity_ = alpha; }
+
+    // ---- made of the primitives ------------------------------------------------------------------------------------
+
+    /// The cubic Bezier a line follows: a route's (control points at 34 % and 66 % across, at the ends' heights) or a
+    /// straight link's, both moved sideways so that the middle of the line lies `bend` pixels off the straight way
+    /// (lines into one stack fan out this way).
+    struct Bent {
+        double x0, y0, x1, y1, x2, y2, x3, y3;
+        void At(double t, double& x, double& y) const {
+            const double mt = 1 - t;
+            x = mt * mt * mt * x0 + 3 * mt * mt * t * x1 + 3 * mt * t * t * x2 + t * t * t * x3;
+            y = mt * mt * mt * y0 + 3 * mt * mt * t * y1 + 3 * mt * t * t * y2 + t * t * t * y3;
+        }
+        void Tangent(double t, double& ux, double& uy) const {
+            const double mt = 1 - t;
+            ux = 3 * mt * mt * (x1 - x0) + 6 * mt * t * (x2 - x1) + 3 * t * t * (x3 - x2);
+            uy = 3 * mt * mt * (y1 - y0) + 6 * mt * t * (y2 - y1) + 3 * t * t * (y3 - y2);
+            const double length = std::hypot(ux, uy);
+            if (length > 1e-9) {
+                ux /= length;
+                uy /= length;
+            }
+        }
+    };
+    static Bent BentPath(double x, double y, double tx, double ty, bool curved, double bend) {
+        const double dx = tx - x, dy = ty - y, length = std::hypot(dx, dy);
+        const double nx = length > 1e-9 ? -dy / length : 0.0, ny = length > 1e-9 ? dx / length : 0.0;
+        const double push = bend / 0.75;            // a cubic's middle moves 3/4 of its control points' shift
+        Bent b{x, y, 0, 0, 0, 0, tx, ty};
+        if (curved) {
+            b.x1 = x + dx * 0.34;
+            b.y1 = y;
+            b.x2 = tx - dx * 0.34;
+            b.y2 = ty;
+        } else {
+            b.x1 = x + dx / 3;
+            b.y1 = y + dy / 3;
+            b.x2 = x + dx * 2 / 3;
+            b.y2 = y + dy * 2 / 3;
+        }
+        b.x1 += nx * push;
+        b.y1 += ny * push;
+        b.x2 += nx * push;
+        b.y2 += ny * push;
+        return b;
+    }
+    /// An arrow at `t` along a bent path, pointing along it.
+    void BentArrow(const Bent& b, double t, unsigned rgb, double back, double wing, double ahead, float weight) {
+        double ax = 0, ay = 0, ux = 0, uy = 0;
+        b.At(t, ax, ay);
+        b.Tangent(t, ux, uy);
+        ax += ux * ahead * scale_;
+        ay += uy * ahead * scale_;
+        for (int side : {-1, 1}) {
+            Stroke(ax, ay, ax - (back * ux + side * wing * uy) * scale_, ay - (back * uy - side * wing * ux) * scale_, rgb, weight);
+        }
+    }
+    /// A soft shadow under a popup: a few widening, fading rounded blocks offset downwards.
+    void Shadow(const RECT& r, float radius, float strength = 1) {
+        for (int i = 3; i >= 1; --i) {
+            const int grow = static_cast<int>(i * 2 * scale_ + 0.5f), drop = static_cast<int>((1 + i) * scale_ + 0.5f);
+            opacity_ = 0.10f * strength;
+            Block(RECT{r.left - grow, r.top - grow + drop, r.right + grow, r.bottom + grow + drop}, 0x000000, radius + i * 2);
+        }
+        opacity_ = 1;
+    }
+    // Place both the core and its short, fading tail on the actual route. The symmetric cubic has
+    // x control points at 34% and 66%, and y control points at the endpoint heights (see Route).
+    void Signal(double x, double y, double tx, double ty, float phase, float strength, float brightness, bool selected, bool straight, bool dusk,
+                double bend = 0) {
+        const double dx = tx - x, dy = ty - y, length = std::hypot(dx, dy);
+        if (length < 38 * scale_ || strength <= 0) {
+            return;
+        }
+        const bool curve = !straight && length >= 56 * scale_;
+        const Bent path = BentPath(x, y, tx, ty, curve, bend);
+        const double tail = std::fmin(0.18, 33.0 * scale_ / length);
+        const float opacity = (0.38f + 0.62f * strength) * (selected ? 1.0f : 0.72f);
+        const unsigned glow = dusk ? (selected ? 0xff8052 : 0xbcb9ff) : (selected ? 0x55ffda : 0x82ceff);
+        const auto spot = [&](double a, double b, float r, unsigned colour, float alpha) {
+            Opacity(std::fmin(1.0f, alpha * opacity * brightness));
+            Disc(a, b, r, colour);
+        };
+        const double centre = 0.055 + 0.94 * phase;
+        for (int i = 12; i >= 0; --i) {
+            const double t = centre - tail * i / 12;
+            if (t < 0) {
+                continue;
+            }
+            double a = x + dx * (curve ? t * (1.02 + t * (-0.06 + 0.04 * t)) : t);
+            double b = y + dy * (curve ? t * t * (3 - 2 * t) : t);
+            if (bend != 0) {
+                path.At(t, a, b);
+            }
+            const float weight = 1.0f - i / 13.0f;
+            if (i) {
+                spot(a, b, (selected ? 3.5f : 2.6f) * weight + 0.8f, glow, 0.42f * weight);
+            } else {
+                const float r = (selected ? 3.8f : 2.9f) * (0.75f + 0.4f * strength);
+                spot(a, b, r * 2.75f, glow, 0.10f);
+                spot(a, b, r * 1.85f, glow, 0.23f);
+                spot(a, b, r * 1.23f, glow, 0.95f);
+                spot(a, b, r * 0.83f, selected ? (dusk ? 0xfff6d8 : 0xffffff) : (dusk ? 0xf2efff : 0xd9f6ff), 1.0f);
+            }
+        }
+        Opacity(1.0f);
+    }
+
+    // Symmetric Bezier: its midpoint and tangent give the arrow a stable position and direction.
+    void Route(double x, double y, double tx, double ty, unsigned rgb, float weight, double bend = 0) {
+        const double dx = tx - x, dy = ty - y;
+        if (bend != 0) {
+            const Bent path = BentPath(x, y, tx, ty, std::hypot(dx, dy) >= 56 * scale_, bend);
+            if (Curve(path.x0, path.y0, path.x1, path.y1, path.x2, path.y2, path.x3, path.y3, rgb, weight)) {
+                BentArrow(path, 0.5, rgb, 8, 4, 4, 2);
+                return;
+            }
+        }
+        if (std::hypot(dx, dy) < 56 * scale_) {
+            Link(x, y, tx, ty, rgb, weight, false, true);
+            return;
+        }
+        if (!Curve(x, y, x + dx * 0.34, y, tx - dx * 0.34, ty, tx, ty, rgb, weight)) {
+            Link(x, y, tx, ty, rgb, weight, false, true);
+            return;
+        }
+        const double length = std::hypot(dx * 0.66, dy);
+        const double ux = dx * 0.66 / length, uy = dy / length;
+        const double ax = x + dx / 2 + ux * 4 * scale_, ay = y + dy / 2 + uy * 4 * scale_;
+        for (int side : {-1, 1}) {
+            Stroke(ax, ay, ax - (8 * ux + side * 4 * uy) * scale_, ay - (8 * uy - side * 4 * ux) * scale_, rgb, 2);
+        }
+    }
+    void Link(double x, double y, double tx, double ty, unsigned rgb, float weight, bool dotted, bool directed, double bend = 0) {
+        const double dx = tx - x, dy = ty - y, length = std::hypot(dx, dy);
+        if (length < 0.5) {
+            return;
+        }
+        if (bend != 0) {
+            const Bent path = BentPath(x, y, tx, ty, false, bend);
+            if (Curve(path.x0, path.y0, path.x1, path.y1, path.x2, path.y2, path.x3, path.y3, rgb, weight, dotted ? Dashed : Solid)) {
+                if (directed && length > 40 * scale_) {
+                    BentArrow(path, 0.55, rgb, 7, 4, 0, 1.8f);
+                }
+                return;
+            }
+        }
+        const double ux = dx / length, uy = dy / length;
+        if (dotted) {
+            for (double along = 0; along < length; along += 7 * scale_) {
+                const double end = std::fmin(along + 3 * scale_, length);
+                Stroke(x + along * ux, y + along * uy, x + end * ux, y + end * uy, rgb, weight);
+            }
+        } else {
+            Stroke(x, y, tx, ty, rgb, weight);
+        }
+        if (directed && length > 40 * scale_) {
+            const double ax = x + dx * 0.55, ay = y + dy * 0.55;
+            for (int side : {-1, 1}) {
+                Stroke(ax, ay, ax - (7 * ux + side * 4 * uy) * scale_, ay - (7 * uy - side * 4 * ux) * scale_, rgb, 1.8f);
+            }
+        }
+    }
+
+  protected:
+    float scale_ = 0;
+    float opacity_ = 1;
+    bool compact_ = false;
+};
+
+/// The canvas on Windows: Direct2D and DirectWrite, drawing into a GDI device context (a buffer the View shows).
+class Direct2DCanvas final : public VectorCanvas {
+  public:
+    Direct2DCanvas() = default;
+    Direct2DCanvas(const Direct2DCanvas&) = delete;
+    Direct2DCanvas& operator=(const Direct2DCanvas&) = delete;
+    ~Direct2DCanvas() override { Release(); }
+
+
+    void Release() {
+        Drop(dash_);
+        Drop(dot_);
+        Drop(brush_);
+        Drop(target_);
+        for (auto& font : fonts_) {
+            Drop(font);
+        }
+        Drop(write_);
+        Drop(factory_);
+    }
+
+    /// Compact's smaller UI type; the other layouts use the Wide sizes.
+    void Compact(bool compact) override {
+        if (compact != compact_) {
+            Release();
+            compact_ = compact;
+        }
+    }
+    /// `clear`: a frame of its own; without it the pass draws over what the DC already holds (the popups' pass).
+    bool Begin(HDC dc, const RECT& client, float scale, bool dusk = false, bool clear = true) {
+        if (client.right <= 0 || client.bottom <= 0) {
+            return false;
+        }
+        if (scale != scale_) {
+            Release();
+            scale_ = scale;
+        }
+        if ((!target_ && !Create()) || FAILED(target_->BindDC(dc, &client))) {
+            Release();
+            return false;
+        }
+        target_->BeginDraw();
+        target_->SetTransform(D2D1::Matrix3x2F::Identity());
+        if (clear) {
+            target_->Clear(Colour(dusk ? 0x100f1a : 0x0f1319));
+        }
+        return true;
+    }
+    void Origin(int x, int y) override {
+        target_->SetTransform(D2D1::Matrix3x2F::Translation(static_cast<float>(x), static_cast<float>(y)));
+    }
+    void PushClip(const RECT& box) override { target_->PushAxisAlignedClip(Rect(box), D2D1_ANTIALIAS_MODE_ALIASED); }
+    void PopClip() override { target_->PopAxisAlignedClip(); }
+    bool End() {
+        if (FAILED(target_->EndDraw())) {
+            Release();                              // e.g. D2DERR_RECREATE_TARGET: use GDI this frame
+            return false;
+        }
+        return true;
+    }
+
+    void Block(const RECT& r, unsigned rgb, float radius) override {
+        const float corner = radius * scale_;
+        if (corner > 0) {
+            target_->FillRoundedRectangle(D2D1::RoundedRect(Rect(r), corner, corner), Ink(rgb));
+        } else {
+            target_->FillRectangle(Rect(r), Ink(rgb));
+        }
+    }
+    /// An outline inside `r`, on whole device pixels however thin.
+    void Frame(const RECT& r, unsigned rgb, float weight, float radius) override {
+        const float w = weight * scale_ >= 1 ? weight * scale_ : 1, inset = w / 2;
+        const D2D1_RECT_F box = D2D1::RectF(r.left + inset, r.top + inset, r.right - inset, r.bottom - inset);
+        const float corner = radius * scale_;
+        if (corner > 0) {
+            target_->DrawRoundedRectangle(D2D1::RoundedRect(box, corner, corner), Ink(rgb), w);
+        } else {
+            target_->DrawRectangle(box, Ink(rgb), w);
+        }
+    }
+    /// A filled polygon through device-pixel points (the small arrows of steps and drop-downs).
+    void Polygon(const POINT* points, int count, unsigned rgb) override {
+        ID2D1PathGeometry* path = nullptr;
+        ID2D1GeometrySink* sink = nullptr;
+        if (count >= 3 && SUCCEEDED(factory_->CreatePathGeometry(&path)) && SUCCEEDED(path->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(points[0].x + 0.5f, points[0].y + 0.5f), D2D1_FIGURE_BEGIN_FILLED);
+            for (int i = 1; i < count; ++i) {
+                sink->AddLine(D2D1::Point2F(points[i].x + 0.5f, points[i].y + 0.5f));
+            }
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            if (SUCCEEDED(sink->Close())) {
+                target_->FillGeometry(path, Ink(rgb));
+            }
+        }
+        Drop(sink);
+        Drop(path);
+    }
+    /// A line `width` device pixels wide (as a GDI pen), solid, dashed or dotted; on pixel centres when thin.
+    void Line(double x, double y, double x1, double y1, unsigned rgb, float width, LineStyle style) override {
+        const float w = width >= 1 ? width : 1, offset = static_cast<int>(w + 0.5f) % 2 ? 0.5f : 0.0f;
+        target_->DrawLine(D2D1::Point2F(x + offset, y + offset), D2D1::Point2F(x1 + offset, y1 + offset), Ink(rgb), w,
+                          style == Dashed ? dash_ : style == Dotted ? dot_ : nullptr);
+    }
+    /// A circle of `radius` device pixels: filled with `fill` unless it is kNoFill, outlined `width` pixels wide.
+    void Circle(double x, double y, float radius, unsigned fill, unsigned outline, float width) override {
+        const auto shape = D2D1::Ellipse(D2D1::Point2F(x + 0.5f, y + 0.5f), radius, radius);
+        if (fill != kNoFill) {
+            target_->FillEllipse(shape, Ink(fill));
+        }
+        target_->DrawEllipse(shape, Ink(outline), width >= 1 ? width : 1);
+    }
+    /// The width of `text` set in `face`, in device pixels.
+    int Measure(const wchar_t* text, Face face) override {
+        IDWriteTextLayout* layout = nullptr;
+        DWRITE_TEXT_METRICS metrics{};
+        int width = 0;
+        const UINT32 length = static_cast<UINT32>(std::wcslen(text));
+        const bool made = write_ && fonts_[face] && (Classic(face)
+            ? SUCCEEDED(write_->CreateGdiCompatibleTextLayout(text, length, fonts_[face], 100000, 1000, 1.0f, nullptr, FALSE, &layout))
+            : SUCCEEDED(write_->CreateTextLayout(text, length, fonts_[face], 100000, 1000, &layout)));
+        if (made && SUCCEEDED(layout->GetMetrics(&metrics))) {
+            width = static_cast<int>(std::ceil(metrics.widthIncludingTrailingWhitespace));
+        }
+        Drop(layout);
+        return width;
+    }
+    void Stroke(double x, double y, double x1, double y1, unsigned rgb, float weight) override {
+        target_->DrawLine(D2D1::Point2F(x, y), D2D1::Point2F(x1, y1), Ink(rgb), weight * scale_);
+    }
+    void Disc(double x, double y, float radius, unsigned rgb, float thickness) override {
+        const float r = radius * scale_;
+        const auto shape = D2D1::Ellipse(D2D1::Point2F(x, y), r, r);
+        if (thickness > 0) {
+            target_->DrawEllipse(shape, Ink(rgb), thickness * scale_);
+        } else {
+            target_->FillEllipse(shape, Ink(rgb));
+        }
+    }
+    /// `ellipsis`: a UI face's text too long for the box ends in ... (GDI's DT_END_ELLIPSIS); without it the text
+    /// is set whole, as GDI set a label that only just fits.
+    void Label(const RECT& box, const wchar_t* text, Face face, unsigned rgb, Align align, bool ellipsis) override {
+        IDWriteTextFormat* format = fonts_[face];
+        format->SetTextAlignment(align == Centre ? DWRITE_TEXT_ALIGNMENT_CENTER : align == Left
+                                 ? DWRITE_TEXT_ALIGNMENT_LEADING : DWRITE_TEXT_ALIGNMENT_TRAILING);
+        const bool whole = face >= UiRow && !ellipsis;
+        if (whole) {
+            const DWRITE_TRIMMING none = {DWRITE_TRIMMING_GRANULARITY_NONE, 0, 0};
+            format->SetTrimming(&none, nullptr);
+        }
+        target_->DrawText(text, static_cast<UINT32>(std::wcslen(text)), format, Rect(box), Ink(rgb),
+                          whole ? D2D1_DRAW_TEXT_OPTIONS_NONE : D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                          Classic(face) ? DWRITE_MEASURING_MODE_GDI_CLASSIC : DWRITE_MEASURING_MODE_NATURAL);
+        if (whole) {
+            Trim(format);
+        }
+    }
+    // Soft elliptical light on the map. The colour and opacity fade out before the
+    // bounds so that a neighbouring panel never picks up a square edge.
+    void Bloom(float x, float y, float rx, float ry, unsigned colour, float opacity) override {
+        D2D1_COLOR_F centre = Colour(colour), edge = centre;
+        centre.a = opacity;
+        edge.a = 0;
+        const D2D1_GRADIENT_STOP stops[] = {{0, centre}, {1, edge}};
+        ID2D1GradientStopCollection* palette = nullptr;
+        ID2D1RadialGradientBrush* glow = nullptr;
+        const auto point = D2D1::Point2F(x, y);
+        const auto shape = D2D1::RadialGradientBrushProperties(point, D2D1::Point2F(0, 0), rx, ry);
+        if (SUCCEEDED(target_->CreateGradientStopCollection(stops, 2, &palette)) &&
+            SUCCEEDED(target_->CreateRadialGradientBrush(shape, palette, &glow))) {
+            target_->FillEllipse(D2D1::Ellipse(point, rx, ry), glow);
+        }
+        Drop(glow);
+        Drop(palette);
+    }
+    // Metal and bakelite highlights, in device pixels like the rest of this canvas.
+    void Shade(const RECT& r, unsigned top, unsigned bottom, float radius) override {
+        const D2D1_GRADIENT_STOP stops[] = {{0, Colour(top)}, {1, Colour(bottom)}};
+        ID2D1GradientStopCollection* palette = nullptr;
+        ID2D1LinearGradientBrush* gradient = nullptr;
+        const auto axis = D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, r.top), D2D1::Point2F(0, r.bottom));
+        if (SUCCEEDED(target_->CreateGradientStopCollection(stops, 2, &palette)) &&
+            SUCCEEDED(target_->CreateLinearGradientBrush(axis, palette, &gradient))) {
+            const float corner = radius * scale_;
+            target_->FillRoundedRectangle(D2D1::RoundedRect(Rect(r), corner, corner), gradient);
+        } else {
+            Block(r, top, radius);
+        }
+        Drop(gradient);
+        Drop(palette);
+    }
+
+
+    bool Curve(double x, double y, double x1, double y1, double x2, double y2, double x3, double y3, unsigned rgb, float weight,
+               LineStyle style) override {
+        ID2D1PathGeometry* path = nullptr;
+        ID2D1GeometrySink* sink = nullptr;
+        bool drawn = false;
+        if (SUCCEEDED(factory_->CreatePathGeometry(&path)) && SUCCEEDED(path->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(x, y), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddBezier(D2D1::BezierSegment(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2), D2D1::Point2F(x3, y3)));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            if (SUCCEEDED(sink->Close())) {
+                target_->DrawGeometry(path, Ink(rgb), weight * scale_, style == Dashed ? dash_ : style == Dotted ? dot_ : nullptr);
+                drawn = true;
+            }
+        }
+        Drop(sink);
+        Drop(path);
+        return drawn;
+    }
+
+  private:
+    /// Compact's dense grid was laid out with GDI's text widths: its UI faces keep them.
+    bool Classic(Face face) const { return compact_ && face >= UiRow; }
+    void Trim(IDWriteTextFormat* format) {
+        IDWriteInlineObject* dots = nullptr;
+        const DWRITE_TRIMMING trimming = {DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+        if (SUCCEEDED(write_->CreateEllipsisTrimmingSign(format, &dots))) {
+            format->SetTrimming(&trimming, dots);
+        }
+        Drop(dots);
+    }
+    template<class T> static void Drop(T*& object) {
+        if (object) {
+            object->Release();
+            object = nullptr;
+        }
+    }
+    static D2D1_RECT_F Rect(const RECT& r) { return D2D1::RectF(r.left, r.top, r.right, r.bottom); }
+    static D2D1_COLOR_F Colour(unsigned rgb) { return D2D1::ColorF(rgb, 1.0f); }
+    ID2D1Brush* Ink(unsigned rgb) {
+        D2D1_COLOR_F colour = Colour(rgb);
+        colour.a = opacity_;
+        brush_->SetColor(colour);
+        return brush_;
+    }
+    bool Create() {
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &factory_)) ||
+            FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&write_)))) {
+            return false;
+        }
+        const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96, 96);
+        if (FAILED(factory_->CreateDCRenderTarget(&props, &target_)) ||
+            FAILED(target_->CreateSolidColorBrush(Colour(0xffffff), &brush_))) {
+            return false;
+        }
+        const auto pen = [&](D2D1_DASH_STYLE dashes, ID2D1StrokeStyle** style) {
+            return SUCCEEDED(factory_->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
+                D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_MITER, 10.0f, dashes, 0.0f), nullptr, 0, style));
+        };
+        if (!pen(D2D1_DASH_STYLE_DASH, &dash_) || !pen(D2D1_DASH_STYLE_DOT, &dot_)) {
+            return false;
+        }
+        // The Ui faces match the GDI fonts they replace: Segoe UI at the layout's row sizes.
+        const float sizes[FaceCount] = {12, 14, 14, 16, 20, 26, 20, 34, 26, 22, 43, 10,
+                                        compact_ ? 13.0f : 15.0f, compact_ ? 13.0f : 16.0f, compact_ ? 12.0f : 14.0f,
+                                        compact_ ? 11.0f : 13.0f, compact_ ? 11.0f : 14.0f, 22, 40};
+        for (int i = 0; i < FaceCount; ++i) {
+            auto& format = fonts_[i];
+            const bool wordmark = i == Brand || i == Logo || i == UiWordmark;
+            const bool plain = i == UiRow || i == UiCell || i == UiSmall;
+            const auto weight = i == UiNode ? DWRITE_FONT_WEIGHT_BOLD
+                : i == Regular || plain || (wordmark && i != UiWordmark) ? DWRITE_FONT_WEIGHT_NORMAL : DWRITE_FONT_WEIGHT_SEMI_BOLD;
+            const auto family = wordmark ? L"Constantia" : i == Lcd || i == Digits ? L"Consolas" : L"Segoe UI";
+            if (FAILED(write_->CreateTextFormat(family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                                sizes[i] * scale_, L"en-us", &format))) {
+                return false;
+            }
+            format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            if (i >= UiRow) {                       // as GDI's DT_END_ELLIPSIS: a long menu item ends in ...
+                Trim(format);
+            }
+        }
+        return true;
+    }
+    ID2D1Factory* factory_ = nullptr;
+    IDWriteFactory* write_ = nullptr;
+    ID2D1DCRenderTarget* target_ = nullptr;
+    ID2D1SolidColorBrush* brush_ = nullptr;
+    ID2D1StrokeStyle* dash_ = nullptr;
+    ID2D1StrokeStyle* dot_ = nullptr;
+    IDWriteTextFormat* fonts_[FaceCount] = {};
+};
+
+class EditorSurface {
+  public:
+    virtual UiMode Mode() const = 0;
+    virtual EditorLayout Layout() const = 0;
+    virtual void Prepare() = 0;
+    virtual void Finish() = 0;
+    virtual void ScaleChanged() = 0;
+    virtual RECT MeterBounds() const = 0;
+    // Drawing: the platform begins its canvas over its buffer, the surface draws in it, the platform shows it.
+    virtual void Render(const RECT& client) = 0;     // the whole frame
+    virtual int Tiles(RECT* tiles, int room) = 0;     // parts that may be drawn alone now (meters, scope, lamp)
+    virtual void RenderTile(const RECT& tile) = 0;   // one of them, the canvas moved to its corner
+    virtual unsigned PaperRgb() const = 0;           // what a frame that could not be drawn shows
+    void LostFrame() { lost_frame_ = true; }        // draw the whole frame again at the next tick
+    // Input, in the window's device pixels.
+    virtual void PointerDown(int x, int y, bool twice, bool shift, bool control) = 0;
+    virtual void PointerMoved(int x, int y, bool shift) = 0;
+    virtual void PointerUp(int x, int y) = 0;
+    virtual void PointerRight(int x, int y) = 0;
+    virtual void PointerLost() = 0;                  // the platform took the pointer away mid-drag
+    virtual void PointerLeft() = 0;
+    virtual Cursor CursorAt(int x, int y) = 0;
+    virtual bool WantsTyping() const = 0;           // a value is typed: tab, characters and arrows are ours
+    virtual void FocusLost() = 0;
+    virtual bool WindowKey(int code, wchar_t letter, HeldKeys held) = 0;   // a key the window itself received
+    virtual bool WindowChar(wchar_t letter) = 0;
+    virtual bool Wheel(int x, int y, int amount, bool shift) = 0;
+    virtual bool KeyDown(wchar_t key, int code, int modifiers) = 0;
+    virtual bool KeyUp(int code, int modifiers) const = 0;
+
+    void Tick() {
+        const EditorState::Changes changes = state_.Poll(plugin_);
+        if (changes.place) {
+            Title(state_.seen.place);
+        }
+        OnTick(changes.place);
+        const unsigned revision = plugin_.meters().Update();
+        if (changes.repaint || lost_frame_) {
+            lost_frame_ = false;
+            Redraw();
+        } else if (revision != meter_revision_ && host_.Shown()) {
+            const RECT area = MeterBounds();
+            host_.Invalidate(&area);
+        }
+        meter_revision_ = revision;
+    }
+
+  protected:
+    EditorSurface(EditorHost& host, Plugin& plugin, EditorState& state) : host_(host), plugin_(plugin), state_(state) {}
+    ~EditorSurface() = default;                     // the concrete surface is owned by value, not by a base pointer
+    virtual void OnTick(bool place_changed) = 0;
+
+    EditorHost& host_;
+    Plugin& plugin_;
+    EditorState& state_;
+    unsigned meter_revision_ = 0;
+    bool lost_frame_ = false;                       // the last frame could not be drawn: draw it again
+
+    void Redraw() {
+        host_.Invalidate(nullptr);
+    }
+
+    void Look() {
+        plugin_.Look(state_.seen);
+        Redraw();
+    }
+
+    // Keep the native title available to screen readers and hosts even when the surface draws its own name.
+    void Title(int place) {
+        host_.SetTitle(plugin_.Label(place).c_str());
+    }
+};
+
+namespace expert {
+
+// ---- Expert mode ------------------------------------------------------------------------------------------------------------
+//
+//   [<][>] [ 1* Legacy Chorus 01                   v] [   Level  0.0 dB   ] [Controls v]
+//   +---------------------------------------------------------------------------------+
+//   |  CONNECT: the bands as ChowMatrix draws its delays - IN at the bottom, each band  |
+//   |  as far up as it is heard late after the input, to the left or right as panned    |
+//   +---------------------------------------------------------------------------------+
+//   | BAND     1     2     3     4     5     6     7     8   (the bands' buttons: on)   |
+//   | TIME     23.6  30.0  ...                                                          |
+//   | ...      the parameters of the eight bands, as on the original's panel            |
+//   | INPUT    on    on    ...                                                          |
+//   +---------------------------------------------------------------------------------+
+//   EFFECT LEVEL [8.5] DIRECT LEVEL [5.0] DIRECT PAN [C] LEVEL [0.0] TEMPO [120.0] [Sync to host]
+//
+// The patch (the parameter "Patch"): its number - 1 .. 90 the factory's, U1 .. U90 the user's -, a star after it when
+// the window has changed it, and its name. A click drops its list down; there a click chooses, and the wheel, the bar
+// and the keys move it; the right button on a row takes that patch back to how it is kept (the factory's, the saved).
+// A click beside the list, Escape or Return closes it. Along the list's top: Save (a user patch into its slot; any
+// other asks where), Save as (the list waits for a user slot to be clicked, then the name), Rename, Revert and Empty
+// (a user slot). The name is typed in the patch's box - the window takes the keyboard meanwhile -, Return keeps it,
+// Escape leaves everything as it was. The right button on the patch's box gives the same in a menu. The small arrows
+// step to the patch before and after - not round: none before the first, none after the last -, as do the host's
+// arrow, page, Home and End keys, the list open or not.
+// LEVEL's bar: dragged, it moves in steps of 0.5 dB; the wheel a step a notch; a double click puts it back to 0 dB.
+// Grey while the effect is bypassed, LEVEL then having nothing to do.
+// The grid: a value is dragged up and down (with Shift finely), turned with the wheel, put back to the factory's with a
+// double click; a choice is clicked for its list; the band's number switches it on and off (in Modern and
+// Vintage, whose tap keys select on a single click, a double click on the key does). The right button on a
+// value assigns it to one of the host's controls - ChowMatrix's "Assign" -, or lets it go, or puts back the factory's
+// (the saved) value. TIME, TAP and SPEED can be notes: a double click on them opens the notes' list over the graph
+// ("time ms" - a number - first, then the 78 notes, each with what it comes to at the tempo of now; longer than the
+// band can be, grey); a click chooses, Escape or a click beside closes it. A note dragged (10 pixels a note) or turned
+// with the wheel steps to the next longer or shorter one; a number moves as before.
+// The row under the grid: EFFECT LEVEL, DIRECT LEVEL, DIRECT PAN and the patch's LEVEL (dB, -20 .. +6 in steps of
+// 0.5 - the pedal's own LEVEL, kept with the patch, to even out the patches' loudness; the bar at the top is the
+// project's, over all patches) as the grid's values; TEMPO - the patch's own, the
+// notes go by it - dragged (0.5 a pixel, with Shift 0.1), the wheel 1 a notch (with Shift 0.1), a double click 120;
+// Sync to host: the notes go by the host's tempo instead (TEMPO grey, not to be moved), and the LFOs keep to the
+// host's song position while its transport runs.
+// The graph: a band dragged moves its time (its TAP, inside a group) and its pan; dragged with Shift onto another
+// band or IN it takes its input from there (CONNECT); a double click switches it on and off; the right button lists
+// where it can listen.
+// The controls: their button opens their panel under it and closes it, as do its cross and Escape. The panel stays
+// open while the grid and the graph are worked - what is given to a control is seen there at once. Each control's
+// bar is the host's parameter "Control n", to be dragged; its two ends can be dragged too.
+//
+// The window's size: its frame in the host, the grip in its lower right corner (a double click: 100 %) and the grip's
+// menu (the right button) make all of it larger or smaller at once, 75 .. 200 %; the project keeps it.
+//
+// One window, a child of the one the host gives, drawn here from first to last - no controls of Windows' own, so
+// that it never takes the keyboard from the host: the keys it wants come by IPlugView::onKeyDown, and what it does
+// not want (the space bar that starts the host's transport) stays the host's. Its list and its menus are its own as
+// well. All sizes are for a screen of 96 dots an inch and are multiplied by the scale the host names
+// (IPlugViewContentScaleSupport) - or, when it names none, by that of its window.
+
+constexpr int kWholeFieldCount = 4;
+constexpr Field kWholeFields[kWholeFieldCount] = {Field::EffectLevel, Field::DirectLevel, Field::DirectPan, Field::PatchLevel};
+
+// The row under the grid: EFFECT LEVEL, DIRECT LEVEL, DIRECT PAN, the patch's LEVEL (dB) ...
+constexpr int kWholeLabelLefts[kWholeFieldCount] = {8, 128, 244, 348};
+constexpr int kWholeCellLefts[kWholeFieldCount] = {86, 206, 316, 390};
+constexpr int kWholeCellRights[kWholeFieldCount] = {124, 242, 344, 432};
+constexpr int kTempoLeft = 436, kTempoCellLeft = 480, kTempoCellRight = 526, kSyncLeft = 532;   // ... TEMPO, Sync to host
+constexpr int kNoteColumns = 6, kNoteRows = 14, kNoteWidth = 99, kNoteHeight = 14, kNotesHead = 24;    // the notes' list
+static_assert(kNoteColumns * kNoteRows >= kNoteCount + 1, "the notes and the numeric entry fit");
+/// A colour for each band in the graph, and for each control.
+constexpr unsigned kHues[8] = {
+    Rgb(255, 170, 0), Rgb(0, 200, 120), Rgb(60, 150, 255), Rgb(235, 90, 90),
+    Rgb(200, 120, 255), Rgb(240, 220, 80), Rgb(80, 220, 220), Rgb(255, 130, 190),
+};
+
+/// `colour` as much of the way from the list's paper as `share` says.
+unsigned Mix(unsigned colour, double share) {
+    const auto part = [share](int from, int to) { return static_cast<int>(from + (to - from) * share + 0.5); };
+    return Rgb(part(28, static_cast<int>(colour >> 16 & 0xff)), part(28, static_cast<int>(colour >> 8 & 0xff)),
+               part(34, static_cast<int>(colour & 0xff)));
+}
+
+
+// All layouts use the same hit testing, drag/gesture logic, note picker, macros and automation.
+template <UiMode Kind>
+class TapView final : public EditorSurface {
+    static constexpr bool Matrix = Kind == UiMode::Matrix;
+    static constexpr bool Modern = Kind == UiMode::Modern;
+    static constexpr bool Vintage = Kind == UiMode::Vintage;
+    static constexpr bool SingleTap = Modern || Vintage;
+    static constexpr bool Wide = Kind != UiMode::Compact;  // all 1120-wide surfaces share the toolbar and menus
+    static constexpr bool FullFooter = Modern || Matrix;
+    // Shared popups and GDI fallback follow the active surface. Tips stay dark for contrast.
+    // ---- the palette: one per look, every role of every layout ------------------------------------------------------
+    // classic: Wide and Modern's mint; compact: Expert Compact; ivory: Matrix; sunset: Modern's Dusk; pedal: Vintage's
+    // popups, lists and meters (its surface draws in its own finish). 0xRRGGBB throughout. A role a look never draws
+    // keeps the classic value.
+    struct Palette {
+        // the 1120-wide surfaces
+        unsigned accent, bright, muted, quiet, panel, hover, rule, surface;
+        // popups, lists, panels, Compact
+        unsigned paper, list_paper, under_mouse_paper, chosen_paper, edge, bar_ink, bar_held_ink, ink, faint_ink, dim_ink;
+        unsigned blue_ink, level_ink, bypassed_ink, amber_ink, menu_paper, tempo_ink, tempo_paper;
+        // the top row of the 1120-wide layouts: the edited star, View, A/B/Copy/Undo/Redo/Mix Lock text
+        unsigned edited_star, view_hover, view_text, tool_text_off, tool_text_active;
+        // the meters
+        unsigned meter_paper, meter_track, meter_notch, meter_normal, meter_warn, meter_clip, meter_ink, meter_faint;
+        // tips, Solo, chips, the name being typed, errors, the About card's scrim
+        unsigned tip_paper, tip_edge, tip_text, tip_key_paper, solo, chip_text, selection_paper, selection_text, strong_text;
+        unsigned error_ink, scrim;
+        // the menus of Wide and Modern (Edit, Lock, History; View with Speed and Brightness)
+        unsigned wide_menu_paper, wide_menu_edge, wide_menu_hover, wide_menu_marked, wide_menu_mark, wide_menu_text;
+        unsigned wide_menu_rule, wide_menu_motion_hover, wide_menu_track, wide_menu_fill, wide_menu_fill_off, wide_menu_centre;
+        unsigned wide_menu_mark_off, wide_menu_text_off;
+        // Compact's grid, graph and notes list
+        unsigned column_paper, column_edge, solo_clear_paper, solo_hover, solo_idle, solo_text, band_off, in_paper;
+        unsigned notes_paper;
+    };
+    static constexpr Palette classic = {
+        0x6af1cf, 0xf0f5fa, 0xaab8c6, 0x8293a4, 0x1a222c, 0x2a3c48, 0x303d49, 0x151c24,
+        0x16161a, 0x1c1c22, 0x26262e, 0x3a2e16, 0x34343c, 0x4e4e5a, 0x787886, 0xd8d8d8, 0x8c8c96, 0x60606a, 0x3c96ff, 0x3c96ff, 0x545460, 0xffaa00, 0x282830, 0x6ee6c8, 0x244a46,
+        0xffc178, 0x334449, 0xffffff, 0x566677, 0x112824,
+        0x1a222c, 0x344451, 0x1b2c35, 0x6af1cf, 0xffbf65, 0xff6763, 0xe3ecf4, 0x99adbf,
+        0x19212a, 0x62707e, 0xf0f5fa, 0x413525, 0xffc463, 0x141414, 0x264f78, 0xffffff, 0xffffff, 0xff7a70, 0x000000,
+        0x1a222c, 0x445969, 0x2a3c48, 0x20403e, 0x6af1cf, 0xe4edf5, 0x3a4c59, 0x253440, 0x3d5060, 0x4cc2a9, 0x506374, 0x89a2b2, 0x677b8b, 0x8496a4,
+        0x322b1f, 0x70521e, 0x493824, 0x57472e, 0x2e343e, 0x16161a, 0x2c2c34, 0x34343c, 0x24242c
+    };
+    static constexpr Palette compact = {
+        0x6af1cf, 0xf0f5fa, 0xaab8c6, 0x8293a4, 0x1a222c, 0x2a3c48, 0x303d49, 0x151c24,
+        0x16161a, 0x1c1c22, 0x26262e, 0x3a2e16, 0x34343c, 0x4e4e5a, 0x787886, 0xd8d8d8, 0x8c8c96, 0x60606a, 0x3c96ff, 0x3c96ff, 0x545460, 0xffaa00, 0x282830, 0x6ee6c8, 0x244a46,
+        0xffc178, 0x334449, 0xffffff, 0x566677, 0x112824,
+        0x1c1c22, 0x344451, 0x1b2c35, 0x6af1cf, 0xffbf65, 0xff6763, 0xe3ecf4, 0x99adbf,
+        0x19212a, 0x62707e, 0xf0f5fa, 0x413525, 0xffc463, 0x141414, 0x264f78, 0xffffff, 0xffffff, 0xff7a70, 0x000000,
+        0x1a222c, 0x445969, 0x2a3c48, 0x20403e, 0x6af1cf, 0xe4edf5, 0x3a4c59, 0x253440, 0x3d5060, 0x4cc2a9, 0x506374, 0x89a2b2, 0x677b8b, 0x8496a4,
+        0x322b1f, 0x70521e, 0x493824, 0x57472e, 0x2e343e, 0x16161a, 0x2c2c34, 0x34343c, 0x24242c
+    };
+    static constexpr Palette ivory = {
+        0xc6451a, 0x19252b, 0x53616c, 0x73808a, 0xfafaf7, 0xdbece6, 0xc9d0ce, 0xf8f9f5,
+        0xe6e7e3, 0xfafaf7, 0xd9ece6, 0xffe7da, 0xc9d0ce, 0x7f9296, 0x677b80, 0x19252b, 0x4e5f67, 0x838d91, 0x176e5e, 0xffd3bc, 0xcdd3d3, 0xb43910, 0xf0f2ee, 0x166658, 0xc9e9df,
+        0xc6451a, 0x334449, 0xffffff, 0xa3aaa9, 0xffffff,
+        0xfafaf7, 0xd4dcd8, 0xeff2ed, 0x1f8272, 0xc76508, 0xd12c20, 0x1c272d, 0x5a6a70,
+        0x19212a, 0x62707e, 0xf0f5fa, 0x413525, 0xffc463, 0x141414, 0x264f78, 0xffffff, 0x19252b, 0xad2311, 0x000000,
+        0x1a222c, 0x445969, 0x2a3c48, 0x20403e, 0x6af1cf, 0xe4edf5, 0x3a4c59, 0x253440, 0x3d5060, 0x4cc2a9, 0x506374, 0x89a2b2, 0x677b8b, 0x8496a4,
+        0x322b1f, 0x70521e, 0x493824, 0x57472e, 0x2e343e, 0x16161a, 0x2c2c34, 0x34343c, 0xf0f2ee
+    };
+    static constexpr Palette sunset = {
+        0xff936b, 0xfff3e4, 0xc5bcd1, 0x9b92ad, 0x252235, 0x443447, 0x454058, 0x1c1a2b,
+        0x100f1a, 0x1c1a2b, 0x443447, 0x63313b, 0x454058, 0x71637d, 0x9185a6, 0xfff3e4, 0xc5bcd1, 0x90859f, 0xff936b, 0x98402e, 0x454058, 0xffc463, 0x252235, 0xff936b, 0x572e38,
+        0xffc178, 0x334449, 0xffffff, 0x566677, 0x211327,
+        0x252235, 0x454058, 0x252235, 0xff936b, 0xffd366, 0xff4466, 0xfff3e4, 0xc5bcd1,
+        0x252235, 0x62707e, 0xf0f5fa, 0x413525, 0xffc463, 0x141414, 0x264f78, 0xffffff, 0xffffff, 0xff7a70, 0x000000,
+        0x252235, 0x71637d, 0x443447, 0x63313b, 0xff936b, 0xfff3e4, 0x454058, 0x443447, 0x454058, 0xe1704e, 0x59506b, 0xc5bcd1, 0x90859f, 0x90859f,
+        0x322b1f, 0x70521e, 0x493824, 0x57472e, 0x2e343e, 0x16161a, 0x2c2c34, 0x34343c, 0x252235
+    };
+    // Atavachron: the album's slate and silver planes with its one red - Modern's third palette. Popups, menus, tips and
+    // meters take it as they take sunset; roles Modern never draws keep sunset's values.
+    static constexpr Palette atavachron = {
+        0xe24a3b, 0xeeecf4, 0xa9a4ba, 0x7f7a95, 0x2a2840, 0x3d3a5c, 0x46425e, 0x1c1a2c,
+        0x110f1d, 0x1c1a2c, 0x3d3a5c, 0x5e2731, 0x46425e, 0x726c8c, 0x9890b0, 0xeeecf4, 0xa9a4ba, 0x8a84a0, 0xe24a3b, 0x8c2a2a, 0x46425e, 0xffc463, 0x2a2840, 0xe24a3b, 0x5e2731,
+        0xffc178, 0x334449, 0xffffff, 0x5e5878, 0xffffff,
+        0x2a2840, 0x46425e, 0x2a2840, 0xcbc6e0, 0xffd366, 0xff3b3b, 0xeeecf4, 0xa9a4ba,
+        0x2a2840, 0x6a6488, 0xf0f2fa, 0x413525, 0xffc463, 0x141414, 0x3a3f78, 0xffffff, 0xffffff, 0xff7a70, 0x000000,
+        0x2a2840, 0x726c8c, 0x3d3a5c, 0x5e2731, 0xe24a3b, 0xeeecf4, 0x46425e, 0x3d3a5c, 0x46425e, 0xc23c32, 0x5e5878, 0xa9a4ba, 0x8a84a0, 0x8a84a0,
+        0x322b1f, 0x70521e, 0x493824, 0x57472e, 0x2e343e, 0x16161a, 0x2c2c34, 0x34343c, 0x2a2840
+    };
+    static constexpr Palette pedal = {
+        0x6af1cf, 0xf0f5fa, 0xaab8c6, 0x8293a4, 0x1a222c, 0x2a3c48, 0x303d49, 0x151c24,
+        0x16161a, 0x0d201f, 0x1f403a, 0x5c341e, 0x2f4e48, 0x43675b, 0x7b9f91, 0xeaf4e6, 0x95c3ad, 0x698b7d, 0xa0f8d8, 0x3c96ff, 0x545460, 0xffa75d, 0x122725, 0x6ee6c8, 0x244a46,
+        0xffc178, 0x334449, 0xffffff, 0x566677, 0x112824,
+        0x0d201f, 0x23423d, 0x1b2c35, 0x6af1cf, 0xffbf65, 0xff6763, 0xa5fbdb, 0x88bea7,
+        0x0d201f, 0x7b9f91, 0xf0f5fa, 0x413525, 0xffc463, 0x141414, 0x264f78, 0xffffff, 0xffffff, 0xff7a70, 0x000000,
+        0x1a222c, 0x445969, 0x2a3c48, 0x20403e, 0x6af1cf, 0xe4edf5, 0x3a4c59, 0x253440, 0x3d5060, 0x4cc2a9, 0x506374, 0x89a2b2, 0x677b8b, 0x8496a4,
+        0x322b1f, 0x70521e, 0x493824, 0x57472e, 0x2e343e, 0x16161a, 0x2c2c34, 0x34343c, 0x122725
+    };
+    const Palette& Colours() const { return Matrix ? ivory : Dusk() ? sunset : Cover() ? atavachron : Vintage ? pedal : Wide ? classic : compact; }
+    unsigned PaperColour() const { return Colours().paper; }
+    unsigned ListPaperColour() const { return Colours().list_paper; }
+    unsigned UnderMousePaperColour() const { return Colours().under_mouse_paper; }
+    unsigned ChosenPaperColour() const { return Colours().chosen_paper; }
+    unsigned EdgeColour() const { return Colours().edge; }
+    unsigned BarInkColour() const { return Colours().bar_ink; }
+    unsigned BarHeldInkColour() const { return Colours().bar_held_ink; }
+    unsigned InkColour() const { return Colours().ink; }
+    unsigned FaintInkColour() const { return Colours().faint_ink; }
+    unsigned DimInkColour() const { return Colours().dim_ink; }
+    unsigned BlueInkColour() const { return Colours().blue_ink; }
+    unsigned LevelInkColour() const { return Colours().level_ink; }
+    unsigned BypassedInkColour() const { return Colours().bypassed_ink; }
+    unsigned AmberInkColour() const { return Colours().amber_ink; }
+    unsigned MenuPaperColour() const { return Colours().menu_paper; }
+    unsigned TempoInkColour() const { return Colours().tempo_ink; }
+    unsigned TempoPaperColour() const { return Colours().tempo_paper; }
+
+    static constexpr int kMargin = Wide ? 16 : 12;
+    static constexpr int kTopTop = Wide ? 12 : kMargin;
+    static constexpr int kTopHeight = Wide ? 38 : 26;
+    static constexpr int kStepWidth = Wide ? 28 : 20;
+    static constexpr int kPreviousLeft = Wide ? 151 : kMargin;
+    static constexpr int kNextLeft = kPreviousLeft + kStepWidth + 2;
+    static constexpr int kNameLeft = Vintage ? 40 : kNextLeft + kStepWidth + 6;    // the patch, the button of its list
+    static constexpr int kNameRight = Wide ? 478 : 225;
+    // Compact's top row after the Edit button: Level, Macros, then View at the right edge, as in every layout (0.4.3).
+    static constexpr int kLevelLeft = Wide ? 794 : 298;
+    static constexpr int kLevelRight = Wide ? 892 : 466;
+    static constexpr int kControlsLeft = Wide ? 900 : kLevelRight + 8;
+    static constexpr int kCompactControlsRight = kControlsLeft + 88;
+    static constexpr int kListTop = Vintage ? 208 : kTopTop + kTopHeight + 2;  // the list, dropped down under the name ...
+    static constexpr int kListWidth = Wide ? 610 : 476;
+    static constexpr int kActionsHeight = Wide ? 30 : 26;
+    static constexpr int kActionCount = 5;
+    static constexpr int kFilterTop = kListTop + kActionsHeight;
+    static constexpr int kRowsTop = kFilterTop + (Wide ? 80 : 65);
+    static constexpr int kRowHeight = Wide ? 27 : 19;
+    static constexpr int kRowsShown = Vintage ? 13 : Wide ? 18 : 21;
+    static constexpr int kBarWidth = 9;                        // the scroll bar, inside the list at its right edge
+    static constexpr int kRightLeft = kMargin;                 // the graph, the grid and the patch's own three values
+    static constexpr int kGraphTop = Wide ? 62 : kTopTop + kTopHeight + 8;
+    static constexpr int kGraphHeight = Wide ? 216 : 220;
+    static constexpr int kGridTop = Matrix ? 66 : Wide ? 286 : kGraphTop + kGraphHeight + 8;
+    static constexpr int kGridLabelWidth = Matrix ? 176 : Wide ? 128 : 76;
+    static constexpr int kCellWidth = Matrix ? 114 : Wide ? 120 : 66;
+    static constexpr int kRightWidth = kGridLabelWidth + ud::kBands * kCellWidth;
+    static constexpr int kHeaderHeight = Matrix ? 44 : Wide ? 30 : 22;
+    static constexpr int kCellHeight = Matrix ? 30 : Wide ? 21 : 18;
+    static constexpr int kGridRows = 15;
+    static constexpr int kWholeTop = FullFooter ? 596 : Wide ? 640 : kGridTop + kHeaderHeight + kGridRows * kCellHeight + 6;
+    static constexpr int kWholeHeight = FullFooter ? 88 : Wide ? 44 : 24;
+    static constexpr int kContentBottom = kWholeTop + kWholeHeight;
+    static constexpr int kViewWidth = kRightLeft + kRightWidth + kMargin;
+    static constexpr int kControlsRight = kRightLeft + kRightWidth;
+    static constexpr int kPanelWidth = Wide ? 350 : 252;
+    static constexpr int kPanelPadding = 6;
+    static constexpr int kPanelLeft = kControlsRight - kPanelWidth;
+    static constexpr int kPanelTop = Vintage ? 72 : kTopTop + kTopHeight + 4;
+    static constexpr int kControlsTop = kPanelTop + 4;         // its head; the rows under it
+    static constexpr int kControlsHeadHeight = Wide ? 22 : 18;
+    static constexpr int kControlRowHeight = Wide ? 29 : 23;
+    static constexpr int kControlRowWidth = kPanelWidth - 2 * kPanelPadding;
+    static constexpr int kPanelBottom = kControlsTop + kControlsHeadHeight + kControls * kControlRowHeight + 4;
+    int TopLimit() const { return Within(state_.library.count - kRowsShown, 0, kPlaces); }
+    static constexpr int kWheelRows = 3;                       // rows one notch of the wheel moves the list
+    static constexpr int kMenuItemHeight = Wide ? 24 : 20;
+    static_assert(kNameLeft + kListWidth <= kViewWidth && kRowsTop + kRowsShown * kRowHeight <= kContentBottom, "the list fits in the window");
+    static_assert(!Wide || (kViewWidth == 1120 && kContentBottom + kMargin == 700), "Expert Wide design units");
+    static constexpr int RowTop(int row) {
+        // Keep a small separator between categories, including in hit testing and tooltips.
+        const int gaps = Matrix ? (row >= 5) + (row >= 7) + (row >= 12) : 0;
+        return kGridTop + kHeaderHeight + row * kCellHeight + gaps * 6;
+    }
+    static_assert(Modern || RowTop(kGridRows) <= kWholeTop, "no hidden grid rows");
+    static constexpr Field kExpertOrder[kGridRows] = {
+        Field::Time, Field::LowCut, Field::HighCut, Field::Feedback, Field::Tap, Field::Speed, Field::Depth, Field::Pan,
+        Field::Level, Field::Connect, Field::Group, Field::Sync, Field::Wave, Field::Phase, Field::Input,
+    };
+    static constexpr Field kMatrixOrder[kGridRows] = {
+        Field::Time, Field::Tap, Field::Level, Field::Pan, Field::Feedback, Field::LowCut, Field::HighCut,
+        Field::Speed, Field::Depth, Field::Wave, Field::Sync, Field::Phase, Field::Connect, Field::Group, Field::Input,
+    };
+    static constexpr const Field* kRows = Matrix ? kMatrixOrder : kExpertOrder;
+
+  public:
+    TapView(EditorHost& host, VectorCanvas& canvas, Plugin& plugin, EditorState& state)
+        : EditorSurface(host, plugin, state), graphics_(canvas) {}
+
+    UiMode Mode() const override { return Kind; }
+    EditorLayout Layout() const override { return {kViewWidth, kContentBottom, kMargin}; }
+
+    void Prepare() override {
+        MakeFonts();
+        if constexpr (Modern) {
+            plugin_.flow().Attach();
+            ResetFlow();
+        }
+        if constexpr (Vintage) {
+            plugin_.WatchTiming(true);
+            timing_serial_ = state_.seen.timing.serial;
+            beat_fraction_ = 0;
+            tempo_light_ = 255;
+            clock_time_ = EditorSeconds();
+            last_beat_ = 0;
+        }
+        wiring_ = false;
+        list_open_ = false;
+        panel_open_ = false;
+        notes_open_ = false;
+        picking_ = false;
+        naming_ = false;
+        watching_mouse_ = false;
+        under_mouse_ = under_node_ = -1;
+        hover_ = Hit{};
+        tip_at_ = 0;
+        tip_visible_ = false;
+        drag_ = Drag::None;
+        menu_.open = false;
+    }
+
+    void Finish() override {
+        StopSweep();
+        plugin_.EndStep();
+        if (Typing()) {
+            number_ = NumberEntry{};
+            searching_ = naming_ = false;
+            GiveKeyboard();
+        }
+        if constexpr (Modern) {
+            plugin_.flow().Detach();
+        } else if constexpr (Vintage) {
+            plugin_.WatchTiming(false);
+        }
+        DropFonts();
+    }
+
+    void ScaleChanged() override {
+        HideTip();
+        CloseMenu();
+        DropFonts();
+        MakeFonts();
+    }
+
+    void OnTick(bool place_changed) override {
+        SweepTick();
+        if constexpr (!Matrix && !Vintage) {
+            if (place_changed) {
+                CloseBloom();
+            }
+            StepBloom();
+        }
+        if (edit_revision_ != plugin_.EditRevision()) {
+            edit_revision_ = plugin_.EditRevision();
+            Redraw();
+        }
+        if constexpr (Modern) {
+            AdvanceFlow(place_changed);
+        } else if constexpr (Vintage) {
+            AdvancePedal(place_changed);
+        }
+        const bool show = tip_at_ && NowMs() >= tip_at_ && HoverTip().text;
+        if (show != tip_visible_) {
+            tip_visible_ = show;
+            Redraw();
+        }
+        if (place_changed) {
+            wiring_ = false;
+            if (Numeric() && plugin_.shown_place() != number_.place) CancelNumber();
+            if (list_open_ && !picking_) Results(false);
+            Reveal(state_.seen.place);
+        }
+        if (notice_ticks_ > 0 && --notice_ticks_ == 0) {
+            Redraw();
+        }
+    }
+
+    // Only consume keys the editor really uses; the transport keys stay with the DAW.
+    bool KeyDown(wchar_t key, int code, int modifiers) override {
+        if (running_ && (code == kKeyEscape || modifiers != 0)) StopSweep();
+        if (modifiers == 4 && TextShortcut(key)) return true;
+        if (Typing()) {
+            if (modifiers & 6) return true;
+            if (!keys_by_window_) {
+                keys_by_host_ = true;
+                EditKey(code, key, (modifiers & 1) != 0);
+            }
+            return true;
+        }
+        // VST3 KeyModifier: on Windows kCommandKey denotes Ctrl, Shift is bit 0.
+        if ((modifiers == 4 || modifiers == 5) && (key == L'z' || key == L'Z' || key == 26)) {
+            return HistoryKey((modifiers & 1) != 0);
+        }
+        if ((code == kKeyEscape && Dismiss()) || (code == kKeyReturn && modifiers == 0 && CloseList())) {
+            return true;
+        }
+        return modifiers == 0 && Key(code);
+    }
+
+    bool KeyUp(int code, int modifiers) const override {
+        return Typing() || (modifiers == 0 && StepOfKey(code) != 0);
+    }
+
+  private:
+    /// What is under a point of the window.
+    enum class Spot : std::uint8_t {
+        None, Previous, Next, Name, Level, ControlsButton, ViewButton, List, ListBar, ListAction, Browser, Star, Panel, PanelClose, Routing, MapMacro, DeckPage, Pattern, Variation, Morph, Demo, CenterMacro, Graph, Node, In, Header, Solo, ClearSolo, Cell,
+        Whole, ControlName, ControlLeast, ControlMost, ControlBar, Menu, Grip, Tempo, Sync, Notes, Note, Pick, Page, Wire, Fit, TapTempo, Active, Toolbar, About,
+        Expression, ExpressionTag,
+    };
+    /// The buttons along the list's top, left to right.
+    enum class ListDo : std::uint8_t { Save, SaveAs, Rename, Revert, Clear };
+    /// Where a small triangle points: the arrows to the patch before and after, the list's and the panel's buttons.
+    enum class Way : std::uint8_t { Left, Right, Down, Up };
+    struct Hit {
+        Spot spot = Spot::None;
+        int band = 0;                               // Header, Cell, Node
+        Field field = Field::On;                    // Cell, Whole
+        int control = -1;                           // Control...
+        int place = -1;                             // List
+        int action = -1;                            // ListAction: ListDo
+        int note = -1;                              // Note: 0 a number, 1 .. 78 a note
+    };
+    /// What the mouse is doing while its button is down.
+    enum class Drag : std::uint8_t { None, Level, ListBar, Value, Choice, Node, Connect, ControlBar, Range, Grip, Note, Tempo, Motion, Morph, Expression };
+    /// What an item of a menu does.
+    enum class Action : std::uint8_t { None, Choose, Assign, Release, Factory, Revert, SwitchOn, Listen, WholeRange, Zoom, SwitchView, ToggleTooltips, ToggleFlow, Palette, Save, SaveAs, Rename, Clear, Tools, Lock, History, Number, About };
+    struct Item {
+        wchar_t text[64] = {};
+        Action action = Action::None;
+        int value = 0;
+        bool enabled = true;
+        bool checked = false;
+        bool rule = false;                          // a thin line above the item opens a new group
+        bool caption = false;                       // a group's title: drawn small and dim, never chosen
+    };
+    struct Menu {
+        bool open = false;
+        RECT box = {};
+        int count = 0;
+        Item items[24];
+        int under = -1;
+        int motion_start = -1, drag_row = -1, thumb_x = 0;
+        int wheel_row = -1, wheel_delta = 0;
+        int band = 0;
+        Field field = Field::On;
+        int control = -1;
+        int place = -1;
+        bool rule_next = false;
+    };
+
+    // ---- where everything is --------------------------------------------------------------------------------------------
+    int Px(int at_96_dpi) const { return static_cast<int>(static_cast<float>(at_96_dpi) * host_.Scale() + 0.5f); }
+    RECT Box(int left, int top, int right, int bottom) const { return RECT{Px(left), Px(top), Px(right), Px(bottom)}; }
+    /// The boxes of the row along the top.
+    RECT TopBox(int left, int right) const { return Box(left, kTopTop, right, kTopTop + kTopHeight); }
+    enum Tool { SideA, SideB, Copy, Undo, Redo, LockMenu, Tools, Swap };
+    RECT ToolBox(int tool) const {
+        if (!Wide) return TopBox(229, 294);
+        const int left[] = {0, 36, 72, 134, 170, 212};
+        const int width[] = {34, 34, 54, 34, 34, 88};
+        const int x = (Vintage ? 351 : 486) + left[tool];
+        return Vintage ? Box(x, 24, x + width[tool], 66) : TopBox(x, x + width[tool]);
+    }
+    const wchar_t* ToolName(int tool) const {
+        switch (tool) {
+            case SideA: return L"A";
+            case SideB: return L"B";
+            case Copy: return plugin_.SideB() ? L"B\u2192A" : L"A\u2192B";
+            case Undo: return L"\u21b6";
+            case Redo: return L"\u21b7";
+            case LockMenu: return plugin_.Locks() & MixHold::Send ? L"Send  \u25be" : L"Mix Lock \u25be";
+            default: return plugin_.SideB() ? L"B   Edit \u25be" : L"A   Edit \u25be";
+        }
+    }
+    bool ToolEnabled(int tool) const {
+        return tool == Undo ? plugin_.CanUndo() : tool == Redo ? plugin_.CanRedo() : true;
+    }
+    bool ToolActive(int tool) const {
+        return tool == SideA ? !plugin_.SideB() : tool == SideB ? plugin_.SideB() : tool == LockMenu && plugin_.Locks();
+    }
+    void CompareMenu(int tool) {
+        menu_ = Menu{};
+        const RECT box = ToolBox(tool);
+        if (tool == Undo || tool == Redo) {
+            const bool redo = tool == Redo;
+            const int count = plugin_.HistoryCount(redo);
+            for (int i = 0; i < count && i < 15; ++i) {
+                wchar_t line[64];
+                std::swprintf(line, 64, L"%d   %ls", i + 1, plugin_.HistoryTitle(redo, i));
+                Add(line, Action::History, (redo ? 1 : -1) * (i + 1));
+            }
+            if (!count) Add(redo ? L"Nothing to redo" : L"Nothing to undo", Action::None, 0, false);
+        } else if (tool != LockMenu) {
+            Add(L"Compare A", Action::Tools, SideA, true, !plugin_.SideB());
+            Add(L"Compare B", Action::Tools, SideB, true, plugin_.SideB());
+            Add(plugin_.SideB() ? L"Copy B to A" : L"Copy A to B", Action::Tools, Copy);
+            Add(L"Swap A and B", Action::Tools, Swap, plugin_.HaveOther());
+            if (!Wide) {
+                Add(L"Undo     Ctrl+Z", Action::Tools, Undo, plugin_.CanUndo());
+                Add(L"Redo     Ctrl+Shift+Z", Action::Tools, Redo, plugin_.CanRedo());
+            }
+        }
+        if (tool == LockMenu || tool == Tools) {
+            const unsigned mask = plugin_.Locks();
+            Add(L"Off  /  follow preset", Action::Lock, 0, true, !mask);
+            Add(L"Mix Lock  /  Effect + Direct", Action::Lock, MixHold::Pair, true, mask == MixHold::Pair);
+            Add(L"Send mode  /  Direct = 0", Action::Lock, MixHold::Send, true, mask & MixHold::Send);
+            const wchar_t* fields[] = {L"Effect", L"Direct", L"Direct Pan", L"Patch Level", L"Tempo", L"Host Sync"};
+            for (int i = 0; i < 6; ++i) {
+                wchar_t line[64];
+                std::swprintf(line, 64, L"Hold %ls", fields[i]);
+                Add(line, Action::Lock, 1 << i, !(i == 1 && (mask & MixHold::Send)), mask & (1u << i));
+            }
+        }
+        ShowMenu(box.left, box.bottom + Px(4));
+    }
+    void EditCommand(int tool) {
+        switch (tool) {
+            case SideA: case SideB: plugin_.SelectSide(tool == SideB); break;
+            case Copy: plugin_.CopySide(); break;
+            case Swap: plugin_.SwapSides(); break;
+            case Undo: case Redo: plugin_.Traverse(tool == Redo); break;
+            default: CompareMenu(tool); return;
+        }
+        Tick();
+        Redraw();
+    }
+    bool HistoryKey(bool redo) {
+        StopSweep();
+        if (Typing() || drag_ != Drag::None || menu_.open || notes_open_ || list_open_) return false;
+        if (!plugin_.Traverse(redo)) return false;
+        HideTip();
+        Tick();
+        Redraw();
+        return true;
+    }
+    // The physical pedal and the pointer use the same layout in design units.
+    static constexpr Field kPlayFields[6] = {
+        Field::Time, Field::Feedback, Field::Speed, Field::Depth, Field::Pan, Field::Level
+    };
+    static constexpr Field kEditFields[9] = {
+        Field::Tap, Field::LowCut, Field::HighCut, Field::Wave, Field::Sync, Field::Phase,
+        Field::Connect, Field::Group, Field::Input
+    };
+    RECT PedalField(Field field) const {
+        for (int i = 0; i < (page_ ? 9 : 6); ++i) {
+            if ((page_ ? kEditFields[i] : kPlayFields[i]) != field) {
+                continue;
+            }
+            if (!page_ || i < 3) {
+                const int x = 115 + i * 178;
+                return Box(x - 82, 313, x + 82, 497);
+            }
+            const int x = 573 + ((i - 3) % 3) * 174, y = i < 6 ? 323 : 409;
+            return Box(x, y, x + 162, y + 79);
+        }
+        return {};
+    }
+    RECT FootBox(bool active) const {
+        const int x = active ? 1020 : 880;
+        return Box(x - 62, 519, x + 62, 673);
+    }
+    RECT PreviousBox() const { return Vintage ? Box(364, 125, 400, 173) : TopBox(kPreviousLeft, kPreviousLeft + kStepWidth); }
+    RECT NextBox() const { return Vintage ? Box(401, 125, 437, 173) : TopBox(kNextLeft, kNextLeft + kStepWidth); }
+    RECT NameBox() const { return Vintage ? Box(47, 97, 363, 198) : TopBox(kNameLeft, kNameRight); }
+    RECT ViewButton() const {
+        return Vintage ? Box(956, 24, 1082, 66) : TopBox(Wide ? 988 : kCompactControlsRight + 8, kControlsRight);
+    }
+    RECT LevelBox() const { return Vintage ? Box(640, 516, 784, 678) : TopBox(kLevelLeft, kLevelRight); }
+    RECT ControlsButton() const { return Vintage ? Box(840, 24, 946, 66) : TopBox(kControlsLeft, Wide ? 976 : kCompactControlsRight); }
+    /// The list, dropped down under the name: whole rows at every scale, so its height is theirs.
+    RECT ListBox() const {
+        const int top = Px(kRowsTop);
+        return RECT{Px(kNameLeft), top, Px(kNameLeft + kListWidth), top + Within(state_.library.count, 4, kRowsShown) * Px(kRowHeight)};
+    }
+    /// The buttons along its top.
+    RECT ActionsBox() const { return RECT{Px(kNameLeft), Px(kListTop), Px(kNameLeft + kListWidth), Px(kFilterTop)}; }
+    RECT ActionBox(int action) const {
+        const RECT bar = ActionsBox();
+        const int width = (static_cast<int>(bar.right - bar.left) - Px(4)) / kActionCount;
+        const int left = static_cast<int>(bar.left) + Px(2) + action * width;
+        return RECT{left + Px(1), bar.top + Px(3), left + width - Px(1), bar.bottom - Px(3)};
+    }
+    enum BrowserButton { Search, Favorites, Source, Reset = Source + 4, Type, EndFilters = Type + PresetLibrary::FamilyCount };
+    RECT FilterStrip() const { return Box(kNameLeft, kFilterTop, kNameLeft + kListWidth, kRowsTop); }
+    RECT ShowShortcut() const {
+        const auto star = FilterBox(Favorites);
+        return {star.left - Px(Wide ? 88 : 64), star.top, star.left - Px(5), star.bottom};
+    }
+    RECT FilterBox(int button) const {
+        const int l = kNameLeft, r = l + kListWidth, top = kFilterTop + (Wide ? 6 : 4);
+        const int split = kFilterTop + (Wide ? 39 : 33), bottom = kRowsTop - (Wide ? 7 : 5);
+        const int sources = r - (Wide ? 310 : 249), first = sources - (Wide ? 45 : 35);
+        if (button == Search) return Box(l + 7, top, first - (Wide ? 93 : 68), split);
+        if (button == Favorites) return Box(first, top, sources - 6, split);
+        if (button == Reset) return Box(r - (Wide ? 62 : 51), top, r - 7, split);
+        if (button >= Type) {
+            const int pitch = (kListWidth - (Wide ? 79 : 62)) / PresetLibrary::FamilyCount;
+            const int x = l + 7 + (button - Type) * pitch;
+            return Box(x, split + 5, x + pitch - 2, bottom);
+        }
+        const int pitch = Wide ? 61 : 49;
+        const int x = sources + (button - Source) * pitch;
+        return Box(x, top, x + pitch - 2, split);
+    }
+    RECT StarBox(const RECT& row) const {
+        return {row.right - Px(Wide ? 34 : 26), row.top, row.right, row.bottom};
+    }
+    bool CanStar(int p) const {
+        return p >= 0 && !picking_ && (!IsUser(p) || plugin_.user_used(p) || !plugin_.UserName(p).empty());
+    }
+    void TakeKeyboard() {
+        keys_by_host_ = keys_by_window_ = false;
+        host_.TakeFocus();
+    }
+    void GiveKeyboard() {
+        host_.ReturnFocus();
+    }
+    void SearchFocus(bool on) {
+        if (searching_ == on) return;
+        searching_ = on;
+        if (on) {
+            TakeKeyboard();
+            select_query_ = !state_.library.query.empty();
+        } else {
+            GiveKeyboard();
+        }
+        Redraw();
+    }
+    void Results(bool first) {
+        auto& lib = state_.library;
+        lib.Build(plugin_, picking_);
+        top_row_ = Within(first ? 0 : top_row_, 0, TopLimit());
+        wheel_kept_ = 0;
+        under_mouse_ = -1;
+        hover_ = Hit{};
+        HideTip();
+        Redraw();
+    }
+    void BrowserClick(const Hit& hit) {
+        if (picking_) return;
+        auto& lib = state_.library;
+        if (hit.spot == Spot::Star) {
+            if (CanStar(hit.place)) browser_error_ = !lib.SetStar(plugin_, hit.place, !lib.star[hit.place]);
+            Results(false);
+            return;
+        }
+        const int button = hit.action;
+        if (hit.action == EndFilters) {
+            OpenList(false);
+            routing_ = false;
+            deck_ = 4;
+            ShowPanel(true);
+            Redraw();
+            return;
+        }
+        if (button == Search) {
+            browser_error_ = false;
+            SearchFocus(true);
+            return;
+        }
+        if (button < 0) return;
+        SearchFocus(false);
+        browser_error_ = false;
+        if (button == Favorites) lib.only_stars = !lib.only_stars;
+        else if (button == Reset) lib.Reset();
+        else if (button >= Type) lib.family = static_cast<PresetLibrary::Family>(button - Type);
+        else lib.bank = static_cast<PresetLibrary::Bank>(button - Source);
+        Results(true);
+        if (button == Reset) Reveal(plugin_.shown_place());
+    }
+    void QueryKey(int code, wchar_t letter) {
+        auto& lib = state_.library;
+        if (code == kKeyEscape) {
+            OpenList(false);
+            return;
+        }
+        if (code == kKeyReturn || code == kKeyEnter) {
+            if (!lib.count) return;
+            const int row = lib.Index(plugin_.shown_place());
+            if (row < top_row_ || row >= top_row_ + kRowsShown) {
+                Choose(lib.places[top_row_], true);
+            } else if (!lib.query.empty()) {
+                Choose(lib.places[row], true);
+            }
+            OpenList(false);
+            CommitAction();
+            return;
+        }
+        if (StepOfKey(code)) {
+            Key(code);
+            return;
+        }
+        auto& query = lib.query;
+        if (code == kKeyBack || code == kKeyDelete) {
+            if (select_query_ || code == kKeyDelete) query.clear();
+            else if (!query.empty()) query.pop_back();
+        } else if (letter >= 32 || code == kKeySpace) {
+            if (select_query_) query.clear();
+            if (query.size() < 64) query.push_back(code == kKeySpace ? L' ' : letter);
+        } else return;
+        select_query_ = false;
+        Results(true);
+    }
+    void PaintFilters() {
+        const RECT bar = FilterStrip();
+        VFill(bar, MenuPaperColour());
+        const auto& lib = state_.library;
+        face_ = V::UiCell;
+        if (picking_) {
+            VWrite(L"USER BANK    /    Select a destination. Filters are paused.", bar, FaintInkColour(), kCentred);
+            return;
+        }
+        for (int i = 0; i < EndFilters; ++i) {
+            RECT box = FilterBox(i);
+            const bool hot = hover_.spot == Spot::Browser && hover_.action == i;
+            if (i == Search) {
+                VFill(box, ListPaperColour());
+                VFrame(box, searching_ ? TempoInkColour() : hot ? BarHeldInkColour() : EdgeColour());
+                box.left += Px(9);
+                box.right -= Px(7);
+                const bool empty = lib.query.empty();
+                if (browser_error_) {
+                    VWrite(L"Cannot save favorites", box, AmberInkColour(), kLeft);
+                } else if (empty && !searching_) {
+                    VWrite(Wide ? L"Search...   Ctrl+F" : L"Search...", box, FaintInkColour(), kLeft);
+                } else {
+                    const std::wstring text = lib.query + (searching_ && !select_query_ ? L"|" : L"");
+                    if (searching_ && select_query_) VFill(box, ChosenPaperColour());
+                    const SIZE size = {graphics_.Measure(text.c_str(), face_), 0};
+                    VWrite(text.c_str(), box, InkColour(), size.cx > box.right - box.left ? DT_RIGHT | DT_VCENTER | DT_SINGLELINE : kLeft);
+                }
+                continue;
+            }
+            const bool active = i == Favorites ? lib.only_stars : i >= Type ? i - Type == lib.family : i - Source == lib.bank;
+            const wchar_t* text = i == Favorites ? (lib.only_stars ? L"\u2605" : L"\u2606") : i == Reset ? L"Reset"
+                               : i >= Type ? PresetLibrary::types[i - Type] : PresetLibrary::banks[i - Source];
+            if (active || hot || i == Favorites) VFill(box, active ? ChosenPaperColour() : hot ? UnderMousePaperColour() : ListPaperColour());
+            if (active) VFill({box.left, box.bottom - Px(2), box.right, box.bottom}, i == Favorites ? AmberInkColour() : BlueInkColour());
+            face_ = i == Favorites ? V::UiName : V::UiSmall;
+            VWrite(text, box, i == Favorites ? AmberInkColour() : active ? InkColour() : FaintInkColour(), kCentred);
+            face_ = V::UiCell;
+        }
+        face_ = V::UiSmall;
+        DeckKey(ShowShortcut(), L"Demos", true, false);
+        wchar_t count[20];
+        std::swprintf(count, 20, L"%d", lib.count);
+        RECT amount = FilterBox(EndFilters - 1);
+        amount.left = amount.right + Px(4);
+        amount.right = bar.right - Px(5);
+        VWrite(count, amount, TempoInkColour(), kCentred);
+        VFill({bar.left, bar.bottom - 1, bar.right, bar.bottom}, EdgeColour());
+    }
+
+    RECT BarTrack() const {
+        RECT track = ListBox();
+        track.left = track.right - Px(kBarWidth);
+        return track;
+    }
+    /// The bar's handle: as long against the track as the rows shown are against all rows.
+    RECT BarHandle() const {
+        const RECT track = BarTrack();
+        const int length = track.bottom - track.top;
+        if (TopLimit() == 0) return track;
+        const int handle = Within(length * kRowsShown / state_.library.count, Px(16), length);
+        const int top = track.top + (length - handle) * top_row_ / TopLimit();
+        return RECT{track.left, top, track.right, top + handle};
+    }
+    /// The grip in the window's lower right corner, in the margin.
+    RECT GripBox() const { return Box(kViewWidth - kMargin, kContentBottom, kViewWidth, kContentBottom + kMargin); }
+    /// The step of LEVEL at a point of its bar: the bar is cut into kLevelSteps equal parts.
+    int LevelStepAt(int x) const {
+        const RECT box = LevelBox();
+        const int width = static_cast<int>(box.right - box.left);
+        const int step = width > 0 ? (x - static_cast<int>(box.left)) * kLevelSteps / width : 0;
+        return Within(step, 0, kLevelSteps - 1);
+    }
+    /// The place in the list under a point of the window; -1: none, also on the scroll bar.
+    int PlaceAt(int x, int y) const {
+        const RECT list = ListBox();
+        if (!Inside(list, x, y) || Inside(BarTrack(), x, y)) {
+            return -1;
+        }
+        const int row = top_row_ + (y - static_cast<int>(list.top)) / Px(kRowHeight);
+        return row < state_.library.count ? state_.library.places[row] : -1;
+    }
+    // Node picking, Solo and parameter edits are separate actions. The same rectangles drive both renderers and input.
+    RECT PickBox(int band) const {
+        if (Vintage) {
+            const int x = 112 + band * 96;
+            return Box(x, 232, x + 87, 284);
+        }
+        const int x = 754 + band * 42;
+        return Box(x, 115, x + 39, 151);
+    }
+    RECT PageBox(int index) const {
+        if (Vintage) {
+            const int x = 668 + 86 * index;
+            return Box(x, 24, x + 76, 66);
+        }
+        const int x = 754 + index * 112;
+        return Box(x, 417, x + 110, 451);
+    }
+    RECT ConnectBox() const { return Box(524, 76, 624, 109); }
+    RECT FitBox() const { return Box(632, 76, 707, 109); }
+    static constexpr Field kFaders[] = {Field::Feedback, Field::Level, Field::Pan};
+    static constexpr bool Fader(Field field) {
+        return field == Field::Feedback || field == Field::Level || field == Field::Pan;
+    }
+    static constexpr bool Slider(Field field) {
+        return Fader(field) || field == Field::LowCut || field == Field::HighCut;
+    }
+    static constexpr Field kDetails[3][4] = {
+        {Field::LowCut, Field::HighCut, Field::On, Field::On},
+        {Field::Speed, Field::Depth, Field::Wave, Field::Sync},
+        {Field::Connect, Field::Group, Field::Input, Field::Phase}
+    };
+    RECT InspectorBox(Field field) const {
+        if (field == Field::Time || field == Field::Tap) {
+            const int x = field == Field::Time ? 754 : 924;
+            return Box(x, 164, x + 164, 234);
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (field == kFaders[i]) {
+                const int y = 240 + i * 56;
+                return Box(754, y, 1088, y + 53);
+            }
+        }
+        for (int i = 0; i < (page_ == 0 ? 2 : 4); ++i) {
+            if (field == kDetails[page_][i]) {
+                const int x = 754 + 170 * (i % 2), y = 459 + 54 * (i / 2);
+                return Box(x, y, x + 164, page_ ? y + 51 : 565);
+            }
+        }
+        return {};  // not on this page
+    }
+    RECT GraphBox() const {
+        return Modern ? Box(16, 62, 726, 498) : Box(kRightLeft, kGraphTop, kRightLeft + kRightWidth, kGraphTop + kGraphHeight);
+    }
+    RECT SoloCell(int band) const {
+        if (Vintage) {
+            return Box(992, 232, 1082, 284);
+        }
+        if (Modern) {
+            return Box(934, 76, 1000, 107);
+        }
+        RECT button = HeaderCell(band);
+        button.left = button.right - Px(Wide ? 31 : 21);
+        return button;
+    }
+    RECT SoloClearBox() const {
+        if (Vintage) {
+            return Box(21, 232, 104, 284);
+        }
+        if (Modern) {
+            return Box(394, 76, 513, 109);
+        }
+        return Box(kRightLeft + 4, kGridTop + 2, kRightLeft + kGridLabelWidth - 4, kGridTop + kHeaderHeight - 2);
+    }
+    bool SoloAvailable(int band) const {
+        return state_.seen.patch.band[band].on && !plugin_.shown_bypass();
+    }
+    RECT HeaderCell(int band) const {
+        if (Vintage) {
+            return Box(892, 232, 983, 284);
+        }
+        if (Modern) {
+            return Box(1009, 76, 1088, 107);
+        }
+        const int left = kRightLeft + kGridLabelWidth + band * kCellWidth;
+        return Box(left, kGridTop, left + kCellWidth, kGridTop + kHeaderHeight);
+    }
+    RECT RowBox(int row) const {
+        const int top = RowTop(row);
+        return Box(kRightLeft, top, kRightLeft + kRightWidth, top + kCellHeight);
+    }
+    RECT CellBox(int row, int band) const {
+        if (Vintage) {
+            return band == state_.selected_band ? PedalField(kRows[row]) : RECT{};
+        }
+        if (Modern) {
+            return band == state_.selected_band ? InspectorBox(kRows[row]) : RECT{};
+        }
+        const int left = kRightLeft + kGridLabelWidth + band * kCellWidth, top = RowTop(row);
+        return Box(left, top, left + kCellWidth, top + kCellHeight);
+    }
+    RECT WholeLabel(int index) const { return Box(kWholeLabelLefts[index], kWholeTop, kWholeCellLefts[index], kWholeTop + kWholeHeight); }
+    RECT WholeCell(int index) const {
+        if (Vintage) {
+            const int x = 104 + 152 * index;
+            return Box(x - 72, 516, x + 72, 678);
+        }
+        if (FullFooter) {
+            const int x = 16 + index * 142;
+            return Box(x, kWholeTop, x + 136, kContentBottom);
+        }
+        const int x = 16 + index * 184;
+        return Wide ? Box(x, kWholeTop, x + 176, kContentBottom)
+                    : Box(kWholeCellLefts[index], kWholeTop, kWholeCellRights[index], kContentBottom);
+    }
+    // Matrix and Modern draw the four mix controls as tracks, not dials. Keep their
+    // geometry and units in one place for painting, click-to-set and relative dragging.
+    static constexpr bool FooterFader(Field field) { return FullFooter && OfPatch(field); }
+    struct MixTrack {
+        int left, right, line;
+        float low, high;
+        float Fraction(float v) const { return WithinF((v - low) / (high - low), 0.0f, 1.0f); }
+        int Thumb(float v) const { return left + Whole(Fraction(v) * (right - left)); }
+        float At(float position, Field field) const {
+            const float value = low + WithinF(position, 0.0f, 1.0f) * (high - low);
+            return Stepped(field, value, 0);
+        }
+    };
+    static constexpr bool Mini(Field f) {
+        return Kind == UiMode::Wide ? f == Field::Time || Fader(f) : Matrix && Fader(f);
+    }
+    static constexpr bool TapTrack(Field f) { return Mini(f) || (Modern && Slider(f)); }
+    RECT FieldRect(int band, Field f) const {
+        for (int row = 0; row < kGridRows; ++row) {
+            if (kRows[row] == f) return CellBox(row, band);
+        }
+        return {};
+    }
+    MixTrack TapBar(const RECT& cell, Field f, int band) const {
+        const bool small = Mini(f);
+        const int left = cell.left + Px(small ? (Matrix ? 15 : 13) : 12);
+        const int right = small ? left + Px(34) : cell.right - Px(12);
+        const int y = small ? (cell.top + cell.bottom) / 2 : Fader(f) ? cell.top + Px(39) : cell.bottom - Px(21);
+        return {left, right, y, f == Field::Pan ? -10.f : 0.f, f == Field::Time ? Longest(band) : 10.f};
+    }
+    void SeekTap() {
+        const auto track = TapBar(FieldRect(drag_band_, drag_field_), drag_field_, drag_band_);
+        if (drag_x_ < track.left || drag_x_ > track.right || std::abs(drag_y_ - track.line) > Px(9)) return;
+        const bool time = drag_field_ == Field::Time;
+        const float fraction = time ? std::log1p(drag_start_value_) / std::log1p(track.high) : track.Fraction(drag_start_value_);
+        const int width = track.right - track.left;
+        if (std::abs(drag_x_ - track.left - Whole(fraction * width)) <= Px(Mini(drag_field_) ? 1 : 7)) return;
+        const float pos = static_cast<float>(drag_x_ - track.left) / width;
+        const float value = time ? WithinF(OnTimeGrid(std::expm1(pos * std::log1p(track.high))), ud::scale::kMinTimeMs, track.high)
+                                 : track.At(pos, drag_field_);
+        plugin_.EditInWindow(drag_band_, drag_field_, value, true, true);
+    }
+    MixTrack FooterTrack(Field field) const {
+        const RECT cell = WholeCell(static_cast<int>(field) - static_cast<int>(Field::EffectLevel));
+        const bool db = field == Field::PatchLevel;
+        const float low = db ? ud::kLevelLowestDb : field == Field::DirectPan ? -10.0f : 0.0f;
+        const float high = db ? ud::kLevelHighestDb : 10.0f;
+        return {static_cast<int>(cell.left) + Px(9), static_cast<int>(cell.right) - Px(9), Px(674), low, high};
+    }
+    // Relative gestures add ticks to the exact entered value, not to a rounded display value.
+    // Absolute seeks and the pedal's time, tap and dB grids retain their own quantisation.
+    static float RelativeStep(Field field, float start, int ticks, float longest = 5890.f) {
+        if (!ticks) return start;
+        if (field == Field::Time || field == Field::Tap || field == Field::PatchLevel) {
+            return Stepped(field, start, ticks, longest);
+        }
+        const bool pan = field == Field::Pan || field == Field::DirectPan;
+        const float scaled = start * 10.f;
+        if (std::fabs(scaled - Whole(scaled)) < 0.00001f) return Stepped(field, start, ticks);
+        const float next = WithinF(start + ticks / 10.f, pan ? -10.f : 0.f, 10.f);
+        if ((field == Field::LowCut || field == Field::HighCut) && next < 0.1f) return 0.f;
+        return next;
+    }
+    float DraggedMix(float movement) const {
+        const auto track = FooterTrack(drag_field_);
+        const float travel = static_cast<float>(track.right - track.left);
+        const float units = drag_field_ == Field::PatchLevel ? ud::kLevelStepDb : 0.1f;
+        const float steps = (track.high - track.low) / units;
+        const int ticks = Whole(movement * steps / travel);
+        return RelativeStep(drag_field_, drag_start_value_, ticks);
+    }
+    RECT TempoLabel() const { return Box(kTempoLeft, kWholeTop, kTempoCellLeft, kWholeTop + kWholeHeight); }
+    RECT TempoCell() const { return Vintage ? Box(626, 98, 783, 159) : FullFooter ? Box(584, 596, 706, 684) : Wide ? Box(752,640,936,684) : Box(kTempoCellLeft, kWholeTop, kTempoCellRight, kWholeTop + kWholeHeight); }
+    RECT SyncButton() const { return Vintage ? Box(639, 162, 771, 193) : FullFooter ? Box(712, 596, 816, 684) : Wide ? Box(944,640,1104,684) : Box(kSyncLeft, kWholeTop, kRightLeft + kRightWidth, kWholeTop + kWholeHeight); }
+    /// The notes' list, over the graph; entry 0 is "a number", 1 .. 78 the notes, a column after another.
+    RECT NotesBox() const { return Box(kRightLeft, kGraphTop, kRightLeft + kRightWidth, kGraphTop + kGraphHeight); }
+    RECT NoteEntry(int index) const {
+        constexpr int rows = Wide ? 10 : kNoteRows;
+        constexpr int pitch = Wide ? 135 : kNoteWidth;
+        constexpr int height = Wide ? 18 : kNoteHeight;
+        static_assert(!Wide || (kNoteCount / rows + 1) * pitch + 4 <= kRightWidth, "all note columns fit");
+        static_assert(kNotesHead + rows * height <= kGraphHeight, "last note row fits");
+        const int left = kRightLeft + 4 + (index / rows) * pitch;
+        const int top = kGraphTop + kNotesHead + (index % rows) * height;
+        return Box(left, top, left + pitch - 4, top + height);
+    }
+    /// The controls' panel, under their button at the right, and the cross in its head that closes it.
+    static constexpr int kDeckWidth = Wide ? 652 : 588;
+    static constexpr int kDeckLeft = kControlsRight - kDeckWidth;
+    RECT Deck(int x, int y, int w, int h) const {
+        return Box(kDeckLeft + x, kPanelTop + y, kDeckLeft + x + w, kPanelTop + y + h);
+    }
+    RECT PanelBox() const {
+        return routing_ ? Box(kPanelLeft, kPanelTop, kControlsRight, kPanelBottom) : Deck(0, 0, kDeckWidth, 340);
+    }
+    RECT PageTab(int i) const {
+        const int stride = Wide ? 97 : 91;
+        return Deck(12 + i * stride, 6, stride - 3, 26);
+    }
+    RECT PatternKey(int i) const {
+        if (i < 6) return Deck(12 + i % 3 * 128, 48 + 35 * (i / 3), 122, 30);
+        if (i < 12) return Deck(kDeckWidth - 186 + (i % 3) * 59, 48 + (i < 9 ? 0 : 35), 54, 30);
+        return Deck(kDeckWidth - 120, 301, 108, 28);
+    }
+    void PatternPreview(ud::Patch& patch, Tempo& tempo) const {
+        const int place = plugin_.shown_place();
+        patch = plugin_.patch_view(place);
+        tempo = plugin_.tempo_view(place);
+        plugin_.BuildPattern(patch, tempo, pattern_, size_, width_, plugin_.ShownBpm(place));
+    }
+    RECT RouteSwitch() const {
+        return routing_ ? Box(kPanelLeft + 4, kControlsTop, kControlsRight - 27, kControlsTop + kControlsHeadHeight)
+                        : Deck(kDeckWidth - 115, 6, 80, 26);
+    }
+    RECT MacroAction(int index) const { return Deck(kDeckWidth - 204 + 98 * index, 44, 90, 25); }
+    RECT MacroCard(int i) const {
+        const int w = (kDeckWidth - 16) / 4;
+        return Deck(12 + w * (i % 4), 79 + 115 * (i / 4), w - 8, 107);
+    }
+    /// Expression in the head of the Macros page, where the host controls' caption was: its name, its bar, its value.
+    RECT ExpressionStrip() const { return Deck(16, 44, kDeckWidth - 232, 25); }
+    RECT ExpressionBar() const { return Deck(232, 44, kDeckWidth - 494, 25); }
+    RECT ExpressionValue() const { return Deck(kDeckWidth - 258, 44, 42, 25); }
+    /// The EXP mark at a macro card's top right: Expression moves that macro.
+    RECT ExpressionTag(int i) const {
+        const RECT card = MacroCard(i);
+        return RECT{card.right - Px(47), card.top + Px(5), card.right - Px(11), card.top + Px(21)};
+    }
+    RECT MacroNumber(int i) const {
+        RECT box = MacroCard(i);
+        box.top = box.bottom - Px(31);
+        box.bottom -= Px(4);
+        box.left += Px(14);
+        box.right -= Px(14);
+        return box;
+    }
+    RECT PanelClose() const {
+        return Box(kControlsRight - kPanelPadding - 16, kControlsTop + 1, kControlsRight - kPanelPadding, kControlsTop + kControlsHeadHeight - 1);
+    }
+    /// The parts of a control's row in the panel: its number, what it is assigned to, its two ends, its bar.
+    RECT ControlPart(int control, int part) const {
+        static const int compact[6] = {0, 24, 112, 148, 184, kControlRowWidth};
+        static const int full[6] = {0, 32, 166, 216, 266, kControlRowWidth};
+        const int* kEdges = Wide ? full : compact;
+        const int left = kPanelLeft + kPanelPadding, top = kControlsTop + kControlsHeadHeight + control * kControlRowHeight;
+        return Box(left + kEdges[part], top, left + kEdges[part + 1] - (part == 4 ? 0 : 2), top + kControlRowHeight - 3);
+    }
+
+    /// The graph's frame for what it shows: its top stands for the latest band in the graph, 700 ms at the least; held
+    /// while a band is dragged, so that nothing moves under the mouse but the band.
+    GraphFrame FitGraph() const {
+        if (drag_ == Drag::Node) {
+            return held_frame_;
+        }
+        const RECT box = GraphBox();
+        GraphFrame frame;
+        frame.left = box.left + Px(Modern ? 82 : Wide ? 72 : 52);
+        frame.right = box.right - Px(Modern ? 38 : Wide ? 318 : 52);
+        frame.top = box.top + Px(Modern ? 92 : 34);
+        frame.bottom = box.bottom - Px(Modern ? 60 : Wide ? 36 : 32);
+        const GraphNodes nodes = Place(state_.seen, frame);
+        double latest = 0.0;
+        for (int band = 0; band < ud::kBands; ++band) {
+            latest = !nodes.tray[band] && nodes.arrival_ms[band] > latest ? nodes.arrival_ms[band] : latest;
+        }
+        frame.longest_ms = std::fmax(Modern && fit_short_ ? 1.0 : 700.0, latest * (Modern ? 1.4 : 1.15));
+        return frame;
+    }
+
+    /// The radius circles keep apart by: the circle, and in Compact the ring of the picked tap around it (its circles are
+    /// small - without the ring it would cover the neighbour's number).
+    double NodeRadius() const { return Modern ? 15.0 * host_.Scale() : Wide ? 12.0 * host_.Scale() : static_cast<double>(Px(9) + Px(2)); }
+    /// The bands where they are drawn: where Place puts them, on their true pan and time. Two that would cover each
+    /// other move apart along the way they really differ until they share only a small sector; taps on one point
+    /// form a stack (graph::Spread). Those of the tray wait in a row at the bottom left.
+    GraphNodes Nodes(const GraphFrame& frame) const {
+        GraphNodes nodes = Place(state_.seen, frame);
+        const RECT box = GraphBox();
+        bool use[ud::kBands] = {};
+        for (int band = 0; band < ud::kBands; ++band) {
+            use[band] = !nodes.tray[band];
+            nodes.tx[band] = nodes.x[band];
+            nodes.ty[band] = nodes.y[band];
+        }
+        graph::Spread(ud::kBands, nodes.x, nodes.y, use, drag_ == Drag::Node ? drag_band_ : -1, NodeRadius(),
+                      1.5 * host_.Scale(), nodes.stack, nodes.stack_size);
+        for (int band = 0; band < ud::kBands; ++band) {
+            nodes.home[band] = nodes.stack[band];
+        }
+        int count = 0;
+        for (int band = 0; band < ud::kBands; ++band) {
+            if (nodes.tray[band]) {
+                nodes.x[band] = box.left + Px(Modern ? 60 : 46) + count * Px(Modern ? 38 : Wide ? 32 : 24);
+                nodes.y[band] = box.bottom - Px(Modern ? 23 : Wide ? 17 : 13);
+                ++count;
+            }
+        }
+        return nodes;
+    }
+
+    // ---- a hovered group opens ----------------------------------------------------------------------------------------
+    // Circles that touch (a stack, or taps a small sector apart) are hard to pick one by one. The mouse resting on such a
+    // group for kBloomWaitMs opens it (graph::Bloom): each tap a circle of its own, a dotted line back to its true point.
+    // It stays open while the mouse is over the plate it is drawn on, and closes when the mouse leaves; a click picks, a
+    // double click switches on and off, a drag moves the tap's true point (the group closes for it).
+    static constexpr std::uint64_t kBloomWaitMs = 150;
+    static constexpr double kBloomMs = 160.0;
+
+    /// How far a circle reaches (device pixels): a tap, or a stack's larger circle.
+    double ReachOf(const GraphNodes& nodes, int band) const { return NodeRadius() * graph::StackRadius(1.0, StackCount(nodes, band)); }
+    /// The taps whose circles touch the one of `band`, directly or through others, a bit each - itself included.
+    unsigned GroupOf(const GraphNodes& nodes, int band) const {
+        if (band < 0 || nodes.tray[band]) {
+            return 0;
+        }
+        unsigned group = 1u << band;
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (int i = 0; i < ud::kBands; ++i) {
+                if (nodes.tray[i] || (group >> i & 1u) == 0) {
+                    continue;
+                }
+                for (int j = 0; j < ud::kBands; ++j) {
+                    if (nodes.tray[j] || (group >> j & 1u) != 0) {
+                        continue;
+                    }
+                    if (std::hypot(nodes.x[j] - nodes.x[i], nodes.y[j] - nodes.y[i]) < ReachOf(nodes, i) + ReachOf(nodes, j) - 0.5) {
+                        group |= 1u << j;
+                        grew = true;
+                    }
+                }
+            }
+        }
+        return group;
+    }
+    /// The group of touching circles under (x, y) - none for a circle alone.
+    unsigned GroupAt(const GraphNodes& nodes, int x, int y) const {
+        for (int band = 0; band < ud::kBands; ++band) {
+            if (nodes.tray[band]) {
+                continue;
+            }
+            const double reach = ReachOf(nodes, band) + 2.0 * host_.Scale();
+            if (std::hypot(x - nodes.x[band], y - nodes.y[band]) <= reach) {
+                const unsigned group = GroupOf(nodes, band);
+                return (group & (group - 1)) != 0 ? group : 0;
+            }
+        }
+        return 0;
+    }
+    /// The group `members` wholly open (graph::Bloom) from where Nodes puts it; false when they are not that group now.
+    bool OpenLayout(const GraphFrame& frame, const GraphNodes& nodes, unsigned members, double* ox, double* oy) const {
+        int first = -1;
+        bool member[ud::kBands] = {};
+        for (int band = 0; band < ud::kBands; ++band) {
+            member[band] = (members >> band & 1u) != 0;
+            first = first < 0 && member[band] ? band : first;
+            ox[band] = nodes.x[band];
+            oy[band] = nodes.y[band];
+        }
+        if (first < 0 || GroupOf(nodes, first) != members) {
+            return false;
+        }
+        graph::Bloom(ud::kBands, ox, oy, nodes.tx, nodes.ty, member, NodeRadius(), 8.0 * host_.Scale(), 1.5 * host_.Scale(), frame.top);
+        return true;
+    }
+    /// Where the bands are drawn: Nodes, with the hovered group as far open as it is.
+    GraphNodes DrawnNodes(const GraphFrame& frame) const {
+        GraphNodes nodes = Nodes(frame);
+        double ox[ud::kBands] = {}, oy[ud::kBands] = {};
+        if (bloom_open_ <= 0.0 || bloom_group_ == 0 || !OpenLayout(frame, nodes, bloom_group_, ox, oy)) {
+            return nodes;
+        }
+        const double t = 1.0 - (1.0 - bloom_open_) * (1.0 - bloom_open_) * (1.0 - bloom_open_);     // eased out
+        for (int band = 0; band < ud::kBands; ++band) {
+            if ((bloom_group_ >> band & 1u) == 0) {
+                continue;
+            }
+            nodes.x[band] += (ox[band] - nodes.x[band]) * t;
+            nodes.y[band] += (oy[band] - nodes.y[band]) * t;
+            nodes.stack[band] = -1;
+            nodes.stack_size[band] = 1;
+            nodes.bloom[band] = t;
+        }
+        return nodes;
+    }
+    /// The plate an open group lies on: its circles closed and open, and a margin. The mouse over it keeps it open.
+    RECT BloomZone(const GraphFrame& frame) const {
+        const GraphNodes nodes = Nodes(frame);
+        double ox[ud::kBands] = {}, oy[ud::kBands] = {};
+        if (bloom_group_ == 0 || !OpenLayout(frame, nodes, bloom_group_, ox, oy)) {
+            return RECT{0, 0, 0, 0};
+        }
+        double left = 1e9, top = 1e9, right = -1e9, bottom = -1e9;
+        for (int band = 0; band < ud::kBands; ++band) {
+            if ((bloom_group_ >> band & 1u) == 0) {
+                continue;
+            }
+            const double xs[2] = {ox[band], nodes.x[band]}, ys[2] = {oy[band], nodes.y[band]};
+            for (int k = 0; k < 2; ++k) {
+                left = std::fmin(left, xs[k]);
+                right = std::fmax(right, xs[k]);
+                top = std::fmin(top, ys[k]);
+                bottom = std::fmax(bottom, ys[k]);
+            }
+        }
+        const double margin = NodeRadius() + 10.0 * host_.Scale();
+        return RECT{static_cast<LONG>(left - margin), static_cast<LONG>(top - margin), static_cast<LONG>(right + margin), static_cast<LONG>(bottom + margin)};
+    }
+    /// The mouse moved over the map with nothing held: an open group stays open over its plate; a group under the
+    /// mouse becomes the one to open once it has rested there (StepBloom).
+    void TrackBloom(int x, int y) {
+        const GraphFrame frame = FitGraph();
+        if (bloom_group_ != 0 && (bloom_want_ || bloom_open_ > 0.0)) {
+            if (Inside(BloomZone(frame), x, y)) {
+                bloom_want_ = true;
+                bloom_candidate_ = 0;
+                return;
+            }
+            bloom_want_ = false;
+        }
+        const unsigned group = Inside(GraphBox(), x, y) ? GroupAt(Nodes(frame), x, y) : 0u;
+        if (group != bloom_candidate_) {
+            bloom_candidate_ = group;
+            bloom_candidate_since_ = NowMs();
+        }
+    }
+    /// Closed at once: a drag begins, the mouse has left the window, another patch shows.
+    void CloseBloom() {
+        if (bloom_open_ > 0.0) {
+            Redraw();
+        }
+        bloom_group_ = 0;
+        bloom_candidate_ = 0;
+        bloom_want_ = false;
+        bloom_open_ = 0.0;
+    }
+    /// The timer's step: a group rested on long enough opens; an open one follows the mouse in or out.
+    void StepBloom() {
+        const std::uint64_t now = NowMs();
+        const double elapsed = bloom_stepped_at_ ? static_cast<double>(now - bloom_stepped_at_) : 0.0;
+        bloom_stepped_at_ = now;
+        if (drag_ != Drag::None || list_open_ || menu_.open || notes_open_ || Numeric()) {
+            bloom_want_ = false;
+            bloom_candidate_ = 0;
+        }
+        if (bloom_candidate_ != 0 && !bloom_want_ && now - bloom_candidate_since_ >= kBloomWaitMs) {
+            if (bloom_group_ != bloom_candidate_ && bloom_open_ <= 0.0) {
+                bloom_group_ = bloom_candidate_;
+            }
+            if (bloom_group_ == bloom_candidate_) {
+                bloom_want_ = true;
+                bloom_candidate_ = 0;
+            }
+        }
+        const double target = bloom_want_ ? 1.0 : 0.0;
+        if (bloom_open_ != target) {
+            const double step = std::fmin(elapsed > 0.0 ? elapsed : kTimerMs, 2.0 * kTimerMs) / kBloomMs;
+            bloom_open_ = target > bloom_open_ ? std::fmin(target, bloom_open_ + step) : std::fmax(target, bloom_open_ - step);
+            RefreshHover();                         // the circles moved under a mouse that stood still
+            Redraw();
+        }
+        if (bloom_open_ <= 0.0 && !bloom_want_) {
+            bloom_group_ = 0;
+        }
+    }
+    /// What is under the mouse, again, when what is drawn moved under it: a tip that belonged to the closed stack goes.
+    void RefreshHover() {
+        Hit hit = HitAt(mouse_x_, mouse_y_);
+        if (list_open_ && !OfList(hit.spot)) {
+            hit = Hit{};
+        }
+        const int node = hit.spot == Spot::Node ? hit.band : -1;
+        if (node != under_node_ || hit.spot != hover_.spot || hit.band != hover_.band) {
+            under_node_ = node;
+            hover_ = hit;
+            HideTip();
+            ArmTip();
+        }
+    }
+    /// An open group's plate - under the lines - and its marks: from each tap's true point, a small ring, a dotted line
+    /// to its circle - over the lines, under the circles.
+    void PaintBloomPlate(const GraphFrame& frame) {
+        if (bloom_open_ <= 0.0 || bloom_group_ == 0) {
+            return;
+        }
+        auto& g = graphics_;
+        const RECT zone = BloomZone(frame);
+        const float shown = static_cast<float>(bloom_open_);
+        g.Opacity(0.05f * shown);
+        g.Block(zone, Colours().bright, 18);
+        g.Opacity(0.18f * shown);
+        g.Frame(zone, Colours().bright, 1, 18);
+        g.Opacity(1.0f);
+    }
+    void PaintBloomMarks(const GraphNodes& nodes) {
+        auto& g = graphics_;
+        for (int band = 0; band < ud::kBands; ++band) {
+            if (nodes.bloom[band] <= 0.0) {
+                continue;
+            }
+            g.Opacity(static_cast<float>(0.8 * nodes.bloom[band]));
+            // Dots of their own, every 4 pixels: Direct2D's dotted lines have flat ends and show nothing.
+            const double dx = nodes.x[band] - nodes.tx[band], dy = nodes.y[band] - nodes.ty[band];
+            const double length = std::hypot(dx, dy), step = 4.0 * host_.Scale();
+            for (double along = 7.0 * host_.Scale(); along < length; along += step) {
+                g.Disc(nodes.tx[band] + dx * along / length, nodes.ty[band] + dy * along / length, 0.85f, Colours().bright);
+            }
+            g.Disc(nodes.tx[band], nodes.ty[band], 4.5f, Colours().bright, 1.4f);
+            g.Disc(nodes.tx[band], nodes.ty[band], 1.6f, Colours().bright);
+        }
+        g.Opacity(1.0f);
+    }
+
+    /// The box of IN in the graph.
+    RECT InBox(const GraphFrame& frame) const {
+        const int x = static_cast<int>(frame.in_x() + 0.5), y = static_cast<int>(frame.in_y() + 0.5);
+        if (Modern) {
+            return RECT{x - Px(23), y + Px(22), x + Px(23), y + Px(49)};
+        }
+        if (Wide) {
+            return RECT{x - Px(22), y + Px(7), x + Px(22), y + Px(30)};
+        }
+        return RECT{x - Px(20), y + Px(4), x + Px(20), y + Px(22)};
+    }
+
+    /// The band whose circle is at a point of the graph, or -1 - the last drawn on top first.
+    /// The tap a stack shows on top: the selected tap if it is in the stack, else the stack's lowest tap.
+    int StackTop(const GraphNodes& nodes, int band) const {
+        const int root = nodes.stack[band];
+        if (root < 0) {
+            return band;
+        }
+        return nodes.stack[state_.selected_band] == root ? state_.selected_band : root;
+    }
+    /// Drawn as itself: a tap alone, or the top of its stack.
+    bool DrawnAlone(const GraphNodes& nodes, int band) const { return StackTop(nodes, band) == band; }
+    /// How many taps share the point of `band`.
+    int StackCount(const GraphNodes& nodes, int band) const { return nodes.stack[band] < 0 ? 1 : nodes.stack_size[nodes.stack[band]]; }
+    /// The numbers of the taps on the point of `band`: "5", or "5·6".
+    void StackLabel(const GraphNodes& nodes, int band, wchar_t* text, int room) const {
+        int at = 0;
+        for (int i = 0; i < ud::kBands && at + 3 < room; ++i) {
+            if (i == band || (nodes.stack[band] >= 0 && nodes.stack[i] == nodes.stack[band])) {
+                if (at) {
+                    text[at++] = L'\u00b7';
+                }
+                text[at++] = static_cast<wchar_t>(L'1' + i);
+            }
+        }
+        text[at] = 0;
+    }
+    /// The bend of the line into `band`: lines from one source into one stack would lie on each other, so each bows a
+    /// little to its own side - a fan of arcs symmetric about the straight way. 0 for every other line.
+    double LinkBend(const GraphNodes& nodes, int band) const {
+        const int root = nodes.home[band];
+        if (root < 0) {
+            return 0.0;
+        }
+        int count = 0, rank = 0;
+        for (int i = 0; i < ud::kBands; ++i) {
+            if (nodes.home[i] == root && nodes.parent[i] == nodes.parent[band]) {
+                rank += i < band ? 1 : 0;
+                ++count;
+            }
+        }
+        const double spacing = (Modern ? 10.0 : Wide ? 8.0 : 6.0) * host_.Scale();
+        return count < 2 ? 0.0 : (rank - (count - 1) / 2.0) * spacing * (1.0 - nodes.bloom[band]);
+    }
+
+    /// The tap whose circle is at (x, y). Circles may overlap by a small sector: the selected tap, drawn on top,
+    /// takes a click wherever it shows; elsewhere the nearest circle. A stack answers with the tap on its top.
+    int NodeAt(int x, int y) const {
+        const GraphNodes nodes = DrawnNodes(FitGraph());
+        const double reach = Px(Modern ? 19 : Wide ? 15 : 12);
+        const auto distance2 = [&](int band) {
+            const double dx = x - nodes.x[band], dy = y - nodes.y[band];
+            return dx * dx + dy * dy;
+        };
+        const int selected = state_.selected_band;
+        const double drawn = NodeRadius() * graph::StackRadius(1.0, StackCount(nodes, selected));
+        if (!nodes.tray[selected] && distance2(selected) <= drawn * drawn) {
+            return selected;
+        }
+        int best = -1;
+        double best_d2 = 0.0;
+        for (int band = 0; band < ud::kBands; ++band) {
+            const double limit = reach * graph::StackRadius(1.0, StackCount(nodes, band));
+            const double d2 = distance2(band);
+            if (d2 <= limit * limit && (best < 0 || d2 < best_d2)) {
+                best = band;
+                best_d2 = d2;
+            }
+        }
+        return best < 0 ? -1 : StackTop(nodes, best);
+    }
+
+    static bool OfList(Spot spot) { return spot == Spot::List || spot == Spot::ListBar || spot == Spot::ListAction || spot == Spot::Browser || spot == Spot::Star; }
+
+    /// The wordmark in the top left corner: the logo's bars, ARCANE HARMONICS and Atavachron (Vintage: and DELAY).
+    RECT LogoBox() const { return Vintage ? Box(34, 8, 336, 68) : Box(14, 6, 149, 54); }
+
+    Hit HitAt(int x, int y) const {
+        Hit hit;
+        if (about_open_) {                          // the About card covers the whole window until it closes
+            return hit;
+        }
+        if (menu_.open && Inside(menu_.box, x, y)) {
+            hit.spot = Spot::Menu;
+            return hit;
+        }
+        if (notes_open_ && Inside(NotesBox(), x, y)) {
+            hit.spot = Spot::Notes;
+            for (int index = 0; index <= kNoteCount; ++index) {
+                if (Inside(NoteEntry(index), x, y)) {
+                    hit.spot = Spot::Note;
+                    hit.note = index;
+                }
+            }
+            return hit;
+        }
+        if (list_open_ && Inside(ActionsBox(), x, y)) {
+            hit.spot = Spot::ListAction;
+            for (int action = 0; action < kActionCount; ++action) {
+                hit.action = Inside(ActionBox(action), x, y) ? action : hit.action;
+            }
+            return hit;
+        }
+        if (list_open_ && Inside(FilterStrip(), x, y)) {
+            hit.spot = Spot::Browser;
+            for (int i = 0; i < EndFilters; ++i) {
+                if (Inside(FilterBox(i), x, y)) hit.action = i;
+            }
+            if (!picking_ && Inside(ShowShortcut(), x, y)) hit.action = EndFilters;
+            return hit;
+        }
+        if (list_open_ && Inside(ListBox(), x, y)) {
+            hit.spot = TopLimit() && Inside(BarTrack(), x, y) ? Spot::ListBar : Spot::List;
+            hit.place = PlaceAt(x, y);
+            if (CanStar(hit.place) && x >= BarTrack().left - Px(Wide ? 34 : 26)) hit.spot = Spot::Star;
+            return hit;
+        }
+        if (panel_open_ && Inside(PanelBox(), x, y)) {      // all of the panel is the panel's: nothing under it is reached
+            hit.spot = Inside(PanelClose(), x, y) ? Spot::PanelClose : Spot::Panel;
+            if (Inside(RouteSwitch(), x, y)) hit.spot = Spot::Routing;
+            if (hit.spot != Spot::Panel) return hit;
+            if (!routing_) {
+                for (int i = 0; i < 5; ++i) {
+                    if (Inside(PageTab(i), x, y)) {
+                        hit.spot = Spot::DeckPage;
+                        hit.action = i;
+                        return hit;
+                    }
+                }
+                if (deck_ == 4) {
+                    for (int i = 0; i < kShowCount; ++i) {
+                        if (Inside(ShowKey(i), x, y)) {
+                            hit.spot = Spot::Demo;
+                            hit.action = i;
+                            return hit;
+                        }
+                    }
+                    if (plugin_.Scene(plugin_.shown_place()) && Inside(ShowMorph(), x, y)) {
+                        hit.spot = Spot::DeckPage;
+                        hit.action = 3;
+                    }
+                    return hit;
+                }
+                if (deck_ == 3) {
+                    for (int i = 0; i < 14; ++i) {
+                        if (!Inside(MorphKey(i), x, y)) continue;
+                        hit.spot = Spot::Morph;
+                        hit.action = i;
+                        break;
+                    }
+                    return hit;
+                }
+                if (deck_ == 2) {
+                    for (int i = 0; i < 96; ++i) {
+                        if (!Inside(VariationKey(i), x, y)) continue;
+                        hit.spot = Spot::Variation;
+                        hit.action = i;
+                        break;
+                    }
+                    return hit;
+                }
+                if (deck_ == 1) {
+                    for (int i = 0; i < 13; ++i) {
+                        if (!Inside(PatternKey(i), x, y)) continue;
+                        hit.spot = Spot::Pattern;
+                        hit.action = i;
+                    }
+                    return hit;
+                }
+                if (Inside(MacroAction(0), x, y)) hit.spot = Spot::MapMacro;
+                if (Inside(MacroAction(1), x, y)) hit.spot = Spot::CenterMacro;
+                if (Inside(ExpressionStrip(), x, y)) hit.spot = Spot::Expression;
+                const bool own_recipe = plugin_.expression_plan(plugin_.shown_place()).recipe != nullptr;
+                for (int i = 0; i < kControls; ++i) {
+                    if (!Inside(MacroCard(i), x, y)) continue;
+                    hit.control = i;
+                    hit.spot = plugin_.assignment(i).target == ud::ControlTarget::Off ? Spot::MapMacro : Spot::ControlBar;
+                    if (!own_recipe && Inside(ExpressionTag(i), x, y)) hit.spot = Spot::ExpressionTag;
+                }
+                return hit;
+            }
+            const Spot parts[5] = {Spot::ControlName, Spot::ControlName, Spot::ControlLeast, Spot::ControlMost, Spot::ControlBar};
+            for (int control = 0; control < kControls; ++control) {
+                for (int part = 0; part < 5; ++part) {
+                    if (Inside(ControlPart(control, part), x, y)) {
+                        hit.spot = parts[part];
+                        hit.control = control;
+                        return hit;
+                    }
+                }
+            }
+            return hit;
+        }
+        if (Inside(GripBox(), x, y)) {
+            hit.spot = Spot::Grip;
+            return hit;
+        }
+        if (Wide && Inside(LogoBox(), x, y)) {
+            hit.spot = Spot::About;
+            return hit;
+        }
+        for (int i = Wide ? SideA : Tools; i <= (Wide ? LockMenu : Tools); ++i) {
+            if (Inside(ToolBox(i), x, y)) {
+                hit.spot = Spot::Toolbar;
+                hit.action = i;
+                return hit;
+            }
+        }
+        const struct {
+            RECT box;
+            Spot spot;
+        } top[6] = {{PreviousBox(), Spot::Previous}, {NextBox(), Spot::Next}, {NameBox(), Spot::Name}, {LevelBox(), Spot::Level},
+                    {ControlsButton(), Spot::ControlsButton}, {ViewButton(), Spot::ViewButton}};
+        for (const auto& part : top) {
+            if (Inside(part.box, x, y)) {
+                hit.spot = part.spot;
+                return hit;
+            }
+        }
+        if constexpr (Vintage) {
+            if (Inside(FootBox(false), x, y) || Inside(FootBox(true), x, y)) {
+                hit.spot = Inside(FootBox(true), x, y) ? Spot::Active : Spot::TapTempo;
+                return hit;
+            }
+        }
+        if constexpr (SingleTap) {
+            if (Modern && Inside(ConnectBox(), x, y)) {
+                hit.spot = Spot::Wire;
+                return hit;
+            }
+            if (Modern && Inside(FitBox(), x, y)) {
+                hit.spot = Spot::Fit;
+                return hit;
+            }
+            for (int i = 0; i < (Vintage ? 2 : 3); ++i) {
+                if (Inside(PageBox(i), x, y)) {
+                    hit.spot = Spot::Page;
+                    hit.action = i;
+                    return hit;
+                }
+            }
+            for (int i = 0; i < ud::kBands; ++i) {
+                if (Inside(PickBox(i), x, y)) {
+                    hit.spot = Spot::Pick;
+                    hit.band = i;
+                    return hit;
+                }
+            }
+        }
+        if (plugin_.solo() && Inside(SoloClearBox(), x, y)) {
+            hit.spot = Spot::ClearSolo;
+            return hit;
+        }
+        if (!Matrix && !Vintage && Inside(GraphBox(), x, y)) {
+            hit.band = NodeAt(x, y);
+            hit.spot = hit.band >= 0 ? Spot::Node : (Inside(InBox(FitGraph()), x, y) ? Spot::In : Spot::Graph);
+            hit.band = hit.band >= 0 ? hit.band : 0;
+            return hit;
+        }
+        const int first = SingleTap ? state_.selected_band : 0;
+        const int stop = SingleTap ? first + 1 : ud::kBands;
+        for (int band = first; band < stop; ++band) {
+            if (Inside(HeaderCell(band), x, y) || (SingleTap && Inside(SoloCell(band), x, y))) {
+                hit.spot = Inside(SoloCell(band), x, y) ? Spot::Solo : Spot::Header;
+                hit.band = band;
+                return hit;
+            }
+            for (int row = 0; row < kGridRows; ++row) {
+                if (Inside(CellBox(row, band), x, y)) {
+                    hit.spot = Spot::Cell;
+                    hit.band = band;
+                    hit.field = kRows[row];
+                    return hit;
+                }
+            }
+        }
+        for (int index = 0; index < kWholeFieldCount; ++index) {
+            if (Inside(WholeCell(index), x, y)) {
+                hit.spot = Spot::Whole;
+                hit.field = kWholeFields[index];
+                return hit;
+            }
+        }
+        if (Inside(TempoCell(), x, y)) {
+            hit.spot = Spot::Tempo;
+        } else if (Inside(SyncButton(), x, y)) {
+            hit.spot = Spot::Sync;
+        }
+        return hit;
+    }
+
+    void MakeFonts() {
+        graphics_.Compact(!Wide);                   // Compact's smaller UI type; all text is set by the canvas
+    }
+
+    void DropFonts() {}
+
+    // ---- the list ---------------------------------------------------------------------------------------------------------
+    void ScrollTo(int top_row) {
+        const int row = Within(top_row, 0, TopLimit());
+        if (row != top_row_) {
+            top_row_ = row;
+            Redraw();
+        }
+    }
+
+    /// The list moves just far enough for a place to be seen.
+    void Reveal(int place) {
+        if (!list_open_) return;
+        place = state_.library.Index(place);
+        if (place < 0) return;
+        if (place < top_row_) {
+            ScrollTo(place);
+        } else if (place >= top_row_ + kRowsShown) {
+            ScrollTo(place - kRowsShown + 1);
+        }
+    }
+
+    // A deliberate row selection can reload the current patch. Arrow keys clamped at
+    // the first/last row must never discard a draft merely because they cannot move.
+    void Choose(int place, bool explicit_pick = false) {
+        const int chosen = Within(place, 0, kPlaces - 1);
+        if (explicit_pick || chosen != plugin_.shown_place()) {
+            plugin_.LoadPresetInWindow(chosen);
+        }
+        Reveal(chosen);
+        Tick();
+    }
+
+    /// The list dropped down under the name - the patch chosen in its middle, as far as the list's ends allow -, or
+    /// closed again.
+    void OpenList(bool open) {
+        HideTip();
+        picking_ = false;
+        if (open == list_open_) {
+            return;
+        }
+        if (!open) SearchFocus(false);
+        list_open_ = open;
+        if (open) {
+            if (plugin_.RefreshBank()) {
+                Look();
+            }
+            browser_error_ = !state_.library.Load(PresetLibrary::PathFor(plugin_));
+            Results(true);
+            top_row_ = Within(state_.library.Index(plugin_.shown_place()) - kRowsShown / 2 + 1, 0, TopLimit());
+            wheel_kept_ = 0;
+        }
+        under_mouse_ = -1;
+        hover_ = Hit{};
+        Redraw();
+    }
+
+    /// Return: the list closes, if it is open and no menu is over it - what it marks is chosen already.
+    bool CloseList() {
+        if (!list_open_ || menu_.open) {
+            return false;
+        }
+        OpenList(false);
+        return true;
+    }
+
+    void ShowPanel(bool open) {
+        if (!open) StopSweep();
+        HideTip();
+        if (open != panel_open_) {
+            panel_open_ = open;
+            hover_ = Hit{};
+            Redraw();
+        }
+    }
+
+    /// Escape: a name being typed is left as it was; else the first that is open of a menu, the list and the controls'
+    /// panel is closed. False: none was open.
+    bool Dismiss() {
+        HideTip();
+        if (about_open_) {
+            about_open_ = false;
+            Redraw();
+        } else if (naming_) {
+            EndNaming(false);
+        } else if (menu_.open) {
+            CloseMenu();
+        } else if (notes_open_) {
+            CloseNotes();
+        } else if (list_open_) {
+            OpenList(false);
+        } else if (panel_open_) {
+            ShowPanel(false);
+        } else if (Modern && wiring_) {
+            wiring_ = false;
+            Redraw();
+        } else if (plugin_.solo()) {
+            plugin_.ClearSolo();
+            Redraw();
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    // ---- the user's patches: saved, named, emptied ------------------------------------------------------------------------
+
+    /// Which of the list's buttons can be pressed for the patch shown.
+    bool ActionEnabled(int action) const {
+        const int place = plugin_.shown_place();
+        switch (static_cast<ListDo>(action)) {
+            case ListDo::Save:
+            case ListDo::SaveAs: return true;
+            case ListDo::Rename:
+            case ListDo::Clear:  return plugin_.user_used(place);
+            case ListDo::Revert: return plugin_.edited(place);
+        }
+        return false;
+    }
+
+    /// Save: a user patch into its own slot. A factory patch or an empty slot has none: then Save as.
+    void SaveShown() {
+        const int place = plugin_.shown_place();
+        if (plugin_.Scene(place) || !plugin_.user_used(place)) {
+            BeginSaveAs();
+            return;
+        }
+        if (!plugin_.SaveInWindow(place, place, plugin_.UserName(place))) {
+            CannotWrite();
+        }
+        OpenList(false);
+        Look();
+    }
+
+    /// Save as: the list shows the user's slots, from a little above the first empty one; the slot clicked is named next.
+    void BeginSaveAs() {
+        const int from = plugin_.shown_place();
+        OpenList(true);
+        SearchFocus(false);
+        picking_ = true;
+        Results(true);
+        pick_from_ = from;
+        int first_empty = kPlaces - 1;
+        for (int place = kPlaces - 1; place >= kFactoryPlaces; --place) {
+            first_empty = plugin_.user_used(place) ? first_empty : place;
+        }
+        ScrollTo(UserIndex(first_empty) - 2);
+        Redraw();
+    }
+
+    /// The name is typed in the patch's box: what `from` is called to begin with, all of it marked - a key replaces it.
+    /// The window takes the keyboard meanwhile and gives it back after.
+    void BeginNaming(int to, int from, bool rename) {
+        OpenList(false);
+        CloseMenu();
+        naming_ = true;
+        naming_to_ = to;
+        naming_from_ = from;
+        naming_rename_ = rename;
+        name_text_ = rename ? plugin_.Name(from) : plugin_.DraftName(from);
+        if (name_text_.empty()) {
+            name_text_ = DefaultName(to);
+        }
+        name_fresh_ = true;
+        TakeKeyboard();
+        Redraw();
+    }
+
+    static std::wstring DefaultName(int place) {
+        wchar_t name[32];
+        std::swprintf(name, 32, L"User %d", UserIndex(place) + 1);
+        return name;
+    }
+
+    /// Return keeps the name - the patch is saved, or renamed -, Escape leaves everything as it was.
+    void EndNaming(bool keep) {
+        if (!naming_) {
+            return;
+        }
+        naming_ = false;
+        if (keep) {
+            std::wstring name = TidyName(name_text_);
+            if (name.empty()) {
+                name = DefaultName(naming_to_);
+            }
+            const bool written = naming_rename_ ? plugin_.RenameInWindow(naming_to_, name) : plugin_.SaveInWindow(naming_from_, naming_to_, name);
+            if (!written) {
+                CannotWrite();
+            } else if (!naming_rename_) {
+                Choose(naming_to_);
+                CommitAction();
+            }
+        }
+        GiveKeyboard();
+        Title(plugin_.shown_place());
+        Look();
+        Redraw();
+    }
+
+    void TypeInName(wchar_t letter) {
+        if (name_fresh_) {
+            name_text_.clear();
+            name_fresh_ = false;
+        }
+        if (letter >= 32 && name_text_.size() < static_cast<std::size_t>(kNameRoom - 1)) {
+            name_text_.push_back(letter);
+        }
+        Redraw();
+    }
+
+    void EraseInName(bool all) {
+        if (all || name_fresh_) {
+            name_text_.clear();
+        } else if (!name_text_.empty()) {
+            name_text_.pop_back();
+        }
+        name_fresh_ = false;
+        Redraw();
+    }
+
+    /// A key while a name is typed, as VST3 numbers it, or a letter. Everything is the name's meanwhile.
+    void NamingKey(int code, wchar_t letter) {
+        if (code == kKeyReturn || code == kKeyEnter) {
+            EndNaming(true);
+        } else if (code == kKeyEscape) {
+            EndNaming(false);
+        } else if (code == kKeyBack) {
+            EraseInName(false);
+        } else if (code == kKeyDelete) {
+            EraseInName(true);
+        } else if (code == kKeySpace) {
+            TypeInName(L' ');
+        } else if (letter >= 32) {
+            TypeInName(letter);
+        }
+    }
+
+    void CannotWrite() {
+        notice_ = L"The user bank could not be written: " + plugin_.bank_path();
+        notice_ticks_ = 125;
+        Redraw();
+    }
+
+    /// How far a key moves the mark: rows, or 0 for a key the list does not use.
+    static int StepOfKey(int code) {
+        switch (code) {
+            case kKeyUp:       return -1;
+            case kKeyDown:     return 1;
+            case kKeyPageUp:   return -kRowsShown;
+            case kKeyPageDown: return kRowsShown;
+            case kKeyHome:     return -kPlaces;
+            case kKeyEnd:      return kPlaces;
+            default:           return 0;
+        }
+    }
+
+    bool Key(int code) {
+        const int step = StepOfKey(code);
+        if (step == 0 || !host_.Shown() || naming_) {
+            return false;
+        }
+        if (list_open_) {
+            const auto& lib = state_.library;
+            if (picking_ || !lib.count) return true;
+            int row = lib.Index(plugin_.shown_place());
+            if (row < 0) row = step > 0 ? -1 : lib.count;
+            Choose(lib.places[Within(row + step, 0, lib.count - 1)]);
+        } else {
+            Choose(plugin_.shown_place() + step);
+        }
+        CommitAction();
+        return true;
+    }
+
+    /// LEVEL a number of steps up (or down) from where it is, as one gesture: the wheel over the bar.
+    void LevelBy(int steps) {
+        const int step = Within(plugin_.shown_level() + steps, 0, kLevelSteps - 1);
+        if (step != plugin_.shown_level()) {
+            plugin_.LevelInWindow(step, true, true);
+        }
+        Tick();
+        Redraw();
+    }
+
+    /// The wheel, in the units Windows counts it in - 120 a notch, finer for some mice and pads - at a point of the
+    /// window. True: it was used there.
+    void CommitAction() {
+        if (drag_ == Drag::None && !running_) {
+            plugin_.EndStep();
+            if (edit_revision_ != plugin_.EditRevision()) {
+                edit_revision_ = plugin_.EditRevision();
+                Redraw();
+            }
+        }
+    }
+    bool Wheel(int x, int y, int amount, bool shift) override {
+        StopSweep();
+        const bool used = Turn(x, y, amount, shift);
+        CommitAction();
+        return used;
+    }
+    bool Turn(int x, int y, int amount, bool shift) {
+        HideTip();
+        if (Numeric()) return true;
+        if (menu_.open) {
+            const int index = Inside(menu_.box, x, y) ? MenuItemAt(y) : -1;
+            if (!MotionRow(index)) {
+                return false;
+            }
+            if (!plugin_.flow().Enabled() || drag_ == Drag::Motion) {
+                return true;
+            }
+            if (menu_.wheel_row != index) {
+                menu_.wheel_row = index;
+                menu_.wheel_delta = 0;
+            }
+            menu_.wheel_delta += amount;
+            const int ticks = menu_.wheel_delta / WHEEL_DELTA;
+            menu_.wheel_delta -= ticks * WHEEL_DELTA;
+            SetMotionValue(index, plugin_.motion().Value(SettingAt(index)) + ticks * (shift ? 1 : 5));
+            return true;
+        }
+        const Hit hit = HitAt(x, y);
+        if (OfList(hit.spot)) {
+            wheel_kept_ += amount * kWheelRows;
+            const int rows = wheel_kept_ / WHEEL_DELTA;
+            wheel_kept_ -= rows * WHEEL_DELTA;
+            ScrollTo(top_row_ - rows);
+            return true;
+        }
+        if (list_open_) {                           // the list open: nothing beside it turns
+            return false;
+        }
+        if (notes_open_) {                          // the notes' list open: nothing turns
+            return false;
+        }
+        const bool turnable = hit.spot == Spot::Level || hit.spot == Spot::Cell || hit.spot == Spot::Whole || hit.spot == Spot::ControlBar
+            || hit.spot == Spot::ControlLeast || hit.spot == Spot::ControlMost || hit.spot == Spot::Tempo || hit.spot == Spot::Expression;
+        if (!turnable) {
+            return false;
+        }
+        value_wheel_kept_ += amount;
+        const int notches = value_wheel_kept_ / WHEEL_DELTA;
+        value_wheel_kept_ -= notches * WHEEL_DELTA;
+        if (notches == 0) {
+            return true;
+        }
+        const int note = hit.spot == Spot::Cell ? NoteAt(hit.band, hit.field) : 0;
+        if (hit.spot == Spot::Level) {
+            LevelBy(notches);
+        } else if (hit.spot == Spot::Tempo) {
+            if (!plugin_.sync_host()) {
+                plugin_.TempoInWindow(state_.seen.tempo.bpm + static_cast<float>(notches) * (shift ? 0.1f : 1.0f));
+                Look();
+            }
+        } else if (note != 0) {                     // a note: the next longer or shorter
+            const int moved = NoteStep(note, notches);
+            if (moved != note) {
+                plugin_.NoteInWindow(hit.band, hit.field, moved);
+                Look();
+            }
+        } else if (hit.spot == Spot::Cell || hit.spot == Spot::Whole) {
+            const float now = ValueOf(state_.seen.patch, hit.band, hit.field);
+            float value = now;
+            if (IsChoice(hit.field)) {
+                value = ChoiceFrom(hit.band, hit.field, now, notches);
+            } else {
+                const int coarse = hit.field == Field::Time ? 10 : (hit.field == Field::Tap ? 4 : (hit.field == Field::PatchLevel ? 1 : 5));
+                value = RelativeStep(hit.field, now, notches * (shift ? 1 : coarse), Longest(hit.band));
+            }
+            if (value != now) {
+                plugin_.EditInWindow(hit.band, hit.field, value, true, true);
+                Look();
+            }
+        } else if (hit.spot == Spot::ControlBar) {
+            const float position = WithinF(plugin_.shown_position(hit.control) + notches * (shift ? 0.001f : 0.01f), 0.0f, 1.0f);
+            plugin_.ControlInWindow(hit.control, position, true, true);
+            Redraw();
+        } else if (hit.spot == Spot::Expression) {
+            const float position = WithinF(plugin_.shown_expression() + notches * (shift ? 0.001f : 0.01f), 0.0f, 1.0f);
+            plugin_.ExpressionInWindow(position, true, true);
+            Look();
+            Redraw();
+        } else {
+            MoveEnd(hit.control, hit.spot == Spot::ControlLeast, notches);
+        }
+        return true;
+    }
+
+    // Keyboard edits stay local until Enter, Tab or an explicit click elsewhere.
+    struct NumberEntry {
+        Hit hit;
+        int place = -1;
+        bool side_b = false, fresh = true, dirty = false;
+        float low = 0, high = 10;
+        bool db = false, pan = false, filter = false, notes = false;
+        std::wstring unit, text, hint, error;
+    } number_;
+    bool Numeric() const { return number_.place >= 0; }
+    static bool HasNumber(const Hit& h) {
+        return ((h.spot == Spot::Cell || h.spot == Spot::Whole) && !IsChoice(h.field)) || h.spot == Spot::Level ||
+               h.spot == Spot::Tempo || h.spot == Spot::ControlBar || h.spot == Spot::ControlLeast || h.spot == Spot::ControlMost;
+    }
+    static std::wstring Decimal(float value) {
+        wchar_t text[48];
+        std::swprintf(text, 48, L"%.4f", static_cast<double>(value));
+        std::wstring result = text;
+        while (!result.empty() && result.back() == L'0') result.pop_back();
+        if (!result.empty() && (result.back() == L'.' || result.back() == L',')) result.pop_back();
+        return result;
+    }
+    bool Blocked(const Hit& h) const {
+        return (h.spot == Spot::Tempo && plugin_.sync_host()) ||
+               (h.spot == Spot::Whole && h.field == Field::DirectLevel && (plugin_.Locks() & MixHold::Send)) ||
+               ((h.spot == Spot::ControlLeast || h.spot == Spot::ControlMost) &&
+                (IsMacro(plugin_.assignment(h.control)) || plugin_.assignment(h.control).target == ud::ControlTarget::Off));
+    }
+    void BeginNumber(Hit h) {
+        if (!HasNumber(h) || drag_ != Drag::None || Numeric()) return;
+        HideTip();
+        if (Blocked(h)) {
+            notice_ = h.spot == Spot::Tempo ? L"Turn off Host sync to edit BPM." : h.spot == Spot::Whole ?
+                L"Send mode keeps Direct at zero." : L"Assign a control before editing its limits.";
+            notice_ticks_ = 60;
+            Redraw();
+            return;
+        }
+        Look();
+        auto& n = number_;
+        n = NumberEntry{};
+        n.hit = h;
+        input_box_ = ValueBox(h);
+        n.place = plugin_.shown_place();
+        n.side_b = plugin_.SideB();
+        float current = 0;
+        if (h.spot == Spot::Level) {
+            n.db = true;
+            current = DbOfLevelStep(plugin_.shown_level());
+        } else if (h.spot == Spot::Tempo) {
+            n.unit = L"BPM";
+            n.low = kTempoLeast;
+            n.high = kTempoMost;
+            current = state_.seen.tempo.bpm;
+        } else if (h.control >= 0) {
+            const auto& map = plugin_.assignment(h.control);
+            const auto target = FieldOf(map.target);
+            const bool assigned = !IsMacro(map) && map.target != ud::ControlTarget::Off;
+            if (assigned) {
+                n.pan = target == Field::Pan || target == Field::DirectPan;
+                if (target == Field::Time || target == Field::Tap) n.unit = L"%";
+                if (h.spot == Spot::ControlBar) {
+                    n.low = std::fmin(map.minimum, map.maximum);
+                    n.high = std::fmax(map.minimum, map.maximum);
+                    current = ud::ControlValue(map, plugin_.shown_position(h.control));
+                } else {
+                    FullRange(target, n.low, n.high);
+                    current = h.spot == Spot::ControlLeast ? map.minimum : map.maximum;
+                }
+            } else {
+                current = 100 * plugin_.shown_position(h.control);
+                n.high = 100;
+                n.unit = L"%";
+            }
+        } else {
+            const Field f = h.field;
+            if (h.spot == Spot::Cell) {
+                state_.selected_band = h.band;
+            }
+            current = ValueOf(state_.seen.patch, h.band, f);
+            n.pan = f == Field::Pan || f == Field::DirectPan;
+            n.filter = f == Field::LowCut || f == Field::HighCut;
+            n.db = f == Field::PatchLevel;
+            n.notes = CanBeNote(f);
+            if (n.pan) n.low = -10;
+            if (f == Field::Time) {
+                n.low = ud::scale::kMinTimeMs;
+                n.high = Longest(h.band);
+                n.unit = L"ms";
+            } else if (f == Field::Tap) {
+                n.high = 100;
+                n.unit = L"%";
+            }
+            const int control = plugin_.ControlOf(state_.seen.patch, h.band, f);
+            if (control >= 0 && f != Field::Time && !(plugin_.Locks() & MixHold::Bit(f))) {
+                const auto& map = plugin_.assignment(control);
+                n.low = std::fmin(map.minimum, map.maximum);
+                n.high = std::fmax(map.minimum, map.maximum);
+                current = ud::ControlValue(map, plugin_.shown_position(control));
+            }
+            if (n.notes && NoteAt(h.band, f)) n.text = kNotes[NoteAt(h.band, f) - 1].name;
+        }
+        if (n.db) {
+            n.unit = L"dB";
+            n.low = ud::kLevelLowestDb;
+            n.high = ud::kLevelHighestDb;
+        }
+        if (n.text.empty()) n.text = Decimal(current);
+        n.hint = Decimal(n.low) + L"  to  " + Decimal(n.high) + L" " + n.unit;
+        if (n.db) n.hint += L"    /    0.5 dB steps";
+        if (n.pan) n.hint += L"    /    L3.5, C, R3.5";
+        if (n.filter) n.hint += L"    /    0 = Off";
+        if (n.notes) n.hint += L"    /    1/8, 1/8T, 1/8D";
+        TakeKeyboard();
+        Redraw();
+    }
+    void CancelNumber() {
+        if (!Numeric()) return;
+        number_ = NumberEntry{};
+        GiveKeyboard();
+        Redraw();
+    }
+    // Locale-independent decimal syntax. Consume the complete string, never a numeric prefix.
+    static bool ParseNumber(const NumberEntry& n, float& value, int& note) {
+        auto s = PresetLibrary::Lower(TidyName(n.text));
+        if (s.empty()) return false;
+        if (n.pan && s == L"c") { value = 0; return true; }
+        if (n.filter && s == L"off") { value = 0; return true; }
+        if (n.notes && (s.find(L'/') != std::wstring::npos || s == L"1 trip" || s == L"1 dot" || s == L"1t" || s == L"1d")) {
+            if (s.back() == L'd') s.replace(s.size() - 1, 1, L" dot");
+            else if (s.back() == L't' && s.find(L"dot") == std::wstring::npos) s.replace(s.size() - 1, 1, L" trip");
+            else if (s.back() == L'.') s.replace(s.size() - 1, 1, L" dot");
+            for (int i = 0; i < kNoteCount; ++i) {
+                if (s == PresetLibrary::Lower(kNotes[i].name)) {
+                    note = i + 1;
+                    return true;
+                }
+            }
+            return false;
+        }
+        const auto unit = PresetLibrary::Lower(n.unit);
+        if (!unit.empty() && s.size() >= unit.size() && s.compare(s.size() - unit.size(), unit.size(), unit) == 0) {
+            s = TidyName(s.substr(0, s.size() - unit.size()));
+        }
+        if (s.empty()) return false;
+        const bool left = n.pan && s[0] == L'l', right = n.pan && s[0] == L'r';
+        const bool negative = left || s[0] == L'-';
+        const std::size_t start = negative || right || s[0] == L'+' ? 1 : 0;
+        int digits = 0;
+        bool dot = false;
+        double num = 0, divisor = 1;
+        for (std::size_t i = start; i < s.size(); ++i) {
+            if ((s[i] == L'.' || s[i] == L',') && !dot) {
+                dot = true;
+                continue;
+            }
+            if (s[i] < L'0' || s[i] > L'9') return false;
+            ++digits;
+            num = num * 10 + (s[i] - L'0');
+            if (dot) divisor *= 10;
+        }
+        value = static_cast<float>((negative ? -num : num) / divisor);
+        return digits > 0 && std::isfinite(value);
+    }
+    void AcceptNumber() {
+        auto& n = number_;
+        const auto h = n.hit;
+        if (n.fresh && !n.error.empty()) return;
+        if (plugin_.shown_place() != n.place || plugin_.SideB() != n.side_b || Blocked(h) || !n.dirty) {
+            CancelNumber();
+            return;
+        }
+        float v = 0;
+        int note = 0;
+        if (!ParseNumber(n, v, note)) n.error = L"Invalid entry. Use a decimal point or comma.";
+        else if (note) {
+            const double duration = NoteMs(note, state_.seen.bpm);
+            const float limit = h.field == Field::Time ? Longest(h.band) : state_.seen.patch.band[ud::GroupHead(state_.seen.patch, h.band)].time_ms;
+            if (h.field != Field::Speed && duration > limit + 0.05) n.error = L"Note exceeds the available delay time.";
+        } else if (v < n.low || v > n.high) n.error = L"Range: " + n.hint;
+        else if (n.db && std::fabs(ud::LevelInRange(v) - v) > 0.00001f) n.error = L"Use 0.5 dB steps, e.g. -3.5 dB.";
+        else if (n.filter && v > 0 && v < 0.1f) n.error = L"Use 0 for Off, or a value from 0.1 to 10.";
+        if (!n.error.empty()) {
+            n.fresh = true;
+            Redraw();
+            return;
+        }
+        if (h.spot == Spot::Level) plugin_.LevelInWindow(LevelStepOfDb(v), true, true);
+        else if (h.spot == Spot::Tempo) plugin_.TempoInWindow(v);
+        else if (h.control >= 0) {
+            const auto& map = plugin_.assignment(h.control);
+            if (h.spot == Spot::ControlBar) {
+                const float position = IsMacro(map) || map.target == ud::ControlTarget::Off ? v / 100 : PositionOf(map, v);
+                plugin_.ControlInWindow(h.control, position, true, true);
+            } else plugin_.RangeInWindow(h.control, h.spot == Spot::ControlLeast ? v : map.minimum,
+                                          h.spot == Spot::ControlMost ? v : map.maximum);
+        } else {
+            if (n.notes && (note || NoteAt(h.band, h.field))) plugin_.NoteInWindow(h.band, h.field, note);
+            if (!note) plugin_.EditInWindow(h.band, h.field, v, true, true);
+        }
+        CancelNumber();
+        CommitAction();
+        Tick();
+    }
+    void NumberKey(int code, wchar_t letter) {
+        if (code == kKeyReturn || code == kKeyEnter) { AcceptNumber(); return; }
+        if (code == kKeyEscape) { CancelNumber(); return; }
+        auto& n = number_;
+        if (code == kKeyBack || code == kKeyDelete) {
+            if (n.fresh || code == kKeyDelete) n.text.clear();
+            else if (!n.text.empty()) n.text.pop_back();
+        } else if (letter >= 32 || code == kKeySpace) {
+            if (n.fresh) n.text.clear();
+            if (n.text.size() < 20) n.text.push_back(code == kKeySpace ? L' ' : letter);
+        } else return;
+        n.fresh = false;
+        n.dirty = true;
+        n.error.clear();
+        Redraw();
+    }
+    // The same value rectangle is used for hit testing, hover and the editor.
+    // Keep it separate from the track: the latter is a direct, absolute seek.
+    RECT ValueBox(const Hit& hit) const {
+        const auto centred = [this](RECT cell, int width) {
+            if (cell.right - cell.left > Px(width)) {
+                cell.left = (cell.left + cell.right - Px(width)) / 2;
+                cell.right = cell.left + Px(width);
+            }
+            return cell;
+        };
+        const Field f = hit.field;
+        if (hit.spot == Spot::Cell) {
+            const auto r = FieldRect(hit.band, f);
+            if (r.right <= r.left) return {};
+            if (Vintage) return centred({r.left, Px(460), r.right, Px(493)}, 112);
+            if (Modern) {
+                if (Fader(f)) return {r.right - Px(72), r.top + Px(2), r.right - Px(6), r.top + Px(28)};
+                const int top = f == Field::Speed || f == Field::Depth ? 21 : 25;
+                return {r.left + Px(6), r.top + Px(top), r.right - Px(6), r.bottom - Px(Slider(f) ? 32 : 3)};
+            }
+            if (Mini(f)) return {r.left + Px(51), r.top + 1, r.right - Px(Matrix ? 10 : 8), r.bottom - 1};
+            return centred({r.left + 1, r.top + 1, r.right - 1, r.bottom - 1}, 74);
+        }
+        if (hit.spot == Spot::Level) {
+            if (Vintage) return Box(662, 648, 762, 677);
+            return Wide ? Box(800, 26, 886, 46) : Box(405, 14, 468, 36);
+        }
+        if (hit.spot == Spot::Tempo || hit.spot == Spot::Whole) {
+            const bool tempo = hit.spot == Spot::Tempo;
+            const RECT r = tempo ? TempoCell() : WholeCell(static_cast<int>(f) - static_cast<int>(Field::EffectLevel));
+            if (Vintage) return tempo ? Box(644, 123, 766, 159) : centred({r.left, Px(648), r.right, Px(677)}, 100);
+            if (FullFooter) return {r.left + Px(4), Px(628), r.right - Px(6), Px(664)};
+            if (Wide) return {r.right - Px(tempo ? 102 : 78), r.top + Px(5), r.right - Px(5), r.bottom - Px(5)};
+            return r;
+        }
+        if (hit.spot == Spot::ControlBar) return !routing_ ? MacroNumber(hit.control) : centred(ControlPart(hit.control, 4), Wide ? 47 : 34);
+        if (hit.spot == Spot::ControlLeast || hit.spot == Spot::ControlMost) {
+            return ControlPart(hit.control, hit.spot == Spot::ControlLeast ? 2 : 3);
+        }
+        return {};
+    }
+    bool OnNumber(const Hit& h, int x, int y) const {
+        return HasNumber(h) && !Blocked(h) && Inside(ValueBox(h), x, y);
+    }
+    void AdvanceNumber(bool reverse) {
+        const Hit from = number_.hit;
+        AcceptNumber();
+        if (Numeric()) return; // The current value is invalid; retain focus and selection.
+        Hit order[kGridRows * ud::kBands + kWholeFieldCount + 2 + kControls * 3]{};
+        int count = 0, current = -1;
+        const auto add = [&](Hit h) {
+            if (!HasNumber(h) || Blocked(h)) return;
+            const RECT box = ValueBox(h);
+            if (box.left >= box.right || box.top >= box.bottom) return;
+            if (h.spot == from.spot && h.band == from.band && h.control == from.control && h.field == from.field) current = count;
+            order[count++] = h;
+        };
+        if (from.control >= 0) {
+            for (int i = 0; i < kControls; ++i) {
+                if (!routing_) {
+                    if (plugin_.assignment(i).target != ud::ControlTarget::Off) add({Spot::ControlBar, 0, Field::On, i});
+                    continue;
+                }
+                for (Spot s : {Spot::ControlLeast, Spot::ControlMost, Spot::ControlBar}) add({s, 0, Field::On, i});
+            }
+        } else {
+            if (Modern) {
+                for (Field f : {Field::Time, Field::Tap, Field::Feedback, Field::Level, Field::Pan,
+                                Field::LowCut, Field::HighCut, Field::Speed, Field::Depth}) {
+                    add({Spot::Cell, state_.selected_band, f});
+                }
+            } else if (Vintage) {
+                for (int i = 0; i < (page_ ? 3 : 6); ++i) add({Spot::Cell, state_.selected_band, page_ ? kEditFields[i] : kPlayFields[i]});
+            } else {
+                for (int row = 0; row < kGridRows; ++row) {
+                    for (int band = 0; band < ud::kBands; ++band) add({Spot::Cell, band, kRows[row]});
+                }
+            }
+            for (Field f : kWholeFields) add({Spot::Whole, 0, f});
+            add({Spot::Tempo});
+            add({Spot::Level});
+        }
+        if (current >= 0) BeginNumber(order[(current + (reverse ? count - 1 : 1)) % count]);
+    }
+    void PaintNumber() {
+        if (!Numeric()) {
+            if (drag_ == Drag::None && !menu_.open && !list_open_ && !notes_open_ && !naming_ &&
+                OnNumber(hover_, mouse_x_, mouse_y_)) VFrame(ValueBox(hover_), BarInkColour(), Wide ? 3.0f : 0.0f);
+            return;
+        }
+        const auto& n = number_;
+        RECT input = ValueBox(n.hit);
+        const int cx = (input.left + input.right) / 2;
+        const int height = input.bottom - input.top;
+        const auto ink = n.error.empty() ? TempoInkColour() : Colours().error_ink;
+        const V::Face face = height >= Px(32) ? V::UiValue : height >= Px(23) ? V::UiName : V::UiCell;
+        const int text_width = graphics_.Measure(n.text.c_str(), face);
+        if (text_width + Px(14) > input.right - input.left) {
+            const int width = text_width + Px(14);
+            input.left = Within(cx - width / 2, Px(2), Px(kViewWidth - 2) - width);
+            input.right = input.left + width;
+        }
+        input_box_ = input;
+        const float radius = Wide ? 4.0f : 0.0f;
+        VFill(input, ListPaperColour(), radius);
+        VFrame(input, ink, radius);
+        const int x = (input.left + input.right - text_width) / 2;
+        if (n.fresh) VFill({x - Px(3), input.top + Px(3), x + text_width + Px(3), input.bottom - Px(3)}, ChosenPaperColour(), 2);
+        VText(n.text.c_str(), input, InkColour(), face, V::Centre);
+        if (!n.fresh) {
+            const int end = x + text_width + Px(1);
+            VFill({end, input.top + Px(4), end + Px(2), input.bottom - Px(4)}, ink);
+        }
+        if (!n.error.empty()) {
+            const int w = graphics_.Measure(n.error.c_str(), V::UiSmall) + Px(20), h = Px(Wide ? 28 : 24);
+            const int left = Within(cx - w / 2, Px(4), Px(kViewWidth - 4) - w);
+            const int top = input.top > h + Px(6) ? input.top - h - Px(3) : input.bottom + Px(3);
+            const RECT message{left, top, left + w, top + h};
+            graphics_.Shadow(message, kPopupRadius, 0.8f);
+            VFill(message, MenuPaperColour(), kPopupRadius);
+            VFrame(message, ink, kPopupRadius);
+            VText(n.error.c_str(), message, ink, V::UiSmall, V::Centre);
+        }
+    }
+
+    bool Typing() const { return Numeric() || searching_ || naming_; }
+    void EditKey(int code, wchar_t letter, bool reverse = false) {
+        if (Numeric() && (code == kKeyTab || letter == L'\t')) AdvanceNumber(reverse);
+        else if (Numeric()) NumberKey(code, letter);
+        else if (searching_) QueryKey(code, letter);
+        else if (naming_) NamingKey(code, letter);
+    }
+    bool Find() {
+        if (picking_ || naming_ || Numeric() || drag_ != Drag::None || menu_.open || notes_open_) return false;
+        if (panel_open_) ShowPanel(false);
+        if (!list_open_) OpenList(true);
+        SearchFocus(true);
+        select_query_ = !state_.library.query.empty();
+        Redraw();
+        return true;
+    }
+    bool TextShortcut(wchar_t key) {
+        if ((key == L'f' || key == L'F' || key == 6) && Find()) return true;
+        if ((key == L'a' || key == L'A' || key == 1) && Typing()) {
+            if (Numeric()) number_.fresh = true;
+            if (searching_) select_query_ = true;
+            if (naming_) name_fresh_ = true;
+            Redraw();
+            return true;
+        }
+        return false;
+    }
+
+    // ---- editing --------------------------------------------------------------------------------------------------------
+
+    /// The longest DELAY TIME of the group a band is in.
+    float Longest(int band) const { return LongestTimeMs(state_.seen.patch, ud::GroupHead(state_.seen.patch, band)); }
+
+    /// The note a value of the grid is - of the band that owns it (TIME: its group's head) -, 0: a number.
+    int NoteAt(int band, Field field) const {
+        return CanBeNote(field) ? NoteOf(state_.seen.tempo, OwnerOf(state_.seen.patch, band, field), field) : 0;
+    }
+
+    /// The notes' list for a value, over the graph.
+    void OpenNotes(int band, Field field) {
+        notes_open_ = true;
+        notes_band_ = OwnerOf(state_.seen.patch, band, field);
+        notes_field_ = field;
+        hover_ = Hit{};
+        CloseMenu();
+        Redraw();
+    }
+
+    void CloseNotes() {
+        HideTip();
+        if (notes_open_) {
+            notes_open_ = false;
+            Redraw();
+        }
+    }
+
+    /// A choice `steps` along its list from `from`.
+    float ChoiceFrom(int band, Field field, float from, int steps) const {
+        int values[ud::kBands + 2] = {};
+        const int count = ChoicesOf(state_.seen.patch, band, field, values);
+        int at = 0;
+        for (int index = 0; index < count; ++index) {
+            at = values[index] == Whole(from) ? index : at;
+        }
+        return count > 0 ? static_cast<float>(values[Within(at + steps, 0, count - 1)]) : from;
+    }
+
+    /// One end of a control moved by notches of its parameter's grid.
+    void MoveEnd(int control, bool least, int notches) {
+        const ud::ControlSetting& setting = plugin_.assignment(control);
+        if (IsMacro(setting) || setting.target == ud::ControlTarget::Off) {
+            return;
+        }
+        const Field field = FieldOf(setting.target);
+        const float now = least ? setting.minimum : setting.maximum;
+        const float moved = field == Field::Time ? WithinF(static_cast<float>(Whole(now) + notches), 0.0f, 100.0f)
+                                                 : Stepped(field, now, notches);
+        plugin_.RangeInWindow(control, least ? moved : setting.minimum, least ? setting.maximum : moved);
+        Redraw();
+    }
+
+    /// A value of the grid where a drag has taken it: the signed travel along the gesture.
+    float DraggedValue(int movement, bool fineTime) const {
+        if (IsChoice(drag_field_)) {
+            return ChoiceFrom(drag_band_, drag_field_, drag_start_value_, movement / Px(12));
+        }
+        if (drag_field_ == Field::Time && !fineTime) {
+            // An octave for 80 pixels, on the display's grid.
+            const double ms = drag_start_value_ * std::pow(2.0, movement / static_cast<double>(Px(80)));
+            return WithinF(OnTimeGrid(static_cast<float>(ms)), ud::scale::kMinTimeMs, Longest(drag_band_));
+        }
+        const int normal = drag_field_ == Field::Tap ? 1 : drag_field_ == Field::PatchLevel ? 5 : 2;
+        const int per_step = Px(fineTime ? 8 : normal);
+        return RelativeStep(drag_field_, drag_start_value_, movement / (per_step > 0 ? per_step : 1), Longest(drag_band_));
+    }
+
+    void ChangeView(UiMode mode) {
+        CloseMenu();
+        if (!host_.SwitchView(mode)) {
+            notice_ = L"The host did not accept this window size.";
+            notice_ticks_ = 75;
+            Redraw();
+        }
+    }
+
+    static double EditorSeconds() {
+        LARGE_INTEGER now, rate;
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&rate);
+        return static_cast<double>(now.QuadPart) / static_cast<double>(rate.QuadPart);
+    }
+    static double Fraction(double turns) { return turns - std::floor(turns); }
+
+    // The engine drives the trace. When a DAW sleeps the audio graph, continue previewing the
+    // same rates in wall time, including note divisions, sync leaders and their phase offsets.
+    void AdvancePedal(bool place_changed) {
+        const double now = EditorSeconds();
+        const double elapsed = now - clock_time_;
+        clock_time_ = now;
+        const auto& seen = state_.seen;
+        const auto& snapshot = seen.timing;
+        const bool fresh = timing_serial_ != snapshot.serial;
+        timing_serial_ = snapshot.serial;
+        const int focus = state_.selected_band;
+        const double old_phase = turns_[focus];
+        if (fresh && seen.playing) {
+            for (int i = 0; i < ud::kBands; ++i) {
+                turns_[i] = snapshot.turns[i];
+            }
+        } else {
+            for (int i = 0; i < ud::kBands; ++i) {
+                const float note = RateOf(seen.tempo, i, seen.bpm);
+                const double hz = note > 0 ? note : ud::scale::SpeedToHz(seen.patch.band[i].speed);
+                turns_[i] = Fraction(turns_[i] + hz * elapsed);
+            }
+            for (int i = 0; i < ud::kBands; ++i) {
+                const int root = ud::Engine::SyncRoot(seen.patch, i);
+                if (root >= 0) {
+                    turns_[i] = Fraction(turns_[root] + ud::scale::SpeedToTurns(seen.patch.band[i].speed));
+                }
+            }
+        }
+        if (place_changed || plugin_.sync_host()) {
+            last_beat_ = 0;
+        }
+        // PPQ is in quarter notes. Taking its fractional part on every new block also handles
+        // negative preroll, seeks and loop wraps. With no position, integrate BPM without quantising.
+        const double period = 60.0 / seen.bpm;
+        if (fresh && seen.host_tempo && snapshot.rolling) {
+            beat_fraction_ = Fraction(snapshot.song_beat);
+        } else {
+            beat_fraction_ = Fraction(beat_fraction_ + elapsed / period);
+        }
+        const double width = std::fmin(0.180, period * 0.46);
+        const double fade = std::fmax(0.0, 1.0 - beat_fraction_ * period / width);
+        const int light = Whole(255 * std::fmin(1.0, 1.35 * fade * fade));
+        const bool led_changed = light != tempo_light_;
+        tempo_light_ = light;
+        if (host_.Shown()) {
+            if (old_phase != turns_[focus] && seen.patch.band[focus].depth > 0) {
+                const RECT area = ScopeBox();
+                host_.Invalidate(&area);
+            }
+            if (led_changed) {
+                const RECT area = LampBox();
+                host_.Invalidate(&area);
+            }
+        }
+    }
+
+    // Both single clicks and WM_LBUTTONDBLCLK count as beats. No audio-thread clock or timers.
+    void TapBeat() {
+        if (plugin_.sync_host()) {
+            return;
+        }
+        const double seconds = EditorSeconds();
+        const double elapsed = seconds - last_beat_;
+        if (last_beat_ > 0.0 && elapsed >= 60.0 / kTempoMost && elapsed <= 60.0 / kTempoLeast) {
+            plugin_.TempoInWindow(static_cast<float>(std::round(600.0 / elapsed) / 10.0));
+        }
+        last_beat_ = seconds;
+        clock_time_ = seconds;
+        beat_fraction_ = 0;
+        tempo_light_ = 255;
+        Look();
+    }
+
+    void MouseDown(int x, int y, bool twice, bool shift, bool control) {
+        StopSweep();
+        HideTip();
+        if (Numeric()) {
+            if (Inside(input_box_, x, y)) {
+                if (!twice) {
+                    number_.fresh = true;
+                    Redraw();
+                    return;
+                }
+                CancelNumber(); // Let the original double-click reset or open the note chooser.
+            } else {
+                AcceptNumber();
+                if (Numeric()) return;
+            }
+        }
+        if (about_open_ && OverSupport(x, y)) {
+            host_.OpenLink(kSupportLink);
+            return;
+        }
+        if (about_open_ || (twice && about_closed_click_)) {
+            about_closed_click_ = about_open_;
+            about_open_ = false;
+            Redraw();
+            return;
+        }
+        about_closed_click_ = false;
+        // WM_LBUTTONDBLCLK follows the first down which has already opened the menu.
+        if (twice && Inside(ViewButton(), x, y) && !naming_ && drag_ == Drag::None) {
+            ChangeView(plugin_.previous_mode());
+            return;
+        }
+        if (naming_) {                              // a click beside the name keeps it, as Return does
+            if (!Inside(NameBox(), x, y)) {
+                EndNaming(true);
+            }
+            return;
+        }
+        if (menu_.open) {
+            const Hit hit = HitAt(x, y);
+            if (hit.spot == Spot::Menu) {
+                const int item = MenuItemAt(y);
+                if (MotionRow(item)) {
+                    StartMotion(item, x, y, twice, shift);
+                    return;
+                }
+                if (item >= 0 && menu_.items[item].enabled) {
+                    const Item chosen = menu_.items[item];
+                    CloseMenu();
+                    Act(chosen);
+                    return;
+                }
+                return;
+            }
+            CloseMenu();
+            return;
+        }
+        const Hit hit = HitAt(x, y);
+        if (list_open_ && !OfList(hit.spot)) {
+            if (!(twice && hit.spot == Spot::Name)) {     // the second click of a double click on the name: it stays open
+                OpenList(false);                    // beside the open list: it closes, and nothing else
+            }
+            return;
+        }
+        if (notes_open_) {                          // a note chosen, or a click beside the list: it closes
+            if (hit.spot == Spot::Note) {
+                plugin_.NoteInWindow(notes_band_, notes_field_, hit.note);
+                CloseNotes();
+                Look();
+            } else if (hit.spot != Spot::Notes) {
+                CloseNotes();
+            }
+            return;
+        }
+        if (control && HasNumber(hit)) {
+            BeginNumber(hit);
+            return;
+        }
+        if (searching_ && hit.spot != Spot::Browser && hit.spot != Spot::Star) SearchFocus(false);
+        StartTravel(x, y);
+        fine_time_ = shift;
+        pressed_number_ = !twice && OnNumber(hit, x, y) ? hit : Hit{};
+        // The second click of a double click whose first click chose a Connect source
+        // must not also switch that source tap off.
+        const bool after_wiring = twice && wired_click_;
+        wired_click_ = false;
+        if (Modern && wiring_ && hit.spot != Spot::Wire) {
+            wiring_ = false;
+            wired_click_ = true;
+            Redraw();
+            if (hit.spot == Spot::Node || hit.spot == Spot::Pick || hit.spot == Spot::In) {
+                const int destination = state_.selected_band;
+                const int source = hit.spot == Spot::In ? -1 : hit.band;
+                const auto& patch = state_.seen.patch;
+                if (source < 0 || ud::GroupHead(patch, source) != ud::GroupHead(patch, destination)) {
+                    plugin_.EditInWindow(destination, Field::Connect, static_cast<float>(source + 1), true, true);
+                    Look();
+                }
+                return;
+            }
+        }
+        if (after_wiring) {
+            return;
+        }
+        switch (hit.spot) {
+            case Spot::Active:
+                if (!twice) {
+                    plugin_.BypassInWindow(!plugin_.shown_bypass());
+                    Look();
+                }
+                return;
+            case Spot::TapTempo:
+                TapBeat();
+                return;
+            case Spot::Wire:
+                if (!twice) {
+                    wiring_ = !wiring_;
+                    Redraw();
+                }
+                return;
+            case Spot::Fit:
+                if (!twice) {
+                    fit_short_ = !fit_short_;
+                    Redraw();
+                }
+                return;
+            case Spot::Pick:
+                // Modern and Vintage tap keys: a click selects, a double click switches the tap
+                // on or off, like the numbered headers of Matrix and both Experts.
+                state_.selected_band = hit.band;
+                if (twice) {
+                    plugin_.EditInWindow(hit.band, Field::On, state_.seen.patch.band[hit.band].on ? 0.0f : 1.0f, true, true);
+                }
+                Look();
+                return;
+            case Spot::Page:
+                page_ = hit.action;
+                Redraw();
+                return;
+            case Spot::Previous:
+            case Spot::Next: {                      // the patch before or after - none before the first, none after the last
+                const int place = plugin_.shown_place() + (hit.spot == Spot::Next ? 1 : -1);
+                if (place >= 0 && place < kPlaces) {
+                    Choose(place);
+                }
+                return;
+            }
+            case Spot::Name:
+                OpenList(true);
+                return;
+            case Spot::Toolbar:
+                if (!twice || hit.action == Undo || hit.action == Redo) EditCommand(hit.action);
+                return;
+            case Spot::ViewButton:
+                if (drag_ == Drag::None) {
+                    menu_ = Menu{};
+                    Add(L"Expert Wide", Action::SwitchView, 1, true, Kind == UiMode::Wide);
+                    Add(L"Expert Compact", Action::SwitchView, 0, true, Kind == UiMode::Compact);
+                    Add(L"Matrix", Action::SwitchView, 2, true, Matrix);
+                    Add(L"Modern", Action::SwitchView, 3, true, Modern);
+                    Add(L"Vintage", Action::SwitchView, 4, true, Vintage);
+                    Rule();
+                    Add(L"Show tooltips", Action::ToggleTooltips, 0, true, plugin_.tooltips());
+                    if constexpr (Modern) {
+                        // Every palette in sight, the one in use marked like the layout.
+                        Rule();
+                        Caption(L"PALETTE");
+                        const wchar_t* const palettes[Plugin::kThemes] = {L"Mint", L"Sunset", L"Atavachron"};
+                        for (unsigned theme = 0; theme < Plugin::kThemes; ++theme) {
+                            Add(palettes[theme], Action::Palette, static_cast<int>(theme), true, plugin_.theme() == theme);
+                        }
+                        Rule();
+                        Add(L"Animate signal flow", Action::ToggleFlow, 0, true, plugin_.flow().Enabled());
+                        menu_.motion_start = menu_.count;
+                        Add(L"Speed", Action::None, 0);
+                        Add(L"Brightness", Action::None, 0);
+                    }
+                    Rule();
+                    Add(L"About Atavachron...", Action::About, 0);     // always the last item
+                    ShowMenu(ViewButton().left, ViewButton().bottom + Px(4));
+                }
+                return;
+            case Spot::ControlsButton:
+                ShowPanel(!panel_open_);
+                return;
+            case Spot::About:
+                if (!twice) {
+                    OpenAbout();
+                }
+                return;
+            case Spot::Routing:
+                routing_ = !routing_;
+                Redraw();
+                return;
+            case Spot::Demo:
+                plugin_.LoadShow(hit.action + 1);
+                Look();
+                return;
+            case Spot::DeckPage:
+                deck_ = hit.action;
+                Redraw();
+                return;
+            case Spot::Morph:
+                MorphAction(hit.action, x);
+                return;
+            case Spot::Variation:
+                VariationClick(hit.action);
+                return;
+            case Spot::Pattern:
+                if (hit.action < 6) pattern_ = hit.action;
+                else if (hit.action < 9) size_ = hit.action - 6;
+                else if (hit.action < 12) width_ = hit.action - 9;
+                else {
+                    ud::Patch patch;
+                    Tempo tempo;
+                    PatternPreview(patch, tempo);
+                    plugin_.WriteDesign(patch, tempo, L"Apply pattern");
+                    Look();
+                }
+                Redraw();
+                return;
+            case Spot::MapMacro:
+            case Spot::CenterMacro:
+                plugin_.SetupMacros(hit.spot == Spot::MapMacro, hit.control);
+                Look();
+                Redraw();
+                return;
+            case Spot::Expression:
+                if (twice) {
+                    plugin_.ExpressionInWindow(0.5f, true, true);
+                } else {
+                    drag_ = Drag::Expression;
+                    drag_start_value_ = plugin_.shown_expression();
+                    gesture_open_ = false;
+                    host_.CapturePointer();
+                }
+                Look();
+                Redraw();
+                return;
+            case Spot::ExpressionTag:
+                plugin_.ToggleExpressionMacro(hit.control);
+                Look();
+                Redraw();
+                return;
+            case Spot::PanelClose:
+                ShowPanel(false);
+                return;
+            case Spot::Grip:
+                if (twice) {                        // a double click: 100 %
+                    host_.AskZoom(1.0f);
+                } else {
+                    drag_ = Drag::Grip;
+                    drag_start_value_ = host_.Zoom();
+                    host_.CapturePointer();
+                }
+                return;
+            case Spot::Level:
+                if (twice) {                        // a double click: 0 dB, one gesture of its own
+                    plugin_.LevelInWindow(kLevelZeroStep, true, true);
+                } else {                            // pressed: the gesture begins; it ends when the button comes up
+                    drag_ = Drag::Level;
+                    drag_start_value_ = static_cast<float>(plugin_.shown_level());
+                    gesture_open_ = !Vintage && pressed_number_.spot == Spot::None;
+                    if (gesture_open_) {
+                        drag_start_value_ = static_cast<float>(LevelStepAt(x));
+                        plugin_.LevelInWindow(static_cast<int>(drag_start_value_), true, false);
+                    }
+                    host_.CapturePointer();
+                }
+                Tick();
+                Redraw();
+                return;
+            case Spot::Star:
+            case Spot::Browser:
+                BrowserClick(hit);
+                return;
+            case Spot::ListBar: {
+                const RECT handle = BarHandle();
+                if (Inside(handle, x, y)) {
+                    drag_ = Drag::ListBar;
+                    held_at_ = y - static_cast<int>(handle.top);
+                    host_.CapturePointer();
+                    Redraw();
+                } else {
+                    ScrollTo(top_row_ + (y < handle.top ? -kRowsShown : kRowsShown));     // beside the handle: a page
+                }
+                return;
+            }
+            case Spot::List:
+                if (hit.place >= 0 && picking_) {   // Save as: a user slot is clicked - the name comes next
+                    if (IsUser(hit.place)) {
+                        BeginNaming(hit.place, pick_from_, false);
+                    }
+                } else if (hit.place >= 0) {
+                    Choose(hit.place, true);
+                    OpenList(false);
+                }
+                return;
+            case Spot::ListAction:
+                ListAction(hit.action, x, y);
+                return;
+            case Spot::ClearSolo:
+                plugin_.ClearSolo();
+                Redraw();
+                return;
+            case Spot::Solo:
+                if (!twice && SoloAvailable(hit.band)) {
+                    state_.selected_band = hit.band;
+                    plugin_.SoloInWindow(hit.band, shift);
+                    Redraw();
+                }
+                return;
+            case Spot::Header: {
+                state_.selected_band = hit.band;
+                // Matrix and both Experts use the number for selection. Modern and
+                // Vintage have separate power switches; their tap keys toggle on a double click.
+                const bool toggle = SingleTap ? !twice : twice;
+                if (toggle) {
+                    plugin_.EditInWindow(hit.band, Field::On, state_.seen.patch.band[hit.band].on ? 0.0f : 1.0f, true, true);
+                }
+                Look();
+                return;
+            }
+            case Spot::Node: {
+                const GraphNodes stacked = DrawnNodes(FitGraph());
+                const int root = stacked.stack[hit.band];
+                int band = hit.band;
+                if (twice && root >= 0 && stack_cycled_from_ >= 0 && stacked.stack[stack_cycled_from_] == root) {
+                    band = stack_cycled_from_;        // the first click of this double click went on to the next tap
+                }
+                stack_cycle_ = !twice && !shift && root >= 0 && stacked.stack[state_.selected_band] == root;
+                stack_cycled_from_ = -1;
+                state_.selected_band = band;
+                if (twice) {
+                    plugin_.EditInWindow(band, Field::On, state_.seen.patch.band[band].on ? 0.0f : 1.0f, true, true);
+                } else if (shift || !stacked.tray[band]) {
+                    held_frame_ = FitGraph();      // first: once a band is held, FitGraph gives the frame held
+                    const GraphNodes placed = Place(state_.seen, held_frame_);
+                    drag_offset_x_ = placed.x[band] - x;
+                    drag_offset_y_ = placed.y[band] - y;
+                    drag_moved_across_ = false;
+                    drag_moved_up_ = false;
+                    time_gesture_open_ = false;
+                    pan_gesture_open_ = false;
+                    drag_ = shift ? Drag::Connect : Drag::Node;
+                    drag_band_ = band;
+                    host_.CapturePointer();
+                }
+                Look();
+                return;
+            }
+            case Spot::Cell:
+            case Spot::Whole: {
+                if (hit.spot == Spot::Cell) {
+                    state_.selected_band = hit.band;
+                }
+                const float now = ValueOf(state_.seen.patch, hit.band, hit.field);
+                if (twice && hit.spot == Spot::Cell && CanBeNote(hit.field)) {     // TIME, TAP, SPEED: the notes' list
+                    drag_ = Drag::None;
+                    OpenNotes(hit.band, hit.field);
+                    return;
+                }
+                if (!twice && hit.spot == Spot::Cell && NoteAt(hit.band, hit.field) != 0) {   // a note: dragged a note at a time
+                    drag_ = Drag::Note;
+                    drag_band_ = hit.band;
+                    drag_field_ = hit.field;
+                    drag_start_note_ = NoteAt(hit.band, hit.field);
+                    host_.CapturePointer();
+                    Look();
+                    return;
+                }
+                if (twice) {                        // the factory's value, one gesture of its own
+                    drag_ = Drag::None;
+                    plugin_.EditInWindow(hit.band, hit.field, ValueOf(plugin_.Stored(state_.seen.place), hit.band, hit.field), true, true);
+                } else if (hit.field == Field::Input || hit.field == Field::Phase) {
+                    plugin_.EditInWindow(hit.band, hit.field, now >= 0.5f ? 0.0f : 1.0f, true, true);
+                } else {
+                    drag_ = IsChoice(hit.field) ? Drag::Choice : Drag::Value;
+                    drag_band_ = hit.band;
+                    drag_field_ = hit.field;
+                    drag_start_value_ = now;
+                    drag_last_value_ = now;
+                    host_.CapturePointer();
+                }
+                Look();
+                return;
+            }
+            case Spot::Tempo:
+                if (plugin_.sync_host()) {          // the host's tempo: not the window's to move
+                    return;
+                }
+                if (twice) {
+                    plugin_.TempoInWindow(kTempoAtFirst);
+                } else {
+                    drag_ = Drag::Tempo;
+                    drag_start_value_ = state_.seen.tempo.bpm;
+                    host_.CapturePointer();
+                }
+                Look();
+                return;
+            case Spot::Sync:
+                last_beat_ = 0.0;
+                plugin_.SyncInWindow(!plugin_.sync_host());
+                Look();
+                return;
+            case Spot::ControlBar:
+                drag_ = Drag::ControlBar;
+                drag_control_ = hit.control;
+                drag_start_value_ = plugin_.shown_position(hit.control);
+                gesture_open_ = routing_ && pressed_number_.spot == Spot::None;
+                if (gesture_open_) {
+                    drag_start_value_ = BarPosition(hit.control, x);
+                    plugin_.ControlInWindow(hit.control, drag_start_value_, true, false);
+                }
+                host_.CapturePointer();
+                Redraw();
+                return;
+            case Spot::ControlLeast:
+            case Spot::ControlMost: {
+                const ud::ControlSetting& setting = plugin_.assignment(hit.control);
+                if (IsMacro(setting) || setting.target == ud::ControlTarget::Off) {
+                    return;
+                }
+                if (twice) {
+                    float least = 0.0f, most = 10.0f;
+                    FullRange(FieldOf(setting.target), least, most);
+                    plugin_.RangeInWindow(hit.control, least, most);
+                } else {
+                    drag_ = Drag::Range;
+                    drag_control_ = hit.control;
+                    drag_least_ = hit.spot == Spot::ControlLeast;
+                    drag_start_value_ = drag_least_ ? setting.minimum : setting.maximum;
+                    host_.CapturePointer();
+                }
+                Redraw();
+                return;
+            }
+            case Spot::ControlName: {
+                const ud::ControlSetting& setting = plugin_.assignment(hit.control);
+                if (!IsMacro(setting) && setting.target != ud::ControlTarget::Off && !OfPatch(FieldOf(setting.target))) {
+                    state_.selected_band = setting.band - 1;
+                    Redraw();
+                }
+                return;
+            }
+            default:
+                return;
+        }
+    }
+
+    /// Where a control's bar puts the control for a point of it.
+    float BarPosition(int control, int x) const {
+        const RECT bar = ControlPart(control, 4);
+        const int width = static_cast<int>(bar.right - bar.left);
+        return width > 0 ? WithinF(static_cast<float>(x - bar.left) / static_cast<float>(width), 0.0f, 1.0f) : 0.0f;
+    }
+
+    void StartTravel(int x, int y) {
+        drag_x_ = last_drag_x_ = x;
+        drag_y_ = last_drag_y_ = y;
+        drag_moved_ = false;
+        travel_fifths_ = 0;
+    }
+
+    // Use the direction of this segment, not the vector from the initial click.
+    // The dominant component sets the speed limit. Where the axes disagree,
+    // taper to zero around the down-right / up-left diagonal instead of flipping sign.
+    static int DirectedPixels(int across, int up) {
+        const int limit = std::abs(across) > std::abs(up) ? std::abs(across) : std::abs(up);
+        return Within(2 * (across + up), -limit, limit);
+    }
+    float Travel(int x, int y, bool fine) {
+        const int delta = DirectedPixels(x - last_drag_x_, last_drag_y_ - y);
+        last_drag_x_ = x;
+        last_drag_y_ = y;
+        // Scale only new movement when Shift changes. Keep subpixel remainders.
+        travel_fifths_ = Within(travel_fifths_ + delta * (fine ? 1 : 5), -500000, 500000);
+        return travel_fifths_ / 5.f;
+    }
+
+    void MouseMoved(int x, int y, bool shift) {
+        const bool was_over_support = about_open_ && OverSupport(mouse_x_, mouse_y_);
+        mouse_x_ = x;
+        mouse_y_ = y;
+        if (about_open_) {
+            if (OverSupport(x, y) != was_over_support) {
+                Redraw();
+            }
+            return;
+        }
+        if (Numeric()) return;
+        if (!watching_mouse_) {                     // to hear when it leaves the window
+            watching_mouse_ = host_.WatchPointerLeaving();
+        }
+        if (drag_ == Drag::Morph) {
+            SetMorphX(x);
+            return;
+        }
+        if (drag_ == Drag::Motion) {
+            DragMotion(Whole(Travel(x, y, shift)));
+            return;
+        }
+        if (menu_.open) {
+            const int item = Inside(menu_.box, x, y) ? MenuItemAt(y) : -1;
+            if (item != menu_.under) {
+                menu_.under = item;
+                ArmTip();
+                Redraw();
+            }
+            return;
+        }
+        if (drag_ != Drag::None && !drag_moved_ &&
+            (std::abs(x - drag_x_) > Px(3) || std::abs(y - drag_y_) > Px(3))) {
+            drag_moved_ = true;
+        }
+        // Time has a separate fine grid instead of a slower logarithmic sweep.
+        const bool time = drag_ == Drag::Value && drag_field_ == Field::Time;
+        if (time && shift != fine_time_) {
+            fine_time_ = shift;
+            drag_start_value_ = drag_last_value_;
+            travel_fifths_ = 0;
+        }
+        const float distance = drag_ == Drag::None ? 0.f : Travel(x, y, shift && !time);
+        const int movement = static_cast<int>(distance);
+        switch (drag_) {
+            case Drag::Level: {
+                const bool relative = Vintage || pressed_number_.spot == Spot::Level;
+                if (relative && !drag_moved_) return;
+                const int step = relative ? Within(static_cast<int>(drag_start_value_) + movement / Px(3), 0, kLevelSteps - 1)
+                                          : LevelStepAt(drag_x_ + movement);
+                if (step != plugin_.shown_level()) {
+                    plugin_.LevelInWindow(step, !gesture_open_, false);
+                    gesture_open_ = true;
+                    Redraw();
+                }
+                return;
+            }
+            case Drag::ListBar: {
+                const RECT track = BarTrack(), handle = BarHandle();
+                const int travel = (track.bottom - track.top) - (handle.bottom - handle.top);
+                const int moved = y - held_at_ - static_cast<int>(track.top);
+                ScrollTo(travel > 0 ? (moved * TopLimit() + travel / 2) / travel : 0);
+                return;
+            }
+            case Drag::Note: {                      // ten pixels a note, up longer
+                if (!drag_moved_) {
+                    return;
+                }
+                const int note = NoteStep(drag_start_note_, movement / Px(10));
+                if (note != NoteAt(drag_band_, drag_field_)) {
+                    plugin_.NoteInWindow(drag_band_, drag_field_, note);
+                    Look();
+                }
+                return;
+            }
+            case Drag::Tempo: {                     // half a beat a minute a pixel; with Shift a tenth
+                if (!drag_moved_) {
+                    return;
+                }
+                const float bpm = std::round((drag_start_value_ + distance * 0.5f / host_.Scale()) * 10.0f) / 10.0f;
+                if (bpm != state_.seen.tempo.bpm) {
+                    plugin_.TempoInWindow(bpm);
+                    Look();
+                }
+                return;
+            }
+            case Drag::Value:
+            case Drag::Choice: {
+                if (!drag_moved_) {
+                    return;
+                }
+                float value = drag_start_value_;
+                if (drag_ == Drag::Choice) {
+                    value = DraggedValue(movement, false);
+                } else if (FooterFader(drag_field_)) {
+                    value = DraggedMix(distance);
+                } else if (TapTrack(drag_field_) && drag_field_ != Field::Time) {
+                    // A miniature track is for seeking. A relative drag needs more travel for precision.
+                    const auto bar = TapBar(FieldRect(drag_band_, drag_field_), drag_field_, drag_band_);
+                    const float travel = static_cast<float>(Mini(drag_field_) ? Px(200) : bar.right - bar.left);
+                    const int steps = drag_field_ == Field::Pan ? 200 : 100;
+                    const int ticks = Whole(distance * steps / travel);
+                    value = RelativeStep(drag_field_, drag_start_value_, ticks);
+                } else if (movement) {
+                    value = DraggedValue(movement, time && shift);
+                }
+                if (value != drag_last_value_) {
+                    plugin_.EditInWindow(drag_band_, drag_field_, value, !gesture_open_, false);
+                    gesture_open_ = true;
+                    drag_last_value_ = value;
+                    Look();
+                }
+                return;
+            }
+            case Drag::Node:
+                if (drag_moved_) {
+                    DragNode(x, y);
+                }
+                return;
+            case Drag::Connect:
+                Redraw();
+                return;
+            case Drag::Grip: {
+                // The window grows to the right and down from a corner that stays put: the mouse's place in it says
+                // how far it has gone since it took the grip.
+                const Steinberg_ViewRect from = host_.SizeAt(drag_start_value_);
+                host_.AskZoom(host_.ZoomFor(from.right + x - drag_x_, from.bottom + y - drag_y_, drag_start_value_));
+                return;
+            }
+            case Drag::ControlBar: {
+                const bool relative = !routing_ || pressed_number_.spot == Spot::ControlBar;
+                if (relative && !drag_moved_) return;
+                const float position = relative ? WithinF(drag_start_value_ + distance / Px(200), 0.f, 1.f)
+                                                : BarPosition(drag_control_, drag_x_ + movement);
+                if (position != plugin_.shown_position(drag_control_)) {
+                    plugin_.ControlInWindow(drag_control_, position, !gesture_open_, false);
+                    gesture_open_ = true;
+                    Redraw();
+                }
+                return;
+            }
+            case Drag::Expression: {
+                if (!drag_moved_) return;
+                const float position = WithinF(drag_start_value_ + distance / Px(200), 0.f, 1.f);
+                if (position != plugin_.shown_expression()) {
+                    plugin_.ExpressionInWindow(position, !gesture_open_, false);
+                    gesture_open_ = true;
+                    Look();
+                    Redraw();
+                }
+                return;
+            }
+            case Drag::Range: {
+                if (!drag_moved_) return;
+                const ud::ControlSetting& setting = plugin_.assignment(drag_control_);
+                const Field field = FieldOf(setting.target);
+                const int steps = movement / Px(2);
+                const float moved = field == Field::Time ? WithinF(static_cast<float>(Whole(drag_start_value_) + steps), 0.0f, 100.0f)
+                                                         : Stepped(field, drag_start_value_, steps);
+                plugin_.RangeInWindow(drag_control_, drag_least_ ? moved : setting.minimum, drag_least_ ? setting.maximum : moved);
+                Redraw();
+                return;
+            }
+            default:
+                break;
+        }
+        // Nothing held: what is under the mouse is marked - while the list is open, only in the list.
+        if constexpr (!Matrix && !Vintage) {
+            if (!list_open_ && !panel_open_) {
+                TrackBloom(x, y);
+            }
+        }
+        Hit hit = HitAt(x, y);
+        if (list_open_ && !OfList(hit.spot)) {
+            hit = Hit{};
+        }
+        const int place = hit.spot == Spot::List || hit.spot == Spot::Star ? hit.place : -1;
+        const int node = hit.spot == Spot::Node ? hit.band : -1;
+        const bool cell_changed = hit.spot != hover_.spot || hit.band != hover_.band || hit.field != hover_.field || hit.control != hover_.control
+                                  || hit.action != hover_.action || hit.note != hover_.note;
+        const bool over_number = OnNumber(hit, x, y);
+        if (place != under_mouse_ || node != under_node_ || cell_changed || over_number != over_number_) {
+            over_number_ = over_number;
+            under_mouse_ = place;
+            under_node_ = node;
+            hover_ = hit;
+            ArmTip();
+            value_wheel_kept_ = 0;
+            Redraw();
+        }
+    }
+
+    /// A band dragged in the graph: across, its PAN; up, when it is heard - its DELAY TIME so that it comes that long
+    /// after what it listens to; inside a group, where the head has the time, its TAP. The band goes as far as the mouse
+    /// has gone since it took it - not to the mouse itself, which may have taken it off its middle -, and an axis the
+    /// mouse has not moved along keeps its value: dragged across, a band keeps its time to the bit.
+    void DragNode(int x, int y) {
+        if (bloom_group_ != 0) {
+            CloseBloom();                           // the tap's true point moves now; its circle comes back to it
+        }
+        const int band = drag_band_;
+        const GraphFrame& frame = held_frame_;
+        const GraphNodes nodes = Place(state_.seen, frame);
+        const int parent = nodes.parent[band];
+        const double width = (frame.right - frame.left) / 2.0, height = frame.bottom - frame.top;
+        const double at_x = x + drag_offset_x_, at_y = y + drag_offset_y_;
+        const int head = ud::GroupHead(state_.seen.patch, band);
+        const bool member = band != head;
+        const Field field = member ? Field::Tap : Field::Time;
+        drag_moved_across_ = drag_moved_across_ || x != drag_x_;
+        drag_moved_up_ = drag_moved_up_ || y != drag_y_;
+        if (drag_moved_up_) {
+            const double arrival = MsOfRise((frame.bottom - at_y) / (height > 0.0 ? height : 1.0), frame.longest_ms);
+            const double heard = arrival - (parent >= 0 ? nodes.arrival_ms[parent] : 0.0);
+            float value = 0.0f;
+            if (member) {
+                const double group = nodes.group_ms[band] > 0.0 ? nodes.group_ms[band] : 1.0;
+                value = Stepped(Field::Tap, WithinF(static_cast<float>(heard / group * 100.0), 0.0f, 100.0f), 0);
+            } else {
+                const double share = state_.seen.patch.band[band].tap / 100.0;
+                const double set = WithinF(state_.seen.patch.band[head].time_ms, ud::scale::kMinTimeMs, Longest(band));
+                const double scale = nodes.group_ms[band] / set;
+                const double ms = heard / (share > 0.01 ? share : 1.0) / (scale > 0.001 ? scale : 1.0);
+                value = WithinF(OnTimeGrid(static_cast<float>(ms)), ud::scale::kMinTimeMs, Longest(band));
+            }
+            if (value != drag_last_value_ || !time_gesture_open_) {
+                plugin_.EditInWindow(band, field, value, !time_gesture_open_, false);
+                time_gesture_open_ = true;
+                drag_last_value_ = value;
+            }
+        }
+        if (drag_moved_across_) {
+            const float pan = static_cast<float>(Whole(WithinF(static_cast<float>((at_x - frame.in_x()) / width * 10.0), -10.0f, 10.0f) * 10.0f)) / 10.0f;
+            if (pan != drag_last_pan_ || !pan_gesture_open_) {
+                plugin_.EditInWindow(band, Field::Pan, pan, !pan_gesture_open_, false);
+                pan_gesture_open_ = true;
+                drag_last_pan_ = pan;
+            }
+        }
+        gesture_open_ = time_gesture_open_ || pan_gesture_open_;
+        Look();
+    }
+
+    void MouseUp(int x, int y) {
+        if (drag_ == Drag::Motion) {
+            EndMotion();
+            return;
+        }
+        const Drag was = drag_;
+        drag_ = Drag::None;
+        if (was != Drag::None) {
+            host_.ReleasePointer();
+            const Hit edit = pressed_number_;
+            pressed_number_ = Hit{};
+            if (!gesture_open_ && !drag_moved_ && edit.spot != Spot::None &&
+                std::abs(x - drag_x_) <= Px(3) && std::abs(y - drag_y_) <= Px(3)) {
+                BeginNumber(edit);
+                return;
+            }
+        }
+        switch (was) {
+            case Drag::Level:
+                if (gesture_open_) plugin_.LevelInWindow(plugin_.shown_level(), false, true);
+                break;
+            case Drag::Value:
+            case Drag::Choice:
+                if (gesture_open_) {
+                    plugin_.EditInWindow(drag_band_, drag_field_, drag_last_value_, false, true);
+                } else if (!drag_moved_ && FooterFader(drag_field_)) {
+                    const auto track = FooterTrack(drag_field_);
+                    if (std::abs(drag_y_ - track.line) <= Px(9) && drag_x_ >= track.left && drag_x_ <= track.right
+                        && std::abs(drag_x_ - track.Thumb(drag_start_value_)) > Px(4)) {
+                        const float pos = static_cast<float>(drag_x_ - track.left) / (track.right - track.left);
+                        plugin_.EditInWindow(0, drag_field_, track.At(pos, drag_field_), true, true);
+                    }
+                } else if (!drag_moved_ && TapTrack(drag_field_)) {
+                    SeekTap();
+                } else if (was == Drag::Choice) {
+                    OpenChoices(drag_band_, drag_field_, x, y);
+                }
+                break;
+            case Drag::Node: {
+                const int head = ud::GroupHead(state_.seen.patch, drag_band_);
+                if (time_gesture_open_) {
+                    plugin_.EditInWindow(drag_band_, drag_band_ != head ? Field::Tap : Field::Time, drag_last_value_, false, true);
+                }
+                if (pan_gesture_open_) {
+                    plugin_.EditInWindow(drag_band_, Field::Pan, drag_last_pan_, false, true);
+                }
+                time_gesture_open_ = false;
+                pan_gesture_open_ = false;
+                if (stack_cycle_ && !drag_moved_across_ && !drag_moved_up_) {
+                    // A click on a stack whose top is the selected tap: the next tap of the stack comes on top.
+                    const GraphNodes stacked = DrawnNodes(FitGraph());
+                    const int root = stacked.stack[drag_band_];
+                    for (int step = 1; root >= 0 && step < ud::kBands; ++step) {
+                        const int next = (drag_band_ + step) % ud::kBands;
+                        if (stacked.stack[next] == root) {
+                            stack_cycled_from_ = drag_band_;
+                            state_.selected_band = next;
+                            Look();
+                            break;
+                        }
+                    }
+                }
+                stack_cycle_ = false;
+                break;
+            }
+            case Drag::Connect: {
+                const Hit hit = HitAt(x, y);
+                if (hit.spot == Spot::Node && hit.band != drag_band_) {
+                    plugin_.EditInWindow(drag_band_, Field::Connect, static_cast<float>(hit.band + 1), true, true);
+                } else if (hit.spot == Spot::In) {
+                    plugin_.EditInWindow(drag_band_, Field::Connect, 0.0f, true, true);
+                }
+                break;
+            }
+            case Drag::ControlBar:
+                if (gesture_open_) plugin_.ControlInWindow(drag_control_, plugin_.shown_position(drag_control_), false, true);
+                break;
+            case Drag::Expression:
+                if (gesture_open_) plugin_.ExpressionInWindow(plugin_.shown_expression(), false, true);
+                break;
+            default:
+                break;
+        }
+        gesture_open_ = false;
+        Look();
+    }
+
+    /// The mouse was taken away in the middle of a gesture: it ends there.
+    void DragLost() {
+        if (drag_ == Drag::None) {
+            return;
+        }
+        const int x = mouse_x_, y = mouse_y_;
+        pressed_number_ = Hit{};
+        if (drag_ == Drag::Connect || (drag_ == Drag::Choice && !gesture_open_) || (drag_ == Drag::Value && !gesture_open_)) {
+            drag_ = Drag::None;                     // no drop, no list
+            gesture_open_ = false;
+            Redraw();
+            return;
+        }
+        MouseUp(x, y);
+    }
+
+    // ---- menus ----------------------------------------------------------------------------------------------------------
+
+    void Add(const wchar_t* text, Action action, int value, bool enabled = true, bool checked = false) {
+        if (menu_.count >= 24) {
+            return;
+        }
+        Item& item = menu_.items[menu_.count++];
+        std::swprintf(item.text, 64, L"%ls", text);
+        item.action = action;
+        item.value = value;
+        item.enabled = enabled;
+        item.checked = checked;
+        item.rule = menu_.rule_next;
+        menu_.rule_next = false;
+    }
+    /// The next item starts a new group, under a thin line.
+    void Rule() { menu_.rule_next = menu_.count > 0; }
+    /// A group's title.
+    void Caption(const wchar_t* text) {
+        Add(text, Action::None, 0, false);
+        menu_.items[menu_.count - 1].caption = true;
+    }
+
+    // Modern's View menu ends in two full-height sliders. Use one set of physical rectangles for
+    // hit testing, drawing and dragging, including at fractional zoom and host display scales.
+    static constexpr int kMotionHeight = 54;
+    static constexpr int kMenuCaptionHeight = Wide ? 20 : 17;
+    static constexpr int kMenuRuleGap = 6;      // the space a rule takes between two groups
+    bool EditMenu() const {
+        if (!Wide || Matrix || Vintage || !menu_.count) return false;
+        const auto action = menu_.items[0].action;
+        return action == Action::Tools || action == Action::Lock || action == Action::History;
+    }
+    bool MotionMenu() const { return Modern && menu_.motion_start >= 0; }
+    bool MotionRow(int index) const {
+        return MotionMenu() && index >= menu_.motion_start && index < menu_.motion_start + 2 && index < menu_.count;
+    }
+    MotionSetting SettingAt(int index) const {
+        return index == menu_.motion_start ? MotionSetting::Speed : MotionSetting::Brightness;
+    }
+    int MenuRowHeight(int index) const {
+        if (MotionRow(index)) return Px(kMotionHeight);
+        return Px(menu_.items[index].caption ? kMenuCaptionHeight : kMenuItemHeight);
+    }
+    int MenuRuleGap(int index) const { return menu_.items[index].rule ? Px(kMenuRuleGap) : 0; }
+    /// From the top of the menu to the top of an item's row: every row and rule above it.
+    int MenuRowOffset(int index) const {
+        int y = Px(3);
+        for (int above = 0; above < index; ++above) {
+            y += MenuRuleGap(above) + MenuRowHeight(above);
+        }
+        return y + MenuRuleGap(index);
+    }
+    RECT MenuRow(int index) const {
+        const int y = menu_.box.top + MenuRowOffset(index);
+        return {menu_.box.left + 1, y, menu_.box.right - 1, y + MenuRowHeight(index)};
+    }
+    RECT MotionTrack(int index) const {
+        const int y = MenuRow(index).top + Px(37);
+        return {menu_.box.left + Px(18), y - Px(11), menu_.box.right - Px(18), y + Px(11)};
+    }
+    // Both sliders put the original value in the middle even though their minima differ.
+    int MotionX(int index, int value) const {
+        const RECT r = MotionTrack(index);
+        const int mid = (r.left + r.right) / 2;
+        const int minimum = MotionSettings::Minimum(SettingAt(index));
+        return value < 100 ? mid - Whole((mid - r.left) * (100.0f - value) / (100 - minimum))
+                           : mid + Whole((r.right - mid) * (value - 100.0f) / (MotionSettings::maximum - 100));
+    }
+    void SetMotionValue(int index, int value) {
+        const auto which = SettingAt(index);
+        const int previous = plugin_.motion().Value(which);
+        plugin_.SetMotion(which, value);
+        if (previous != plugin_.motion().Value(which)) {
+            Redraw();
+        }
+    }
+    void DragMotion(int movement) {
+        const int index = menu_.drag_row;
+        if (!MotionRow(index) || !plugin_.flow().Enabled()) {
+            return;
+        }
+        const RECT r = MotionTrack(index);
+        const int mid = (r.left + r.right) / 2;
+        const int low = MotionSettings::Minimum(SettingAt(index));
+        const int pos = Within(menu_.thumb_x + movement, r.left, r.right);
+        const float delta = pos < mid ? (pos - mid) * static_cast<float>(100 - low) / (mid - r.left)
+                                      : (pos - mid) * static_cast<float>(MotionSettings::maximum - 100) / (r.right - mid);
+        SetMotionValue(index, 100 + Whole(delta));
+    }
+    void StartMotion(int index, int x, int y, bool twice, bool fine) {
+        if (!plugin_.flow().Enabled()) {
+            return;
+        }
+        menu_.under = index;
+        if (twice) {
+            SetMotionValue(index, 100);
+            return;
+        }
+        const int thumb = MotionX(index, plugin_.motion().Value(SettingAt(index)));
+        const RECT track = MotionTrack(index);
+        const bool seek = !fine && y >= track.top && y < track.bottom && std::abs(x - thumb) > Px(6);
+        drag_ = Drag::Motion;
+        StartTravel(x, y);
+        menu_.drag_row = index;
+        menu_.thumb_x = seek ? x : thumb;
+        host_.CapturePointer();
+        if (seek) {
+            DragMotion(0);
+        }
+        Redraw();
+    }
+    void EndMotion() {
+        drag_ = Drag::None;
+        menu_.drag_row = -1;
+        host_.ReleasePointer();
+        Redraw();
+    }
+
+    /// The menu made so far, opened at a point - inside the window.
+    void ShowMenu(int x, int y) {
+        if (menu_.count == 0 || !host_.Shown()) {
+            return;
+        }
+        int widest = Px(120);
+        for (int index = 0; index < menu_.count; ++index) {
+            const wchar_t* item = menu_.items[index].text;
+            const int measured = graphics_.Measure(item, V::UiCell);     // 0 before the first frame made the fonts
+            const int width = measured > 0 ? measured : static_cast<int>(std::wcslen(item)) * Px(Wide ? 8 : 7);
+            widest = width > widest ? width : widest;
+        }
+        RECT client;
+        client = host_.Client();
+        const int width = MotionMenu() ? Px(236) : widest + Px(EditMenu() ? 44 : 30);
+        const int last = menu_.count - 1;
+        const int height = MenuRowOffset(last) + MenuRowHeight(last) + Px(3);
+        // The View menu hangs from its button's right edge in every layout; the others open where they were asked.
+        const bool view_menu = menu_.items[0].action == Action::SwitchView;
+        const int anchor = view_menu ? ViewButton().right - width : x;
+        const int left = Within(anchor, 0, client.right > width ? client.right - width : 0);
+        const int top = y + height > client.bottom ? (client.bottom - height > 0 ? client.bottom - height : 0) : y;
+        menu_.box = RECT{left, top, left + width, top + height};
+        menu_.under = -1;
+        menu_.open = true;
+        Redraw();
+    }
+
+    void CloseMenu() {
+        HideTip();
+        if (drag_ == Drag::Motion) {
+            EndMotion();
+        }
+        if (menu_.open) {
+            menu_.open = false;
+            Redraw();
+        }
+    }
+
+    int MenuItemAt(int y) const {
+        for (int index = 0; index < menu_.count; ++index) {
+            const RECT r = MenuRow(index);
+            if (y >= r.top && y < r.bottom) {
+                return index;
+            }
+        }
+        return -1;
+    }
+
+    /// A choice's list, under the cell that was clicked.
+    void OpenChoices(int band, Field field, int x, int y) {
+        menu_ = Menu{};
+        menu_.band = band;
+        menu_.field = field;
+        int values[ud::kBands + 2] = {};
+        const int count = ChoicesOf(state_.seen.patch, band, field, values);
+        const int now = Whole(ValueOf(state_.seen.patch, band, field));
+        const int owner = OwnerOf(state_.seen.patch, band, field);
+        for (int index = 0; index < count; ++index) {
+            wchar_t text[32];
+            ValueText(field, static_cast<float>(values[index]), text, 32, owner);
+            wchar_t line[64];
+            if (field == Field::Connect && values[index] > 0) {
+                std::swprintf(line, 64, L"from band %ls", text);
+            } else if (field == Field::Connect) {
+                std::swprintf(line, 64, L"in - the pedal's input");
+            } else if (field == Field::Sync && values[index] > 0) {
+                std::swprintf(line, 64, L"with band %ls", text);
+            } else if (field == Field::Sync) {
+                std::swprintf(line, 64, L"off - its own");
+            } else if (field == Field::Group && values[index] == owner + 1) {
+                std::swprintf(line, 64, L"alone");
+            } else {
+                std::swprintf(line, 64, L"%ls", text);
+            }
+            Add(line, Action::Choose, values[index], true, values[index] == now);
+        }
+        ShowMenu(x, y);
+    }
+
+    /// The right button on a value: the host's controls to assign it to, and the factory's value.
+    void OpenValueMenu(int band, Field field, int x, int y) {
+        menu_ = Menu{};
+        menu_.band = band;
+        menu_.field = field;
+        menu_.place = state_.seen.place;
+        if (TargetOf(field) != ud::ControlTarget::Off) {
+            const int has = plugin_.ControlOf(state_.seen.patch, band, field);
+            for (int control = 0; control < kControls; ++control) {
+                wchar_t line[64], what[40];
+                ControlSummary(control, what, 40);
+                std::swprintf(line, 64, L"Control %d  %ls", control + 1, what);
+                Add(line, Action::Assign, control, true, control == has);
+            }
+            if (has >= 0) {
+                wchar_t line[64];
+                std::swprintf(line, 64, L"Let go of Control %d", has + 1);
+                Add(line, Action::Release, has);
+            }
+        }
+        wchar_t text[32], line[64];
+        const ud::Patch kept = plugin_.Stored(state_.seen.place);
+        ValueText(field, ValueOf(kept, band, field), text, 32, OwnerOf(kept, band, field));
+        std::swprintf(line, 64, IsUser(state_.seen.place) ? L"The saved value: %ls" : L"The factory's value: %ls", text);
+        Add(line, Action::Factory, 0);
+        if (!IsChoice(field)) {
+            numeric_menu_ = HitAt(x, y);
+            Add(L"Enter value...   Ctrl+click", Action::Number, 0, !Blocked(numeric_menu_));
+        }
+        ShowMenu(x, y);
+    }
+
+    /// The right button on a band: on or off, and where it listens.
+    void OpenBandMenu(int band, int x, int y) {
+        menu_ = Menu{};
+        menu_.band = band;
+        wchar_t line[64];
+        std::swprintf(line, 64, L"Band %d %ls", band + 1, state_.seen.patch.band[band].on ? L"off" : L"on");
+        Add(line, Action::SwitchOn, state_.seen.patch.band[band].on ? 0 : 1);
+        int values[ud::kBands + 2] = {};
+        const int count = ChoicesOf(state_.seen.patch, band, Field::Connect, values);
+        const int now = Whole(ValueOf(state_.seen.patch, band, Field::Connect));
+        for (int index = 0; index < count; ++index) {
+            if (values[index] == 0) {
+                std::swprintf(line, 64, L"Listens to IN");
+            } else {
+                std::swprintf(line, 64, L"Listens to band %d", values[index]);
+            }
+            Add(line, Action::Listen, values[index], true, values[index] == now);
+        }
+        ShowMenu(x, y);
+    }
+
+    /// What a control is assigned to, in a few words.
+    void ControlSummary(int control, wchar_t* text, int room) const {
+        const ud::ControlSetting& setting = plugin_.assignment(control);
+        if (setting.target == ud::ControlTarget::Off) {
+            std::swprintf(text, room, L"(free)");
+        } else if (IsMacro(setting)) {
+            std::swprintf(text, room, L"%ls", MacroName(control, plugin_.shown_place(), setting.band));
+        } else if (OfPatch(FieldOf(setting.target))) {
+            std::swprintf(text, room, L"%ls", NameOf(FieldOf(setting.target)));
+        } else {
+            std::swprintf(text, room, L"B%d %ls", static_cast<int>(setting.band), NameOf(FieldOf(setting.target)));
+        }
+    }
+
+    /// A button along the list's top. While Save as waits for a slot the last one says Cancel.
+    void ListAction(int action, int x, int y) {
+        if (action < 0) {
+            return;
+        }
+        if (picking_) {
+            if (action == kActionCount - 1) {
+                OpenList(false);
+            }
+            return;
+        }
+        if (!ActionEnabled(action)) {
+            return;
+        }
+        const int place = plugin_.shown_place();
+        switch (static_cast<ListDo>(action)) {
+            case ListDo::Save:
+                SaveShown();
+                return;
+            case ListDo::SaveAs:
+                BeginSaveAs();
+                return;
+            case ListDo::Rename:
+                BeginNaming(place, place, true);
+                return;
+            case ListDo::Revert:
+                plugin_.RevertInWindow(place);
+                Look();
+                Redraw();
+                return;
+            case ListDo::Clear:
+                OpenPatchMenu(x, y, true);
+                return;
+        }
+    }
+
+    /// The patch's own menu: Save, Save as, Rename, back to how it is kept, and the slot emptied - or, `only_clear`,
+    /// the last alone, to be sure of it.
+    void OpenPatchMenu(int x, int y, bool only_clear) {
+        menu_ = Menu{};
+        const int place = plugin_.shown_place();
+        menu_.place = place;
+        wchar_t count[16], line[64];
+        CountOf(place, count, 16);
+        if (!only_clear) {
+            Add(plugin_.user_used(place) ? L"Save" : L"Save (as a user patch)", plugin_.user_used(place) ? Action::Save : Action::SaveAs, place);
+            Add(L"Save as ...", Action::SaveAs, place);
+            Add(L"Rename ...", Action::Rename, place, plugin_.user_used(place));
+            std::swprintf(line, 64, IsUser(place) ? L"%ls back to the saved" : L"%ls back to the factory's", count);
+            Add(line, Action::Revert, place, plugin_.edited(place));
+        }
+        std::swprintf(line, 64, L"Empty %ls - its patch is gone", count);
+        Add(line, Action::Clear, place, plugin_.user_used(place));
+        ShowMenu(x, y);
+    }
+
+    void RightButton(int x, int y) {
+        StopSweep();
+        HideTip();
+        if (Numeric()) {
+            CancelNumber();
+            return;
+        }
+        SearchFocus(false);
+        if (naming_) {
+            return;
+        }
+        if (notes_open_) {
+            CloseNotes();
+            return;
+        }
+        if (menu_.open) {
+            CloseMenu();
+            return;
+        }
+        if (Modern && wiring_) {
+            wiring_ = false;
+            Redraw();
+        }
+        if (drag_ != Drag::None) {
+            return;
+        }
+        const Hit hit = HitAt(x, y);
+        if (list_open_ && !OfList(hit.spot)) {
+            OpenList(false);                        // beside the open list: it closes, and nothing else
+            return;
+        }
+        switch (hit.spot) {
+            case Spot::Level:
+            case Spot::Tempo:
+                BeginNumber(hit);
+                return;
+            case Spot::Cell:
+                state_.selected_band = hit.band;
+                OpenValueMenu(hit.band, hit.field, x, y);
+                return;
+            case Spot::Whole:
+                OpenValueMenu(0, hit.field, x, y);
+                return;
+            case Spot::Pick:
+            case Spot::Node:
+            case Spot::Header:
+                state_.selected_band = hit.band;
+                OpenBandMenu(hit.band, x, y);
+                return;
+            case Spot::Grip: {                      // the window's sizes
+                menu_ = Menu{};
+                for (const int percent : {75, 100, 125, 150, 175, 200}) {
+                    wchar_t line[64];
+                    std::swprintf(line, 64, L"Size %d %%", percent);
+                    Add(line, Action::Zoom, percent, true, Whole(host_.Zoom() * 100.0f) == percent);
+                }
+                ShowMenu(x, y);
+                return;
+            }
+            case Spot::Toolbar:
+                CompareMenu(hit.action);
+                return;
+            case Spot::Name:
+                OpenPatchMenu(x, y, false);
+                return;
+            case Spot::List: {
+                if (hit.place < 0 || picking_) {
+                    return;
+                }
+                menu_ = Menu{};
+                menu_.place = hit.place;
+                wchar_t count[16], line[64];
+                CountOf(hit.place, count, 16);
+                std::swprintf(line, 64, IsUser(hit.place) ? L"%ls back to the saved" : L"%ls back to the factory's", count);
+                Add(line, Action::Revert, hit.place, plugin_.edited(hit.place));
+                if (IsUser(hit.place)) {
+                    std::swprintf(line, 64, L"Empty %ls - its patch is gone", count);
+                    Add(line, Action::Clear, hit.place, plugin_.user_used(hit.place));
+                }
+                ShowMenu(x, y);
+                return;
+            }
+            case Spot::ControlName:
+            case Spot::ControlLeast:
+            case Spot::ControlMost:
+            case Spot::ControlBar: {
+                menu_ = Menu{};
+                menu_.control = hit.control;
+                const bool assigned = plugin_.assignment(hit.control).target != ud::ControlTarget::Off;
+                wchar_t line[64];
+                std::swprintf(line, 64, L"Let go of Control %d", hit.control + 1);
+                Add(line, Action::Release, hit.control, assigned);
+                Add(L"Its whole range", Action::WholeRange, hit.control, assigned && !IsMacro(plugin_.assignment(hit.control)));
+                if (HasNumber(hit)) {
+                    numeric_menu_ = hit;
+                    Add(L"Enter value...   Ctrl+click", Action::Number, 0, !Blocked(hit));
+                }
+                ShowMenu(x, y);
+                return;
+            }
+            default:
+                return;
+        }
+    }
+
+    /// What a menu's item does.
+    void Act(const Item& item) {
+        switch (item.action) {
+            case Action::Number:
+                BeginNumber(numeric_menu_);
+                return;
+            case Action::Tools:
+                EditCommand(item.value);
+                return;
+            case Action::History:
+                for (int i = 0; i < std::abs(item.value); ++i) plugin_.Traverse(item.value > 0);
+                Tick();
+                Redraw();
+                return;
+            case Action::Lock: {
+                const unsigned option = static_cast<unsigned>(item.value);
+                const unsigned next = !option || option == MixHold::Pair ? option : plugin_.Locks() ^ option;
+                plugin_.SetLocks(next, state_.seen);
+                Look();
+                return;
+            }
+            case Action::Choose:
+                plugin_.EditInWindow(menu_.band, menu_.field, static_cast<float>(item.value), true, true);
+                break;
+            case Action::Assign:
+                plugin_.AssignInWindow(item.value, menu_.band, menu_.field, state_.seen);
+                break;
+            case Action::Release:
+                plugin_.ReleaseInWindow(item.value, state_.seen);
+                break;
+            case Action::Factory:
+                plugin_.EditInWindow(menu_.band, menu_.field, ValueOf(plugin_.Stored(state_.seen.place), menu_.band, menu_.field), true, true);
+                break;
+            case Action::Revert:
+                plugin_.RevertInWindow(item.value);
+                break;
+            case Action::Save:
+                SaveShown();
+                return;
+            case Action::SaveAs:
+                BeginSaveAs();
+                return;
+            case Action::Rename:
+                BeginNaming(item.value, item.value, true);
+                return;
+            case Action::Clear:
+                if (!plugin_.ClearInWindow(item.value)) {
+                    CannotWrite();
+                } else {
+                    if (state_.library.star[item.value]) state_.library.SetStar(plugin_, item.value, false);
+                    if (list_open_) Results(false);
+                }
+                break;
+            case Action::SwitchOn:
+                plugin_.EditInWindow(menu_.band, Field::On, static_cast<float>(item.value), true, true);
+                break;
+            case Action::Listen:
+                plugin_.EditInWindow(menu_.band, Field::Connect, static_cast<float>(item.value), true, true);
+                break;
+            case Action::Palette:
+                plugin_.SetTheme(static_cast<unsigned>(item.value));
+                Redraw();
+                return;
+            case Action::ToggleFlow:
+                plugin_.ToggleFlow();
+                ResetFlow();
+                Redraw();
+                return;
+            case Action::About:
+                OpenAbout();
+                return;
+            case Action::ToggleTooltips:
+                plugin_.ToggleTooltips();
+                tip_at_ = 0;
+                tip_visible_ = false;
+                Redraw();
+                return;
+            case Action::SwitchView:
+                ChangeView(static_cast<UiMode>(item.value));
+                return;
+            case Action::Zoom:
+                host_.AskZoom(static_cast<float>(item.value) / 100.0f);
+                return;                             // nothing of the patch has changed
+            case Action::WholeRange: {
+                float least = 0.0f, most = 10.0f;
+                FullRange(FieldOf(plugin_.assignment(item.value).target), least, most);
+                plugin_.RangeInWindow(item.value, least, most);
+                break;
+            }
+            default:
+                break;
+        }
+        Look();
+    }
+
+    // ---- what is shown ------------------------------------------------------------------------------------------------------
+
+    /// Everything, onto a picture in memory first: nothing flickers. What opens over the rest comes last: the
+    /// controls' panel, the list, a menu.
+    using V = VectorCanvas;
+    bool Dusk() const { return Modern && plugin_.theme() == 1; }
+    bool Cover() const { return Modern && plugin_.theme() == 2; }
+    /// Expert Wide's finish: its arrival map, tap matrix and footer (one look). The top row and the shared parts
+    /// use the palette.
+    struct WideFinish {
+        // the arrival map
+        static constexpr unsigned grid = 0x26333e;              // pan lines
+        static constexpr unsigned grid_centre = 0x34444f;       // C
+        static constexpr unsigned grid_line = 0x2c3843;         // time lines
+        static constexpr unsigned grid_zero = 0x465560;         // 0 ms
+        static constexpr unsigned link = 0x617d95;              // what a tap listens to
+        static constexpr unsigned link_opened = 0xf28882;       // a ring the engine opens
+        static constexpr unsigned group_link = 0xb49e76;        // head to its group's taps
+        static constexpr unsigned node = 0x253745;              // a tap that is on
+        static constexpr unsigned node_route = 0x20453f;        // on the selected tap's route
+        static constexpr unsigned node_outline = 0x9eb7cc;
+        static constexpr unsigned node_outline_off = 0x566878;
+        static constexpr unsigned feedback_ring = 0x607a8d;     // as thick as FEEDBACK
+        static constexpr unsigned in_box = 0x30404f;
+        static constexpr unsigned in_connecting = 0x246151;     // IN as a Connect target
+        static constexpr unsigned opened_text = 0xff9987;       // the inspector's line for an opened ring
+        // the tap matrix
+        static constexpr unsigned clear_solo = 0x493824;
+        static constexpr unsigned clear_solo_hot = 0x69502e;
+        static constexpr unsigned column = 0x1e3539;            // the selected tap's column
+        static constexpr unsigned cap = 0x202b36;               // a tap's number
+        static constexpr unsigned cap_selected = 0x28554f;
+        static constexpr unsigned cap_hot = 0x3d6666;
+        static constexpr unsigned solo_off = 0x1a222c;          // S when Solo cannot be used
+        static constexpr unsigned solo_ready = 0x2b3845;
+        static constexpr unsigned solo_hot = 0x57472e;
+        static constexpr unsigned solo_text_on = 0x221c14;
+        static constexpr unsigned solo_text = 0xc1cfdb;
+        static constexpr unsigned solo_text_off = 0x586878;
+        static constexpr unsigned cell_held = 0x28605c;         // a value being dragged
+        static constexpr unsigned value = 0xc4d0db;             // a value outside the core rows
+        static constexpr unsigned value_edited = 0xffc581;
+        static constexpr unsigned bar = 0x76a8b2;               // a value's bar
+        static constexpr unsigned bar_dim = 0x536273;
+        static constexpr unsigned bar_track = 0x364653;
+        // the footer
+        static constexpr unsigned sync_on = 0x26514b;           // Host sync on
+    };
+    /// Matrix's finish: its tap matrix and footer (one look, ivory). The top row and the shared parts use the palette.
+    struct MatrixFinish {
+        // accents
+        static constexpr unsigned teal = 0x197967;              // a tap that is on, notes, bars; the footer's mark
+        static constexpr unsigned orange = 0xcd4319;            // the selected tap's number
+        static constexpr unsigned orange_hot = 0xb43413;        // the selected tap's number under the mouse
+        static constexpr unsigned wash = 0xffe7da;              // the selected tap's column
+        // the tap matrix
+        static constexpr unsigned clear_solo = 0xffe6bb;
+        static constexpr unsigned clear_solo_hot = 0xfbd49c;
+        static constexpr unsigned clear_solo_text = 0x79440b;
+        static constexpr unsigned column_rule = 0xe0e4e0;       // between the columns
+        static constexpr unsigned cap_off = 0xf4f5f2;           // a tap's number, off: an outline on the paper ...
+        static constexpr unsigned cap_off_edge = 0xc3cbc8;
+        static constexpr unsigned cap_on = 0xd2eae2;            // ... on: filled, the teal of a lit LED
+        static constexpr unsigned off_column = 0xeef0ed;        // the column of a tap that is off ...
+        static constexpr unsigned off_hatch = 0xdde2df;         // ... hatched
+        static constexpr unsigned filter_off = 0xe6e9e7;        // LOW CUT / HIGH CUT off: a chip of its own
+        static constexpr unsigned filter_off_picked = 0xf6d9c9;
+        static constexpr unsigned cap_hot = 0xcce4de;
+        static constexpr unsigned cap_text_picked = 0xffffff;   // and its LED
+        static constexpr unsigned solo_off = 0xedeeeb;          // S when Solo cannot be used
+        static constexpr unsigned solo_ready = 0xe4e5df;
+        static constexpr unsigned solo_hot = 0xffdf9d;
+        static constexpr unsigned solo_on = 0xf6b746;
+        static constexpr unsigned solo_text_on = 0x362004;
+        static constexpr unsigned solo_text_off = 0x9da7a6;
+        static constexpr unsigned cell_held = 0xf8bb95;         // a value being dragged
+        static constexpr unsigned value = 0x35474e;             // a value outside the first row
+        static constexpr unsigned bar_dim = 0x9caaa7;
+        static constexpr unsigned bar_track = 0xd7dedb;
+        static constexpr unsigned bar_track_picked = 0xe5c7b7;
+        static constexpr unsigned choice_off = 0xe3e6e4;        // Wave, Sync, Phase, Connect, Group, Input
+        static constexpr unsigned choice_on = 0xd9ede5;
+        static constexpr unsigned choice_picked = 0xfcd2bd;
+        static constexpr unsigned choice_text_on = 0x165e51;
+        // the footer (its Modern counterpart is in ModernFinish)
+        static constexpr unsigned footer_held = 0xffe3d3;       // a value being dragged
+        static constexpr unsigned sync_idle = 0xe7eae7;         // Host sync off
+        static constexpr unsigned sync_hot = 0xcde6df;
+        static constexpr unsigned sync_on = 0x1a7063;           // Host sync on
+        static constexpr unsigned sync_label = 0xffffff;        // Host sync on: its label
+        static constexpr unsigned sync_state = 0xc7f4e3;        // Host sync on: ON
+    };
+    /// Modern's finish: the arrival map and the tap panel, each role in mint, in Dusk and in Atavachron side by side.
+    /// The shared parts (menus, lists, meters, tips) use the palette.
+    struct Tone {
+        unsigned mint, dusk, cover;                 // cover: Atavachron's palette
+    };
+    struct ModernFinish {
+        // the arrival map
+        static constexpr Tone map_glow{0xdb513c, 0xdb513c, 0x4f62b8};             // the warm light under the map
+        static constexpr Tone grid{0x26333e, 0x2f2c41, 0x2c2a44};                 // pan lines
+        static constexpr Tone grid_centre{0x364652, 0x433f59, 0x48446a};          // C
+        static constexpr Tone grid_dot{0x33424d, 0x3f384e, 0x3a3756};             // dots along the pan lines
+        static constexpr Tone grid_line{0x2c3944, 0x383146, 0x33304d};            // time lines
+        static constexpr Tone grid_zero{0x465560, 0x51485e, 0x5b5679};            // 0 ms
+        static constexpr Tone in_stem{0x517565, 0x955b58, 0xb04a40};              // from IN up to the map
+        static constexpr Tone in_box{0x30404f, 0x473f57, 0x3d3a5c};
+        static constexpr Tone in_connecting{0x245c51, 0x632f39, 0x6b2a31};        // IN as a Connect target
+        static constexpr Tone link{0x6585a0, 0x8987b2, 0x8d94c8};                 // what a tap listens to
+        static constexpr Tone link_hot{0x9fbdde, 0xe4dcff, 0xe8e6ff};             // from the tap under the mouse
+        static constexpr Tone link_opened{0xff9389, 0xff5777, 0xff5a5a};          // a ring the engine opens
+        static constexpr Tone group_link{0xbaab81, 0xbaab81, 0x8fb5a2};           // head to its group's taps
+        static constexpr Tone node{0x233544, 0x373149, 0x302d4a};                 // a tap that is on
+        static constexpr Tone node_route{0x1e453f, 0x63313b, 0x5e2731};           // on the selected tap's route; its time tag
+        static constexpr Tone node_outline{0x98b6cf, 0xc8c4eb, 0xcbc6e0};
+        static constexpr Tone node_outline_off{0x637685, 0x837a92, 0x7d7893};
+        static constexpr Tone node_glow{0xff744a, 0xff744a, 0xe24a3b};            // the selected tap
+        static constexpr Tone button{0x24323e, 0x332f47, 0x302d4a};               // Connect, Fit, Host sync
+        static constexpr Tone fit_on{0x235149, 0x63333b, 0x5e2731};               // Fit while short delays are fitted
+        static constexpr Tone clear_solo{0x453625, 0x453625, 0x453625};
+        static constexpr Tone clear_solo_hot{0x674e2c, 0x674e2c, 0x674e2c};
+        // the tap panel
+        static constexpr Tone solo_idle{0x293643, 0x353047, 0x302d4a};
+        static constexpr Tone solo_hot{0x594629, 0x594629, 0x594629};
+        static constexpr Tone switch_off{0x485a68, 0x524960, 0x575272};           // On/Off
+        static constexpr Tone pick{0x10171f, 0x141320, 0x14121e};                 // tap keys 1-8
+        static constexpr Tone page{0x111921, 0x181623, 0x1a1828};                 // Filters, Modulation, Routing
+        static constexpr Tone page_on{0x284944, 0x572e38, 0x5e2731};
+        static constexpr Tone card{0x141d26, 0x1c1a2b, 0x1f1d31};                 // value cards
+        static constexpr Tone card_held{0x24534f, 0x60323d, 0x66282f};            // a card being dragged
+        static constexpr Tone slider_track{0x40515f, 0x5a526b, 0x57527c};
+        // the footer (Matrix's counterpart is in MatrixFinish)
+        static constexpr Tone footer_held{0x23514c, 0x583143, 0x5e2733};          // a value being dragged
+        static constexpr Tone sync_on{0x1a7063, 0x98402e, 0xae342d};              // Host sync on
+        static constexpr Tone sync_label{0xffffff, 0xffffff, 0xffffff};               // Host sync on: its label
+        static constexpr Tone sync_on_text{0xc7f4e3, 0xffe4cc, 0xffe1dc};
+    };
+    using Mod = ModernFinish;
+    /// A Modern tone in the look shown: Atavachron, Dusk or mint.
+    unsigned Toned(Tone tone) const { return Cover() ? tone.cover : Dusk() ? tone.dusk : tone.mint; }
+
+    void CompareButtons() {
+        auto& g = graphics_;
+        for (int tool = SideA; tool <= LockMenu; ++tool) {
+            const RECT r = ToolBox(tool);
+            const bool hot = hover_.spot == Spot::Toolbar && hover_.action == tool;
+            const bool active = ToolActive(tool), enabled = ToolEnabled(tool);
+            const bool arrow = tool == Undo || tool == Redo;
+            if constexpr (Vintage) {
+                PedalKey(r, ToolName(tool), hot && enabled, active ? Pedal::key_selected : 0, enabled);
+            } else {
+                const unsigned fill = active ? Colours().accent : hot && enabled ? Colours().hover : Colours().panel;
+                g.Block(r, fill, 6);
+                const unsigned ink = !enabled ? Colours().tool_text_off : active ? Colours().tool_text_active
+                                   : hot ? Colours().accent : Colours().bright;
+                g.Label(r, ToolName(tool), arrow ? V::Title : V::Strong, ink);
+            }
+        }
+    }
+    void PaintTools() {
+        face_ = V::UiCell;
+        for (int tool = Wide ? SideA : Tools; tool <= (Wide ? LockMenu : Tools); ++tool) {
+            const RECT box = ToolBox(tool);
+            const bool hot = hover_.spot == Spot::Toolbar && hover_.action == tool;
+            const bool lit = Wide ? ToolActive(tool) : plugin_.Locks() != 0;
+            VFill(box, hot ? UnderMousePaperColour() : lit ? ChosenPaperColour() : ListPaperColour());
+            VFrame(box, lit ? AmberInkColour() : EdgeColour());
+            VWrite(ToolName(tool), box, !ToolEnabled(tool) ? DimInkColour() : lit ? AmberInkColour() : TempoInkColour(), kCentred);
+        }
+    }
+
+    void WideTop() {
+        auto& g = graphics_;
+        const int heights[] = {16, 30, 22, 12};
+        for (int i = 0; i < 4; ++i) {
+            const int x = 19 + 7 * i, h = heights[i] / 2;
+            g.Block(Box(x, 31 - h, x + 4, 31 + h), Colours().accent, 2);
+        }
+        g.Label(Box(46, 9, 148, 22), L"ARCANE HARMONICS", V::Maker, Colours().muted);
+        g.Label(Box(46, 21, 148, 51), L"Atavachron", V::Brand, Colours().bright);
+        CompareButtons();
+        const int place = plugin_.shown_place();
+        const auto key = [&](RECT r, Spot spot, const wchar_t* label, unsigned ink) {
+            g.Block(r, hover_.spot == spot ? Colours().hover : Colours().panel, 6);
+            g.Label(r, label, V::Strong, ink);
+        };
+        key(PreviousBox(), Spot::Previous, L"\u276e", place ? Colours().bright : Colours().quiet);
+        key(NextBox(), Spot::Next, L"\u276f", place < kPlaces - 1 ? Colours().bright : Colours().quiet);
+        g.Block(NameBox(), hover_.spot == Spot::Name || list_open_ ? Colours().hover : Colours().panel, 6);
+        wchar_t text[64];
+        plugin_.DraftNumber(place, text, 64);
+        g.Label(Box(217, 12, 255, 50), text, V::Strong, Colours().accent);
+        if (plugin_.edited(place)) {
+            g.Label(Box(251, 12, 263, 50), L"*", V::Header, Colours().edited_star);
+        }
+        const std::wstring name = plugin_.DraftName(place);
+        const auto split = name.find(L" - ");
+        const auto display = split == std::wstring::npos ? name : name.substr(0, split);
+        g.Label(Box(266, 12, 456, 50), display.empty() ? L"(empty)" : display.c_str(), V::Strong, Colours().bright, V::Left);
+        g.Label(Box(455, 12, 476, 50), list_open_ ? L"\u25b4" : L"\u25be", V::Strong, Colours().muted);
+        const bool bypass = !Unpack(state_.pedal_state).effect_on;
+        const int step = plugin_.shown_level();
+        char db[32];
+        LevelText(step, db, sizeof(db));
+        PutText(text, db);
+        g.Block(LevelBox(), hover_.spot == Spot::Level || drag_ == Drag::Level ? Colours().hover : Colours().panel, 6);
+        g.Label(Box(797, 12, 889, 27), bypass ? L"BYPASSED" : L"OUTPUT", V::Caption, Colours().muted);
+        g.Label(Box(797, 26, 889, 46), text, V::Strong, bypass ? Colours().quiet : Colours().bright);
+        g.Block(Box(798, 46, 888, 49), Colours().rule, 1);
+        g.Block(Box(798, 46, 798 + (step + 1) * 90 / kLevelSteps, 49), bypass ? Colours().quiet : Colours().accent, 1);
+        int count = 0;
+        for (int control = 0; control < kControls; ++control) {
+            if (plugin_.assignment(control).target != ud::ControlTarget::Off) {
+                ++count;
+            }
+        }
+        std::swprintf(text, 64, count ? L"Macros %d" : L"Macros", count);
+        key(ControlsButton(), Spot::ControlsButton, text, panel_open_ || count ? Colours().accent : Colours().bright);
+        if (Matrix) {
+            g.Block(ViewButton(), hover_.spot == Spot::ViewButton ? Colours().view_hover : Colours().bright, 6);
+            g.Label(ViewButton(), L"View   Matrix  \u25be", V::Strong, Colours().view_text);
+        } else {
+            key(ViewButton(), Spot::ViewButton, Modern ? L"View  Modern  \u25be" : L"View   Wide  \u25be", Colours().accent);
+        }
+    }
+
+    void WideMap() {
+        auto& g = graphics_;
+        const GraphFrame frame = FitGraph();
+        const GraphNodes nodes = DrawnNodes(frame);
+        const int focus = TalkedAbout();
+        const int left = static_cast<int>(frame.left), right = static_cast<int>(frame.right);
+        const int top = static_cast<int>(frame.top), bottom = static_cast<int>(frame.bottom);
+        g.Block(GraphBox(), Colours().surface, 9);
+        const wchar_t* const pan[] = {L"L10", L"L5", L"C", L"R5", L"R10"};
+        for (int i = 0; i < 5; ++i) {
+            const int x = left + (right - left) * i / 4;
+            g.Stroke(x, top, x, bottom, i == 2 ? WideFinish::grid_centre : WideFinish::grid);
+            g.Label({x - Px(24), Px(64), x + Px(24), Px(86)}, pan[i], V::Caption, Colours().quiet);
+        }
+        double last = bottom + Px(24);
+        for (int ms : {0, 10, 30, 100, 300, 1000, 3000, 10000}) {
+            const int y = static_cast<int>(bottom - Rise(ms, frame.longest_ms) * (bottom - top));
+            if (y < top || last - y < Px(18)) {
+                continue;
+            }
+            wchar_t caption[24];
+            std::swprintf(caption, 24, ms < 1000 ? L"%d ms" : L"%d s", ms < 1000 ? ms : ms / 1000);
+            g.Label({Px(18), y - Px(10), left - Px(18), y + Px(10)}, caption, V::Caption, Colours().quiet, V::Right);
+            g.Stroke(left, y, right, y, ms == 0 ? WideFinish::grid_zero : WideFinish::grid_line);
+            last = y;
+        }
+        PaintBloomPlate(frame);
+        bool route[ud::kBands] = {};
+        int chain[ud::kBands] = {}, n = 0;
+        for (int i = focus; i >= 0 && !route[i] && n < ud::kBands; i = nodes.parent[i]) {
+            route[i] = true;
+            chain[n++] = i;
+        }
+        // Non-selected paths first. A real break in a CONNECT ring always wins over the highlight.
+        bool tray = false;
+        for (int priority : {0, 1}) {
+            for (int i = 0; i < ud::kBands; ++i) {
+                tray = tray || nodes.tray[i];
+                if (nodes.tray[i] || route[i] != (priority == 1)) {
+                    continue;
+                }
+                const int p = nodes.parent[i];
+                const int head = ud::GroupHead(state_.seen.patch, i);
+                const auto& band = state_.seen.patch.band[i];
+                const unsigned ink = nodes.opened[i] ? WideFinish::link_opened : route[i] ? Colours().accent : band.on ? WideFinish::link : Colours().quiet;
+                g.Link(p < 0 ? frame.in_x() : nodes.x[p], p < 0 ? frame.in_y() : nodes.y[p], nodes.x[i], nodes.y[i],
+                       ink, route[i] ? 2.2f : 1.35f, nodes.opened[i] || !band.on, true, LinkBend(nodes, i));
+                if (i != head && !nodes.tray[head]) {
+                    g.Link(nodes.x[head], nodes.y[head], nodes.x[i], nodes.y[i], WideFinish::group_link, 1.3f, true, false);
+                }
+            }
+        }
+        if (tray) {
+            g.Label(Box(20, 247, 46, 275), L"Off", V::Caption, Colours().quiet);
+        }
+        PaintBloomMarks(nodes);
+        const unsigned mask = plugin_.solo();
+        for (int pass : {0, 1}) {                   // the selected tap last: it lies on top where circles touch
+            for (int i = 0; i < ud::kBands; ++i) {
+                if ((focus == i) != (pass == 1) || !DrawnAlone(nodes, i)) {
+                    continue;
+                }
+                const auto& band = state_.seen.patch.band[i];
+                const int x = static_cast<int>(nodes.x[i] + 0.5), y = static_cast<int>(nodes.y[i] + 0.5);
+                const int count = StackCount(nodes, i);
+                const float k = static_cast<float>(graph::StackRadius(1.0, count));
+                const bool picked = focus == i;
+                const unsigned outline = picked || route[i] ? Colours().accent : band.on ? WideFinish::node_outline : WideFinish::node_outline_off;
+                if (count > 1) {                    // a stack: the edge of a second circle behind
+                    const int edge = static_cast<int>(4 * host_.Scale() + 0.5);
+                    g.Disc(x + edge, y - edge, 11.6f * k, WideFinish::node);
+                    g.Disc(x + edge, y - edge, 11.6f * k, WideFinish::node_outline, 1.35f);
+                }
+                g.Disc(x, y, 11.6f * k, picked && band.on ? Colours().accent : route[i] && band.on ? WideFinish::node_route : band.on ? WideFinish::node : Colours().surface);
+                g.Disc(x, y, 11.6f * k, outline, 1.35f);
+                if (picked || (band.on && band.feedback > 0 && ud::GroupHead(state_.seen.patch, i) == i)) {
+                    g.Disc(x, y, 14.4f * k, picked ? Colours().accent : WideFinish::feedback_ring, 0.85f + 0.15f * band.feedback);
+                }
+                if (mask & (1u << i)) {
+                    g.Disc(x, y, 14.5f * k, Colours().solo, 2.3f);
+                }
+                wchar_t number[24];
+                StackLabel(nodes, i, number, 24);
+                const int half = static_cast<int>(Px(12) * k);
+                g.Label({x - half, y - half, x + half, y + half}, number, count > 1 ? V::Caption : V::Strong,
+                        picked && band.on ? Colours().surface : band.on ? Colours().bright : outline);
+            }
+        }
+        const bool connect = drag_ == Drag::Connect;
+        g.Block(InBox(frame), connect && Inside(InBox(frame), mouse_x_, mouse_y_) ? WideFinish::in_connecting : WideFinish::in_box, 5);
+        g.Label(InBox(frame), L"IN", V::Caption, Colours().bright);
+        if (connect) {
+            g.Link(nodes.x[drag_band_], nodes.y[drag_band_], mouse_x_, mouse_y_, Colours().bright, 1.75f, true, true);
+        }
+        if (plugin_.tooltips() && hover_.spot == Spot::Solo) {
+            const wchar_t* help = !SoloAvailable(hover_.band) ? L"Enable the tap and effect to audition"
+                : L"Solo: click     Add / remove: Shift + click     Clear: Esc";
+            g.Label(Box(466, 247, 802, 275), help, V::Caption, Colours().solo, V::Right);
+        } else if (plugin_.tooltips()) {
+            g.Label(Box(477, 247, 802, 275), L"Drag: time / pan     Shift: connect     Double-click: on / off", V::Caption, Colours().muted, V::Right);
+        }
+        g.Block(Box(818, 62, 1104, 278), Colours().panel, 9);
+        const auto& band = state_.seen.patch.band[focus];
+        const int head = ud::GroupHead(state_.seen.patch, focus);
+        const int end = ud::GroupEnd(state_.seen.patch, head);
+        wchar_t text[96], time[32], arrival[32];
+        std::swprintf(text, 96, L"TAP  0%d%ls", focus + 1, band.on ? L"" : L"   /   OFF");
+        g.Label(Box(838, 65, 962, 91), text, V::Strong, Colours().accent, V::Left);
+        if (end > head) {
+            std::swprintf(text, 96, L"GROUP  %d-%d", head + 1, end + 1);
+        } else if (!state_.running) {
+            std::swprintf(text, 96, L"NO AUDIO");
+        } else {
+            std::swprintf(text, 96, L"%.1f kHz", state_.rate / 1000.0);
+        }
+        g.Label(Box(955, 65, 1084, 91), text, V::Caption, Colours().quiet, V::Right);
+        std::wstring route_name = L"IN";
+        for (int i = n - 1; i >= 0; --i) {
+            route_name += L" \u2192 ";
+            route_name += static_cast<wchar_t>(L'1' + chain[i]);
+        }
+        g.Label(Box(838, 90, 1094, 112), route_name.c_str(), n > 6 ? V::Caption : V::Strong, Colours().bright, V::Left);
+        ValueText(Field::Time, static_cast<float>(nodes.arrival_ms[focus]), arrival, 32);
+        ValueText(Field::Time, static_cast<float>(nodes.heard_ms[focus]), time, 32);
+        std::swprintf(text, 96, L"%ls ms", arrival);
+        g.Label(Box(837, 111, 988, 146), text, V::Large, Colours().accent, V::Left);
+        std::swprintf(text, 96, L"+%ls ms", time);
+        g.Label(Box(975, 109, 1085, 129), text, V::Caption, Colours().bright, V::Right);
+        std::swprintf(text, 96, L"Tap %.1f%%", static_cast<double>(band.tap));
+        g.Label(Box(975, 127, 1085, 146), text, V::Caption, Colours().muted, V::Right);
+        wchar_t balance[16];
+        ValueText(Field::Pan, band.pan, balance, 16);
+        std::swprintf(text, 96, L"Pan %ls     FB %.1f     Level %.1f", balance,
+                      static_cast<double>(state_.seen.patch.band[head].feedback), static_cast<double>(band.level));
+        g.Label(Box(838, 147, 1094, 172), nodes.opened[focus] ? L"CONNECT ring opened at IN" : text,
+                V::Strong, nodes.opened[focus] ? WideFinish::opened_text : Colours().muted, V::Left);
+        g.Block(Box(837, 177, 1084, 178), Colours().rule);
+    }
+
+    // Both tables use the same units, grouped values and musical note names.
+    void TapText(int i, Field field, float v, int note, wchar_t (&text)[32]) const {
+        const auto& patch = state_.seen.patch;
+        CellText(patch, i, field, text, 32);
+        if (note) {
+            std::swprintf(text, 32, L"%ls", kNotes[note - 1].name);
+        } else if (field == Field::Pan && text[0] == L'r') {
+            text[0] = L'R';
+        } else if (field == Field::Phase) {
+            std::swprintf(text, 32, L"%ls", v >= 0.5f ? L"Reverse" : L"Normal");
+        } else if (field == Field::Input) {
+            std::swprintf(text, 32, L"%ls", v >= 0.5f ? L"On" : L"Off");
+        } else if (field == Field::Wave) {
+            const wchar_t* wave[] = {L"Sine", L"Triangle", L"Saw up", L"Saw down"};
+            std::swprintf(text, 32, L"%ls", wave[Within(Whole(v), 0, 3)]);
+        } else if (field == Field::Connect && Whole(v) == 0) {
+            std::swprintf(text, 32, L"IN");
+        } else if (field == Field::LowCut || field == Field::HighCut) {
+            if (v == 0) {
+                std::swprintf(text, 32, L"Off");
+            }
+        }
+    }
+
+    void WideGrid() {
+        auto& g = graphics_;
+        g.Block(Box(16, kGridTop, 1104, 631), Colours().surface, 7);
+        const wchar_t* const labels[kGridRows] = {
+            L"Time   ms", L"Low cut", L"High cut", L"Feedback", L"Tap   %", L"Speed", L"Depth", L"Pan",
+            L"Level", L"Connect", L"Group", L"Sync", L"Wave", L"Phase", L"Input"
+        };
+        const int selected = state_.selected_band;
+        const auto& patch = state_.seen.patch;
+        const auto stored = plugin_.Stored(state_.seen.place);
+        const unsigned mask = plugin_.solo();
+        if (mask) {
+            g.Block(SoloClearBox(), hover_.spot == Spot::ClearSolo ? WideFinish::clear_solo_hot : WideFinish::clear_solo, 5);
+            g.Label(SoloClearBox(), L"CLEAR SOLO", V::Caption, Colours().solo);
+        } else {
+            g.Label(Box(32, 286, 144, 316), L"TAP MATRIX", V::Caption, Colours().muted, V::Left);
+        }
+        for (int i = 0; i < ud::kBands; ++i) {
+            const RECT column = HeaderCell(i);
+            if (selected == i) {
+                g.Block({column.left, column.top, column.right, Px(631)}, WideFinish::column, 5);
+            }
+            // Only the numbered button stops at Solo; the selection spans the entire tap.
+            RECT cap = column;
+            RECT solo = SoloCell(i);
+            cap.right = solo.left;
+            const int x = (cap.left + cap.right) / 2;
+            const bool audition = (mask & (1u << i)) != 0;
+            const bool on = patch.band[i].on;
+            g.Block({cap.left, cap.top + Px(4), cap.left + 1, Px(631)}, Colours().rule);
+            InflateRect(&cap, -Px(4), -Px(3));
+            const bool hot = hover_.spot == Spot::Header && hover_.band == i;
+            g.Block(cap, hot ? WideFinish::cap_hot : selected == i ? WideFinish::cap_selected : WideFinish::cap, 4);
+            g.Disc(x - Px(17), (cap.top + cap.bottom) / 2, 3.1f, on ? Colours().accent : Colours().quiet, on ? 0 : 1);
+            wchar_t text[8];
+            std::swprintf(text, 8, L"0%d", i + 1);
+            cap.left += Px(11);
+            g.Label(cap, text, V::Strong, audition ? Colours().solo : on ? Colours().bright : Colours().muted);
+            const bool ready = SoloAvailable(i);
+            const bool hot_solo = ready && hover_.spot == Spot::Solo && hover_.band == i;
+            solo.top += Px(3);
+            solo.bottom -= Px(3);
+            solo.right -= Px(4);
+            g.Block(solo, audition ? Colours().solo : hot_solo ? WideFinish::solo_hot : ready ? WideFinish::solo_ready : WideFinish::solo_off, 4);
+            g.Label(solo, L"S", V::Strong, audition ? WideFinish::solo_text_on : hot_solo ? Colours().solo : ready ? WideFinish::solo_text : WideFinish::solo_text_off);
+        }
+        for (int row = 0; row < kGridRows; ++row) {
+            const Field field = kRows[row];
+            const bool core = field == Field::Time || field == Field::Feedback || field == Field::Pan || field == Field::Level;
+            RECT label = RowBox(row);
+            if (row == 5 || row == 9) {
+                g.Block({label.left, label.top, label.right, label.top + 1}, Colours().rule);
+            }
+            if (core) {
+                g.Block({Px(18), label.top + Px(4), Px(21), label.bottom - Px(4)}, Colours().accent, 1);
+            }
+            label.left = Px(32);
+            label.right = Px(143);
+            g.Label(label, labels[row], core ? V::Strong : V::Regular, core ? Colours().bright : Colours().muted, V::Left);
+            for (int i = 0; i < ud::kBands; ++i) {
+                const auto cell = CellBox(row, i);
+                const bool over = hover_.spot == Spot::Cell && hover_.band == i && hover_.field == field;
+                const bool held = (drag_ == Drag::Value || drag_ == Drag::Choice || drag_ == Drag::Note)
+                                  && drag_band_ == i && drag_field_ == field;
+                if (held || over) {
+                    g.Block(cell, held ? WideFinish::cell_held : Colours().hover, 3);
+                }
+                const int owner = OwnerOf(patch, i, field);
+                const int note = NoteAt(i, field);
+                const bool on = patch.band[i].on;
+                const int control = plugin_.ControlOf(patch, i, field);
+                const float v = ValueOf(patch, i, field);
+                const bool edited = ValueOf(stored, i, field) != v;
+                wchar_t text[32];
+                TapText(i, field, v, note, text);
+                const bool dim = owner != i || !on;
+                const unsigned ink = over || held ? Colours().bright : dim ? Colours().quiet : note ? Colours().accent : edited ? WideFinish::value_edited
+                                     : i == selected && core ? Colours().accent : core ? Colours().bright : WideFinish::value;
+                RECT value = cell;
+                const int cy = (cell.top + cell.bottom) / 2;
+                if (control >= 0) {
+                    g.Block({cell.left + Px(3), cell.top + Px(4), cell.left + Px(6), cell.bottom - Px(4)}, Colours().accent, 1);
+                }
+                if (core) {
+                    const auto bar = TapBar(cell, field, i);
+                    const int x = bar.left, length = bar.right - bar.left;
+                    const float amount = field == Field::Time ? std::log1p(v) / std::log1p(Longest(i))
+                                        : field == Field::Pan ? (v + 10.0f) / 20.0f : v / 10.0f;
+                    const int at = x + static_cast<int>(length * WithinF(amount, 0.0f, 1.0f) + 0.5f);
+                    const unsigned tint = dim ? WideFinish::bar_dim : i == selected || over ? Colours().accent : WideFinish::bar;
+                    g.Stroke(x, cy, x + length, cy, WideFinish::bar_track, 2.5f);
+                    if (field == Field::Pan) {
+                        g.Stroke(x + length / 2, cy - Px(4), x + length / 2, cy + Px(4), Colours().quiet);
+                        g.Disc(at, cy, 3.1f, tint);
+                    } else {
+                        g.Stroke(x, cy, at, cy, tint, 2.5f);
+                    }
+                    value.left = cell.left + Px(48);
+                    value.right -= Px(10);
+                }
+                g.Label(value, text, core ? V::Strong : V::Regular, ink);
+                if (field == Field::Time && owner == i) {
+                    const int timed = TimeControlOf(i);
+                    if (timed >= 0) {
+                        const float proportion = state_.seen.time_scale[plugin_.assignment(timed).band - 1];
+                        g.Stroke(cell.left + Px(5), cell.bottom - Px(1), cell.left + Px(5) + Px(110) * proportion,
+                                 cell.bottom - Px(1), Colours().accent, 1.5f);
+                    }
+                }
+            }
+        }
+    }
+
+    // Matrix: larger cells, no graph. Header and cell rectangles also define the clickable targets.
+    void MatrixGrid() {
+        auto& g = graphics_;
+        const auto& patch = state_.seen.patch;
+        const auto stored = plugin_.Stored(state_.seen.place);
+        const int selected = state_.selected_band;
+        const unsigned mask = plugin_.solo();
+        constexpr unsigned teal = MatrixFinish::teal, orange = MatrixFinish::orange, wash = MatrixFinish::wash;
+        const wchar_t* const labels[kGridRows] = {
+            L"Time", L"Tap", L"Level", L"Pan", L"Feedback", L"Low cut", L"High cut",
+            L"Speed", L"Depth", L"Wave", L"Sync", L"Phase", L"Connect", L"Group", L"Input"
+        };
+        g.Block(Box(15, 65, 1105, 584), Colours().rule, 10);
+        g.Block(Box(16, 66, 1104, 583), Colours().surface, 9);
+        if (mask) {
+            RECT clear = SoloClearBox();
+            InflateRect(&clear, -Px(6), -Px(3));
+            g.Block(clear, hover_.spot == Spot::ClearSolo ? MatrixFinish::clear_solo_hot : MatrixFinish::clear_solo, 5);
+            g.Label(clear, L"CLEAR SOLO", V::Strong, MatrixFinish::clear_solo_text);
+        } else {
+            g.Label(Box(35, 66, 188, 110), L"Tap matrix", V::Header, Colours().bright, V::Left);
+        }
+        for (int i = 0; i < ud::kBands; ++i) {
+            RECT cap = HeaderCell(i);
+            RECT solo = SoloCell(i);
+            const bool picked = selected == i;
+            const bool playing = (mask & (1u << i)) != 0;
+            const bool on = patch.band[i].on;
+            const bool hot = hover_.spot == Spot::Header && hover_.band == i;
+            const bool hot_solo = hover_.spot == Spot::Solo && hover_.band == i;
+            const bool ready = SoloAvailable(i);
+            const RECT column = {cap.left + Px(2), cap.top + Px(5), cap.right - Px(2), Px(578)};
+            if (picked) {
+                g.Block(column, wash, 6);
+            }
+            if (!on) {                              // off: the whole column greys and is hatched, under its values
+                if (!picked) {
+                    g.Block(RECT{column.left, cap.bottom, column.right, column.bottom}, MatrixFinish::off_column, 6);
+                }
+                g.PushClip(RECT{column.left, cap.bottom, column.right, column.bottom});
+                const int height = static_cast<int>(column.bottom - cap.bottom);
+                for (int x = static_cast<int>(column.left) - height; x < column.right; x += Px(9)) {
+                    g.Stroke(x, column.bottom, x + height, cap.bottom, picked ? MatrixFinish::bar_track_picked : MatrixFinish::off_hatch, 1.0f);
+                }
+                g.PopClip();
+            }
+            if (i != 0) {
+                g.Block({cap.left, cap.bottom, cap.left + 1, Px(572)}, MatrixFinish::column_rule);
+            }
+            cap.right = solo.left;
+            InflateRect(&cap, -Px(4), -Px(5));
+            const unsigned background = picked ? (hot ? MatrixFinish::orange_hot : orange) : hot ? MatrixFinish::cap_hot : on ? MatrixFinish::cap_on : MatrixFinish::cap_off;
+            g.Block(cap, background, 5);
+            if (!on && !picked) {
+                g.Frame(cap, MatrixFinish::cap_off_edge, 1, 5);
+            }
+            const int x = (cap.left + cap.right) / 2;
+            g.Disc(x - Px(16), (cap.top + cap.bottom) / 2, 3.7f, picked ? MatrixFinish::cap_text_picked : on ? teal : Colours().quiet, on ? 0 : 1.2f);
+            wchar_t count[8];
+            std::swprintf(count, 8, L"0%d", i + 1);
+            cap.left += Px(13);
+            g.Label(cap, count, V::Header, picked ? MatrixFinish::cap_text_picked : on ? Colours().bright : Colours().muted);
+            solo.top += Px(5);
+            solo.bottom -= Px(5);
+            solo.right -= Px(4);
+            g.Block(solo, playing ? MatrixFinish::solo_on : hot_solo && ready ? MatrixFinish::solo_hot : ready ? MatrixFinish::solo_ready : MatrixFinish::solo_off, 5);
+            g.Label(solo, L"S", V::Strong, playing ? MatrixFinish::solo_text_on : ready ? Colours().muted : MatrixFinish::solo_text_off);
+        }
+        for (int row = 0; row < kGridRows; ++row) {
+            const Field field = kRows[row];
+            const RECT area = RowBox(row);
+            const wchar_t* category = row == 0 ? L"TAPS" : row == 5 ? L"TONE" : row == 7 ? L"MOD" : row == 12 ? L"LINK" : nullptr;
+            if (category) {
+                if (row) {
+                    g.Block({Px(32), area.top - Px(3), Px(1088), area.top - Px(3) + 1}, Colours().rule);
+                }
+                g.Label({Px(35), area.top, Px(87), area.bottom}, category, V::Caption, Colours().accent, V::Left);
+            }
+            g.Label({Px(93), area.top, Px(180), area.bottom}, labels[row], V::Strong, Colours().bright, V::Left);
+            if (row < 2) {
+                g.Label({Px(151), area.top, Px(178), area.bottom}, row ? L"%" : L"ms", V::Caption, Colours().muted, V::Right);
+            }
+            for (int i = 0; i < ud::kBands; ++i) {
+                RECT cell = CellBox(row, i);
+                const bool over = hover_.spot == Spot::Cell && hover_.band == i && hover_.field == field;
+                const bool held = (drag_ == Drag::Value || drag_ == Drag::Choice || drag_ == Drag::Note)
+                                  && drag_band_ == i && drag_field_ == field;
+                const bool picked = i == selected;
+                const bool dim = !patch.band[i].on || OwnerOf(patch, i, field) != i;
+                const float value = ValueOf(patch, i, field);
+                const int note = NoteAt(i, field);
+                const int control = plugin_.ControlOf(patch, i, field);
+                const bool edited = value != ValueOf(stored, i, field);
+                const int cy = (cell.top + cell.bottom) / 2;
+                const int cx = (cell.left + cell.right) / 2;
+                if (over || held) {
+                    g.Block(cell, held ? MatrixFinish::cell_held : Colours().hover, 4);
+                    if (held) {
+                        g.Block({cell.left, cell.bottom - Px(2), cell.right, cell.bottom}, orange);
+                    }
+                }
+                if (control >= 0) {
+                    g.Block({cell.left + Px(4), cell.top + Px(6), cell.left + Px(7), cell.bottom - Px(6)}, teal, 1);
+                }
+                if (edited && !note && control < 0) {
+                    g.Disc(cell.right - Px(8), cy, 2, orange);
+                }
+                wchar_t text[32];
+                TapText(i, field, value, note, text);
+                if (field == Field::Connect && Whole(value) > 0) {
+                    std::swprintf(text, 32, L"Tap %d", Whole(value));
+                }
+                const unsigned ink = dim ? Colours().quiet : note ? teal : picked ? Colours().accent : row == 0 ? Colours().bright : MatrixFinish::value;
+                const bool slider = Fader(field);
+                if (slider) {
+                    const auto bar = TapBar(cell, field, i);
+                    const int x = bar.left, length = bar.right - bar.left;
+                    const bool pan = field == Field::Pan;
+                    const float ratio = pan ? (value + 10.0f) / 20.0f : value / 10.0f;
+                    const int end = x + static_cast<int>(length * WithinF(ratio, 0.0f, 1.0f) + 0.5f);
+                    const unsigned tint = dim ? MatrixFinish::bar_dim : picked ? orange : teal;
+                    g.Block({x, cy - Px(2), x + length, cy + Px(2)}, picked ? MatrixFinish::bar_track_picked : MatrixFinish::bar_track, 2);
+                    if (pan) {
+                        g.Stroke(x + length / 2, cy - Px(5), x + length / 2, cy + Px(5), Colours().muted);
+                        g.Disc(end, cy, 3.6f, tint);
+                    } else if (end > x) {
+                        g.Block({x, cy - Px(2), end, cy + Px(2)}, tint, 2);
+                    }
+                    g.Label({cell.left + Px(50), cell.top, cell.right - Px(17), cell.bottom}, text, V::Strong, ink, V::Right);
+                } else if (field == Field::Input) {
+                    const bool on = value >= 0.5f;
+                    g.Block({cx - Px(24), cy - Px(10), cx + Px(24), cy + Px(10)},
+                            picked ? MatrixFinish::choice_picked : on ? MatrixFinish::choice_on : MatrixFinish::choice_off, 5);
+                    g.Label(cell, text, V::Strong, dim ? Colours().muted : picked ? Colours().accent : on ? MatrixFinish::choice_text_on : Colours().muted);
+                } else if ((field == Field::LowCut || field == Field::HighCut) && std::wcscmp(text, L"Off") == 0) {
+                    // a filter off: a chip, so that it reads as a state and not as a value
+                    g.Block({cx - Px(22), cy - Px(9), cx + Px(22), cy + Px(9)}, picked ? MatrixFinish::filter_off_picked : MatrixFinish::filter_off, 5);
+                    g.Label(cell, text, V::Strong, picked ? Colours().accent : Colours().muted);
+                } else {
+                    g.Label(cell, text, row == 0 ? V::Header : picked ? V::Strong : V::Regular, ink);
+                }
+                if (field == Field::Time && OwnerOf(patch, i, field) == i) {
+                    const int scaled = TimeControlOf(i);
+                    if (scaled >= 0) {
+                        const float scale = state_.seen.time_scale[plugin_.assignment(scaled).band - 1];
+                        const int x = cell.left + Px(8);
+                        g.Stroke(x, cell.bottom - Px(2), x + Px(kCellWidth - 16) * scale, cell.bottom - Px(2), teal, 2);
+                    }
+                }
+            }
+        }
+    }
+
+    // Per-window visual pulses. Peak detection follows the actual delay-line input, but motion is
+    // deliberately slower than a short delay. Keep the pulse speed fixed through a live Time edit.
+    struct Flight {
+        unsigned serial = 0;
+        int head = -1, source = -2;
+        std::uint64_t updated = 0, last_signal = 0;
+        float duration = 0, strength = 0, phase = 0;
+    };
+    Flight flight_[ud::kBands] = {};
+    bool moving_ = false;
+
+    void ResetFlow() {
+        for (int i = 0; i < ud::kBands; ++i) {
+            flight_[i] = Flight{};
+            flight_[i].serial = plugin_.flow()[ud::GroupHead(state_.seen.patch, i)].serial;
+        }
+        moving_ = false;
+    }
+
+    void AdvanceFlow(bool place_changed) {
+        auto& meter = plugin_.flow();
+        const bool was_moving = moving_;
+        const bool enabled = meter.Enabled() && !plugin_.shown_bypass();
+        if (!enabled || place_changed) {
+            if (was_moving || place_changed) {
+                ResetFlow();
+            }
+            if (meter.Enabled()) {
+                meter.Update();                         // discard peaks belonging to the previous patch
+                ResetFlow();
+            }
+        } else {
+            meter.Update();
+            const auto& patch = state_.seen.patch;
+            const std::uint64_t now = NowMs();
+            moving_ = false;
+            for (int i = 0; i < ud::kBands; ++i) {
+                auto& f = flight_[i];
+                const int head = ud::GroupHead(patch, i);
+                const int source = patch.band[head].connect;
+                const auto& sample = meter[head];
+                if (!patch.band[i].on || !patch.band[head].input_on ||
+                    (f.head >= 0 && (f.head != head || f.source != source))) {
+                    f = Flight{};
+                    f.serial = sample.serial;
+                    continue;
+                }
+                f.head = head;
+                f.source = source;
+                const bool heard = sample.serial != f.serial;
+                f.serial = sample.serial;
+                if (heard) {
+                    f.last_signal = now;
+                }
+                // Integrate only the elapsed interval. A live speed edit never moves an existing pulse backwards.
+                if (f.duration > 0) {
+                    f.phase += static_cast<float>(now - f.updated) * (plugin_.motion().speed * 0.01f) / f.duration;
+                }
+                f.updated = now;
+                if (heard && (!f.duration || f.phase >= 1.0f)) {
+                    const double ms = GroupMs(state_.seen, i) * patch.band[i].tap / 100.0;
+                    f.duration = WithinF(450.0f + 32.0f * static_cast<float>(std::sqrt(ms)), 460.0f, 1560.0f);
+                    f.phase = 0;
+                    f.strength = sample.strength;
+                } else if (heard) {
+                    f.strength += 0.35f * (sample.strength - f.strength);
+                } else if (f.phase >= 1.0f || now - f.last_signal > 1080) {
+                    f.duration = 0;
+                }
+                if (f.duration > 0) {
+                    moving_ = true;
+                }
+            }
+        }
+        if ((moving_ || was_moving) && host_.Shown()) {
+            const RECT plot = Box(72, 132, 713, 459);
+            host_.Invalidate(&plot);
+        }
+    }
+
+    /// Atavachron's map: the album's angular planes and its time disc, faint, under the grid - its colours, not its
+    /// picture.
+    void CoverFacets() {
+        auto& g = graphics_;
+        const auto shape = [&](std::initializer_list<POINT> design, unsigned colour, float opacity) {
+            POINT points[8] = {};
+            int count = 0;
+            for (const POINT& p : design) {
+                if (count < 8) {
+                    points[count++] = POINT{Px(p.x), Px(p.y)};
+                }
+            }
+            g.Opacity(opacity);
+            g.Polygon(points, count, colour);
+        };
+        shape({{420, 62}, {700, 62}, {726, 88}, {726, 330}}, 0xc9c4cf, 0.045f);             // a plane falling from the top right
+        shape({{18, 400}, {300, 578}, {30, 578}, {18, 566}}, 0xc9c4cf, 0.035f);             // and one rising at the bottom left
+        shape({{530, 62}, {566, 62}, {290, 578}, {254, 578}}, 0x4f62b8, 0.05f);             // a blue shard across
+        g.Opacity(0.07f);
+        g.Disc(Px(548), Px(300), 168.0f, 0xc9c4cf, 1.2f);                                   // the time disc
+        g.Opacity(0.035f);
+        g.Disc(Px(548), Px(300), 166.0f, 0x4f62b8);
+        g.Opacity(1.0f);
+    }
+
+    // Selection stays pinned while the mouse travels to the inspector; hover only previews a node.
+    void ModernMap() {
+        auto& g = graphics_;
+        const auto& patch = state_.seen.patch;
+        const int focus = state_.selected_band;
+        const GraphFrame frame = FitGraph();
+        const GraphNodes nodes = DrawnNodes(frame);
+        const int left = static_cast<int>(frame.left), right = static_cast<int>(frame.right);
+        const int top = static_cast<int>(frame.top), bottom = static_cast<int>(frame.bottom);
+        const unsigned mask = plugin_.solo();
+        int count = 0;
+        bool tray = false;
+        for (int i = 0; i < ud::kBands; ++i) {
+            count += patch.band[i].on ? 1 : 0;
+            tray = tray || nodes.tray[i];
+        }
+        g.Block(Box(16, 62, 726, 580), Colours().surface, 11);
+        if (Dusk()) {
+            g.Bloom(Px(358), Px(401), Px(337), Px(139), Toned(Mod::map_glow), 0.12f);
+        }
+        if (Cover()) {
+            CoverFacets();
+        }
+        wchar_t text[96];
+        g.Label(Box(36, 73, 195, 109), L"Arrival map", V::Title, Colours().bright, V::Left);
+        std::swprintf(text, 96, L"%d / 8 active", count);
+        g.Label(Box(172, 76, 390, 109), wiring_ ? L"Pick a source or IN" : text, V::Strong, wiring_ ? Colours().accent : Colours().muted, V::Left);
+        if (mask) {
+            g.Block(SoloClearBox(), hover_.spot == Spot::ClearSolo ? Toned(Mod::clear_solo_hot) : Toned(Mod::clear_solo), 6);
+            g.Label(SoloClearBox(), L"Clear Solo", V::Strong, Colours().solo);
+        }
+        g.Block(ConnectBox(), wiring_ ? Colours().accent : hover_.spot == Spot::Wire ? Colours().hover : Toned(Mod::button), 6);
+        g.Label(ConnectBox(), wiring_ ? L"Cancel" : L"Connect", V::Strong, wiring_ ? Colours().surface : Colours().bright);
+        g.Block(FitBox(), fit_short_ ? Toned(Mod::fit_on) : hover_.spot == Spot::Fit ? Colours().hover : Toned(Mod::button), 6);
+        g.Label(FitBox(), fit_short_ ? L"Fit  \u2713" : L"Fit", V::Strong, fit_short_ ? Colours().accent : Colours().bright);
+        const wchar_t* const pan[] = {L"L10", L"L5", L"C", L"R5", L"R10"};
+        for (int i = 0; i <= 20; ++i) {
+            const int x = left + (right - left) * i / 20;
+            if (i % 5 == 0) {
+                g.Stroke(x, top, x, bottom, i == 10 ? Toned(Mod::grid_centre) : Toned(Mod::grid));
+                g.Label({x - Px(22), Px(115), x + Px(22), Px(138)}, pan[i/5], V::Caption, Colours().muted);
+            } else {
+                for (int j = 0; j < 16; ++j) {
+                    g.Disc(x, top + j * (bottom - top) / 16, 0.8f, Toned(Mod::grid_dot));
+                }
+            }
+        }
+        int last = bottom + Px(28);
+        for (int ms : {0, 1, 3, 10, 30, 100, 300, 700, 1000, 3000, 6000, 10000}) {
+            const int y = static_cast<int>(bottom - Rise(ms, frame.longest_ms) * (bottom - top));
+            if (y < top || last - y < Px(27)) {
+                continue;
+            }
+            std::swprintf(text, 96, ms < 1000 ? L"%d ms" : L"%d s", ms < 1000 ? ms : ms / 1000);
+            g.Label({Px(19), y - Px(11), left - Px(23), y + Px(11)}, text, V::Caption, Colours().muted, V::Right);
+            g.Stroke(left, y, right, y, ms == 0 ? Toned(Mod::grid_zero) : Toned(Mod::grid_line));
+            last = y;
+        }
+        const int input = static_cast<int>(frame.in_x());
+        g.Stroke(input, bottom, input, InBox(frame).top, Toned(Mod::in_stem), 2);
+        PaintBloomPlate(frame);
+        bool route[ud::kBands] = {};
+        int chain[ud::kBands] = {}, n = 0;
+        for (int i = focus; i >= 0 && !route[i] && n < ud::kBands; i = nodes.parent[i]) {
+            route[i] = true;
+            chain[n++] = i;
+        }
+        for (int priority : {0, 1}) {
+            for (int i = 0; i < ud::kBands; ++i) {
+                if (nodes.tray[i] || route[i] != (priority == 1)) {
+                    continue;
+                }
+                const int parent = nodes.parent[i], head = ud::GroupHead(patch, i);
+                const double x = parent < 0 ? frame.in_x() : nodes.x[parent];
+                const double y = parent < 0 ? frame.in_y() : nodes.y[parent];
+                const unsigned ink = nodes.opened[i] ? Toned(Mod::link_opened) : route[i] ? Colours().accent : i == under_node_ ? Toned(Mod::link_hot) : Toned(Mod::link);
+                const double bend = LinkBend(nodes, i);
+                if (!patch.band[i].on || nodes.opened[i]) {
+                    g.Link(x, y, nodes.x[i], nodes.y[i], ink, 1.6f, true, true, bend);
+                } else {
+                    g.Route(x, y, nodes.x[i], nodes.y[i], ink, route[i] ? 2.55f : 1.45f, bend);
+                }
+                const auto& pulse = flight_[i];
+                if (moving_ && pulse.duration && patch.band[i].on && patch.band[head].input_on && pulse.head == head
+                    && pulse.source == patch.band[head].connect && !wiring_ && drag_ != Drag::Connect) {
+                    g.Signal(x, y, nodes.x[i], nodes.y[i], pulse.phase, pulse.strength,
+                             plugin_.motion().brightness * 0.01f, route[i], nodes.opened[i], Dusk() || Cover(), bend);
+                }
+                if (head != i && !nodes.tray[head]) {
+                    g.Link(nodes.x[head], nodes.y[head], nodes.x[i], nodes.y[i], Toned(Mod::group_link), 1.4f, true, false);
+                }
+            }
+        }
+        if (tray) {
+            g.Label(Box(30, 457, 56, 492), L"Off", V::Caption, Colours().quiet);
+        }
+        const bool connecting = wiring_ || drag_ == Drag::Connect;
+        g.Block(InBox(frame), connecting ? Toned(Mod::in_connecting) : Toned(Mod::in_box), 6);
+        g.Label(InBox(frame), L"IN", V::Strong, connecting ? Colours().accent : Colours().bright);
+        if (drag_ == Drag::Connect) {
+            g.Link(mouse_x_, mouse_y_, nodes.x[drag_band_], nodes.y[drag_band_], Colours().bright, 1.8f, true, true);
+        }
+        PaintBloomMarks(nodes);
+        for (int pass : {0, 1}) {
+            for (int i = 0; i < ud::kBands; ++i) {
+                const bool picked = focus == i;
+                if (picked != (pass == 1) || !DrawnAlone(nodes, i)) {
+                    continue;
+                }
+                const bool active = patch.band[i].on, solo = (mask & (1u << i)) != 0;
+                const bool hot = i == under_node_ || (hover_.spot == Spot::Pick && hover_.band == i);
+                const int x = static_cast<int>(nodes.x[i] + 0.5), y = static_cast<int>(nodes.y[i] + 0.5);
+                const int count = StackCount(nodes, i);
+                const float k = static_cast<float>(graph::StackRadius(1.0, count));
+                const unsigned outline = hot ? Colours().bright : route[i] ? Colours().accent : active ? Toned(Mod::node_outline) : Toned(Mod::node_outline_off);
+                if ((Dusk() || Cover()) && picked && active) {
+                    g.Bloom(x, y, Px(43), Px(43), Toned(Mod::node_glow), Cover() ? 0.26f : 0.21f);
+                }
+                if (picked || solo) {
+                    g.Disc(x, y, 19 * k, solo ? Colours().solo : outline, 1.8f);
+                }
+                if (count > 1) {                    // a stack: the edge of a second circle behind
+                    const int edge = static_cast<int>(5 * host_.Scale() + 0.5);
+                    g.Disc(x + edge, y - edge, 15 * k, Toned(Mod::node));
+                    g.Disc(x + edge, y - edge, 15 * k, Toned(Mod::node_outline), 1.7f);
+                }
+                g.Disc(x, y, 15 * k, picked && active ? Colours().accent : route[i] ? Toned(Mod::node_route) : hot ? Colours().hover : active ? Toned(Mod::node) : Colours().surface);
+                g.Disc(x, y, 15 * k, outline, 1.7f);
+                wchar_t digit[24];
+                StackLabel(nodes, i, digit, 24);
+                const int half = static_cast<int>(Px(15) * k);
+                g.Label({x - half, y - half, x + half, y + half}, digit, count > 1 ? V::Strong : V::Header,
+                        picked && active ? Colours().surface : active ? Colours().bright : Colours().muted);
+            }
+        }
+        wchar_t arrival[32], delta[32], balance[32];
+        ValueText(Field::Time, static_cast<float>(nodes.arrival_ms[focus]), arrival, 32);
+        ValueText(Field::Time, static_cast<float>(nodes.heard_ms[focus]), delta, 32);
+        TapText(focus, Field::Pan, patch.band[focus].pan, 0, balance);
+        std::swprintf(text, 96, L"%ls ms", arrival);
+        // Try all four corners of the node. Never hide another tap to show the readout.
+        if (!nodes.tray[focus] && !connecting) {
+            const int x = static_cast<int>(nodes.x[focus]), y = static_cast<int>(nodes.y[focus]);
+            for (int corner : {0, 1, 2, 3}) {
+                const int a = x + ((corner & 1) ? -Px(130) : Px(20));
+                const int b = y + ((corner & 2) ? Px(12) : -Px(43));
+                RECT tag = {a, b, a + Px(110), b + Px(31)};
+                if (a < left - Px(5) || tag.right > Px(715) || b < top - Px(12) || tag.bottom > bottom + Px(10)) {
+                    continue;
+                }
+                RECT avoid = tag;
+                InflateRect(&avoid, Px(21), Px(21));
+                bool blocked = false;
+                for (int i = 0; i < ud::kBands; ++i) {
+                    blocked = blocked || (i != focus && Inside(avoid, static_cast<int>(nodes.x[i]), static_cast<int>(nodes.y[i])));
+                }
+                if (!blocked) {
+                    g.Block(tag, Toned(Mod::node_route), 6);
+                    g.Label(tag, text, V::Header, Colours().accent);
+                    break;
+                }
+            }
+        }
+        g.Block(Box(35, 498, 707, 499), Colours().rule);
+        std::wstring name = L"IN";
+        for (int i = n - 1; i >= 0; --i) {
+            name += L" \u2192 ";
+            name += static_cast<wchar_t>(L'1' + chain[i]);
+        }
+        const auto readout = [&](int x, int end, const wchar_t* title, const wchar_t* value, unsigned ink, bool small = false) {
+            if (x > 36) {
+                g.Block(Box(x - 18, 517, x - 17, 565), Colours().rule);
+            }
+            g.Label(Box(x, 508, end, 532), title, V::Caption, Colours().muted, V::Left);
+            g.Label(Box(x, 531, end, 568), value, small ? V::Caption : V::Title, ink, V::Left);
+        };
+        readout(36, 277, nodes.opened[focus] ? L"SOURCE  /  RING OPENED" : L"SOURCE", name.c_str(), Colours().accent, n > 5);
+        readout(457, 583, L"ARRIVAL", patch.band[focus].on ? text : L"Off", Colours().bright);
+        readout(616, 712, L"PAN", balance, Colours().bright);
+        wchar_t source[24];
+        std::swprintf(source, 24, nodes.parent[focus] < 0 ? L"FROM INPUT" : L"FROM TAP %d", nodes.parent[focus] + 1);
+        std::swprintf(text, 96, L"+%ls ms", delta);
+        readout(301, 436, source, text, Colours().bright);
+    }
+
+    static constexpr const wchar_t* kPages[] = {L"Filters", L"Modulation", L"Routing"};
+    static const wchar_t* InspectorName(Field field) {
+        switch (field) {
+            case Field::Time: return L"TIME";
+            case Field::Tap: return L"TAP";
+            case Field::Pan: return L"Pan";
+            case Field::Feedback: return L"Feedback";
+            case Field::Level: return L"Level";
+            case Field::LowCut: return L"Low cut";
+            case Field::HighCut: return L"High cut";
+            case Field::Speed: return L"Speed";
+            case Field::Depth: return L"Depth";
+            case Field::Wave: return L"Wave";
+            case Field::Sync: return L"Sync";
+            case Field::Connect: return L"Source";
+            case Field::Group: return L"Group";
+            case Field::Input: return L"Input";
+            case Field::Phase: return L"Phase";
+            default: return L"";
+        }
+    }
+    void ModernPanel() {
+        auto& g = graphics_;
+        const auto& patch = state_.seen.patch;
+        const int focus = state_.selected_band;
+        const bool enabled = patch.band[focus].on;
+        const int head = ud::GroupHead(patch, focus), last = ud::GroupEnd(patch, head);
+        const unsigned mask = plugin_.solo();
+        const bool solo = (mask & (1u << focus)) != 0;
+        wchar_t title[32];
+        std::swprintf(title, 32, L"Tap 0%d", focus + 1);
+        g.Block(Box(738, 62, 1104, 580), Colours().panel, 11);
+        g.Label(Box(756, 70, 846, 110), title, V::Title, Colours().bright, V::Left);
+        if (last > head) {
+            std::swprintf(title, 32, L"Group %d-%d", head + 1, last + 1);
+            g.Label(Box(835, 72, 928, 109), title, V::Caption, Colours().muted, V::Left);
+        }
+        g.Block(SoloCell(focus), solo ? Colours().solo : hover_.spot == Spot::Solo && SoloAvailable(focus) ? Toned(Mod::solo_hot) : Toned(Mod::solo_idle), 6);
+        g.Label(SoloCell(focus), L"Solo", V::Strong, solo ? Colours().surface : SoloAvailable(focus) ? Colours().bright : Colours().quiet);
+        if (hover_.spot == Spot::Header) {
+            g.Block(HeaderCell(focus), Colours().hover, 6);
+        }
+        g.Label(Box(1010, 76, 1041, 107), enabled ? L"On" : L"Off", V::Strong, enabled ? Colours().accent : Colours().muted);
+        g.Block(Box(1045, 80, 1087, 103), enabled ? Colours().accent : Toned(Mod::switch_off), 12);
+        g.Disc(Px(enabled ? 1075 : 1057), Px(91) + 0.5f, 8, Colours().surface);
+        for (int i = 0; i < ud::kBands; ++i) {
+            const RECT box = PickBox(i);
+            const bool active = patch.band[i].on;
+            const bool hot = hover_.spot == Spot::Pick && hover_.band == i;
+            g.Block(box, i == focus ? Colours().accent : hot ? Colours().hover : Toned(Mod::pick), 6);
+            const wchar_t number[] = {static_cast<wchar_t>(L'1' + i), 0};
+            g.Label(box, number, V::Header, i == focus ? Colours().surface : active ? Colours().bright : Colours().quiet);
+            if (mask & (1u << i)) {
+                g.Block({box.left + Px(6), box.bottom - Px(5), box.right - Px(6), box.bottom - Px(2)}, Colours().solo, 1.5f);
+            } else if (!active) {
+                g.Stroke(box.left + Px(9), box.bottom - Px(8), box.right - Px(9), box.top + Px(8), i == focus ? Colours().surface : Colours().quiet, 1.3f);
+            }
+        }
+        for (int i = 0; i < 3; ++i) {
+            const bool hot = hover_.spot == Spot::Page && hover_.action == i;
+            g.Block(PageBox(i), page_ == i ? Toned(Mod::page_on) : hot ? Colours().hover : Toned(Mod::page), 6);
+            g.Label(PageBox(i), kPages[i], V::Strong, page_ == i ? Colours().accent : Colours().muted);
+        }
+        for (Field field : kExpertOrder) {
+            const RECT r = InspectorBox(field);
+            if (IsRectEmpty(&r)) {
+                continue;
+            }
+            const bool over = hover_.spot == Spot::Cell && hover_.field == field;
+            const bool held = (drag_ == Drag::Value || drag_ == Drag::Choice || drag_ == Drag::Note) && drag_field_ == field;
+            const bool primary = field == Field::Time || field == Field::Tap;
+            const float value = ValueOf(patch, focus, field);
+            const int note = NoteAt(focus, field);
+            const int control = plugin_.ControlOf(patch, focus, field);
+            const int x = r.left + Px(12), end = r.right - Px(12), y = r.top;
+            const wchar_t* label = InspectorName(field);
+            wchar_t text[32];
+            TapText(focus, field, value, note, text);
+            if (!Fader(field) || over || held) {
+                g.Block(r, held ? Toned(Mod::card_held) : over ? Colours().hover : Toned(Mod::card), 7);
+            }
+            if (control >= 0) {
+                g.Block({r.left + Px(2), y + Px(7), r.left + Px(5), r.bottom - Px(7)}, Colours().accent, 1);
+            }
+            if (primary) {
+                g.Label({x, y + Px(2), end, y + Px(26)}, label, V::Caption, Colours().muted, V::Left);
+                g.Label({x, y + Px(19), end, r.bottom - Px(2)}, text, note ? V::Title : V::Value, note ? Colours().accent : Colours().bright, V::Left);
+                if (!note) {
+                    g.Label({x, y + Px(24), end, r.bottom - Px(2)}, field == Field::Time ? L"ms" : L"%", V::Header, Colours().muted, V::Right);
+                }
+            } else if (Fader(field)) {
+                const bool pan = field == Field::Pan;
+                const float t = pan ? (value + 10.0f) / 20.0f : value / 10.0f;
+                const int at = x + Whole((end - x) * WithinF(t, 0.0f, 1.0f)), mid = (x + end) / 2;
+                const int line = y + Px(39);
+                const RECT caption = {x, y + Px(1), end, y + Px(27)};
+                g.Label(caption, label, V::Header, Colours().bright, V::Left);
+                g.Label(caption, text, V::Header, Colours().accent, V::Right);
+                g.Stroke(x, line, end, line, Toned(Mod::slider_track), 4);
+                g.Stroke(pan ? mid : x, line, at, line, Colours().accent, 4);
+                if (pan) {
+                    g.Stroke(mid, line - Px(5), mid, line + Px(5), Colours().muted, 1.4f);
+                }
+                g.Disc(at, line, over || held ? 8 : 6.4f, Colours().accent);
+            } else {
+                g.Label({x, y + Px(1), end, y + Px(23)}, label, V::Caption, Colours().muted, V::Left);
+                if (field == Field::Connect && value > 0) {
+                    std::swprintf(text, 32, L"Tap %d", Whole(value));
+                }
+                g.Label({x, y + Px(19), end, r.bottom - Px(page_ ? 0 : 24)}, text, page_ ? V::Header : V::Large,
+                        note || (field == Field::Input && value > 0) ? Colours().accent : Colours().bright, V::Left);
+                if (!page_) {
+                    const int line = r.bottom - Px(21);
+                    const int at = x + Whole((end - x) * WithinF(value * 0.1f, 0.0f, 1.0f));
+                    g.Stroke(x, line, end, line, Colours().rule, 3);
+                    g.Stroke(x, line, at, line, Colours().accent, 3);
+                    g.Disc(at, line, 4.7f, value > 0 ? Colours().accent : Colours().muted);
+                } else if (IsChoice(field)) {
+                    const wchar_t* icon = field == Field::Input || field == Field::Phase ? L"\u21c4" : L"\u25be";
+                    g.Label({end - Px(18), y, end, r.bottom}, icon, V::Strong, Colours().muted, V::Right);
+                }
+            }
+        }
+    }
+
+    void FullWidthFooter() {
+        auto& g = graphics_;
+        g.Block(Box(0, 592, kViewWidth, 700), Colours().panel);
+        g.Block(Box(0, 592, kViewWidth, 593), Colours().rule);
+        const wchar_t* const titles[] = {L"EFFECT", L"DIRECT", L"DIRECT PAN", L"PATCH LEVEL", L"TEMPO"};
+        for (int index = 0; index < 5; ++index) {
+            const bool tempo = index == 4;
+            const Field field = tempo ? Field::Time : kWholeFields[index];
+            const RECT cell = tempo ? TempoCell() : WholeCell(index);
+            const bool over = tempo ? hover_.spot == Spot::Tempo : hover_.spot == Spot::Whole && hover_.field == field;
+            const bool held = tempo ? drag_ == Drag::Tempo : drag_ == Drag::Value && drag_field_ == field;
+            const bool assigned = !tempo && plugin_.ControlOf(state_.seen.patch, 0, field) >= 0;
+            if (held || over) {
+                g.Block(cell, held ? (Modern ? Toned(Mod::footer_held) : MatrixFinish::footer_held) : Colours().hover, 6);
+            }
+            const int x = cell.left + Px(9), end = cell.right - Px(9);
+            g.Label({x, Px(603), end, Px(625)}, titles[index], V::Caption, Colours().muted, V::Left);
+            if (assigned) {
+                g.Disc(end - Px(4), Px(614), 3.1f, Modern ? Colours().accent : MatrixFinish::teal);
+            }
+            wchar_t text[32];
+            if (tempo) {
+                std::swprintf(text, 32, L"%.1f", static_cast<double>(state_.seen.bpm));
+                g.Label({x, Px(627), end, Px(662)}, text, V::Large, Colours().bright, V::Left);
+                g.Label({x, Px(662), end, Px(683)}, L"BPM", V::Caption, Colours().muted, V::Left);
+                continue;
+            }
+            const float v = ValueOf(state_.seen.patch, 0, field);
+            const bool pan = field == Field::DirectPan;
+            const bool level = field == Field::PatchLevel;
+            if (level) {
+                std::swprintf(text, 32, L"%.1f dB", static_cast<double>(v));
+            } else {
+                CellText(state_.seen.patch, 0, field, text, 32);
+                if (pan && text[0] == L'r') {
+                    text[0] = L'R';
+                }
+            }
+            g.Label({x, Px(627), end, Px(663)}, text, level ? V::Header : V::Large, Colours().bright, V::Left);
+            const auto track = FooterTrack(field);
+            const int at = track.Thumb(v);
+            g.Stroke(track.left, track.line, track.right, track.line, Colours().rule, 3.5f);
+            g.Stroke(pan ? track.Thumb(0) : track.left, track.line, at, track.line, index == 0 ? Colours().accent : Colours().muted, 3.5f);
+            g.Block({at - Px(2), track.line - Px(6), at + Px(2), track.line + Px(6)}, Colours().bright, 1);
+        }
+        const bool sync = plugin_.sync_host();
+        const bool hot = hover_.spot == Spot::Sync;
+        const unsigned sync_fill = Modern ? (sync ? Toned(Mod::sync_on) : hot ? Colours().hover : Toned(Mod::button))
+                                          : (sync ? MatrixFinish::sync_on : hot ? MatrixFinish::sync_hot : MatrixFinish::sync_idle);
+        g.Block(Box(713, 615, 810, 668), sync_fill, 7);
+        g.Label(Box(713, 616, 810, 642), L"Host sync", V::Strong, sync ? (Modern ? Toned(Mod::sync_label) : MatrixFinish::sync_label) : Colours().bright);
+        g.Label(Box(713, 641, 810, 663), sync ? L"ON" : L"OFF", V::Caption,
+                sync ? (Modern ? Toned(Mod::sync_on_text) : MatrixFinish::sync_state) : Colours().muted);
+        g.Block(Box(818, 607, 819, 681), Colours().rule);
+    }
+
+    void WideFooter() {
+        auto& g = graphics_;
+        const wchar_t* const names[] = {L"EFFECT", L"DIRECT", L"DIRECT PAN", L"PATCH LEVEL", L"BPM"};
+        for (int i = 0; i < 5; ++i) {
+            const bool tempo = i == 4;
+            const RECT cell = tempo ? TempoCell() : WholeCell(i);
+            const Field field = tempo ? Field::Time : kWholeFields[i];
+            const bool hot = tempo ? hover_.spot == Spot::Tempo : hover_.spot == Spot::Whole && hover_.field == field;
+            const bool held = tempo ? drag_ == Drag::Tempo : drag_ == Drag::Value && drag_field_ == field;
+            const int control = tempo ? -1 : plugin_.ControlOf(state_.seen.patch, 0, field);
+            g.Block(cell, held || hot ? Colours().hover : Colours().panel, 6);
+            if (control >= 0) {
+                g.Block({cell.left + Px(4), cell.top + Px(6), cell.left + Px(7), cell.bottom - Px(6)}, Colours().accent);
+            }
+            RECT content = cell;
+            InflateRect(&content, -Px(12), 0);
+            g.Label(content, names[i], V::Caption, Colours().muted, V::Left);
+            wchar_t text[40];
+            if (tempo) {
+                std::swprintf(text, 40, L"%.1f", static_cast<double>(state_.seen.bpm));
+            } else if (field == Field::PatchLevel) {
+                std::swprintf(text, 40, L"%.1f dB", static_cast<double>(state_.seen.patch.level_db));
+            } else {
+                CellText(state_.seen.patch, 0, field, text, 40);
+            }
+            g.Label(content, text, tempo ? V::Large : V::Header, tempo && !plugin_.sync_host() ? Colours().accent : Colours().bright, V::Right);
+        }
+        const bool sync = plugin_.sync_host();
+        g.Block(SyncButton(), sync ? WideFinish::sync_on : hover_.spot == Spot::Sync ? Colours().hover : Colours().panel, 6);
+        g.Label(SyncButton(), sync ? L"Host sync   ON" : L"Host sync   OFF", V::Strong, sync ? Colours().accent : Colours().muted);
+    }
+
+    // Vintage: a two-bank pedal. Parameter ownership, automation and editing stay shared with Expert.
+    /// Vintage's finish: the pedal's materials, by part. Its popups, lists and meters use the pedal palette.
+    struct PedalFinish {
+        // enclosure
+        static constexpr unsigned body = 0x202425;              // the window behind everything; the lower panel's dark end
+        static constexpr unsigned cream_light = 0xf3f0e6;       // the upper panel, top
+        static constexpr unsigned cream_shade = 0xd4d2c6;       // the upper panel, bottom
+        static constexpr unsigned deck_light = 0x353a3b;        // the lower panel, top
+        static constexpr unsigned logo_bars = 0xf85b1d;
+        static constexpr unsigned maker = 0x69452f;             // ARCANE HARMONICS
+        static constexpr unsigned bakelite = 0x1b2222;          // the wordmark, DELAY, printed captions
+        static constexpr unsigned stripe_red = 0xf35a1e;        // the DELAY badge
+        static constexpr unsigned stripe_orange = 0xff8531;
+        static constexpr unsigned stripe_gold = 0xf0ac48;
+        static constexpr unsigned groove_shadow = 0xaaaead;     // the line under the keys
+        static constexpr unsigned groove_light = 0xf6f2e8;
+        static constexpr unsigned divider = 0xa6aaa4;           // between the upper panel's sections
+        static constexpr unsigned deck_divider = 0x585d5c;      // between the knobs and the switches
+        static constexpr unsigned screw_rim = 0x181a19;
+        static constexpr unsigned screw_head = 0x73736c;
+        static constexpr unsigned screw_slot = 0x222421;
+        // keys
+        static constexpr unsigned key_well = 0x101314;          // the shadow a key sits in
+        static constexpr unsigned key_top = 0x484c4c;           // an unlit key
+        static constexpr unsigned key_bottom = 0x242829;
+        static constexpr unsigned key_rim = 0x777a75;
+        static constexpr unsigned key_hot_top = 0x60696a;       // an unlit key under the mouse
+        static constexpr unsigned key_rim_hot = 0xfff4c7;
+        static constexpr unsigned key_lit = 0xff702a;           // a lit page key, Macros
+        static constexpr unsigned key_selected = 0xff752b;      // the selected tap, A/B lit
+        static constexpr unsigned key_lit_top = 0xff924f;       // a lit orange key
+        static constexpr unsigned key_lit_bottom = 0xf55e23;
+        static constexpr unsigned key_rim_lit = 0xffb780;
+        static constexpr unsigned key_lit_hot_top = 0xffcf81;   // a lit key under the mouse
+        static constexpr unsigned solo_amber = 0xffbc49;        // Clear Solo, SOLO lit
+        static constexpr unsigned solo_top = 0xffd67d;
+        static constexpr unsigned solo_bottom = 0xf9a62c;
+        static constexpr unsigned solo_bar = 0xffcb50;          // a soloed tap's bar
+        static constexpr unsigned ivory = 0xf4f0e2;             // text on a dark key or cap
+        static constexpr unsigned key_text_lit = 0x191814;      // text on a lit key
+        static constexpr unsigned key_text_off = 0xa4a5a0;      // a key that cannot be pressed
+        static constexpr unsigned led_socket = 0x101515;
+        static constexpr unsigned led_on = 0x8ae3c3;            // a tap that is on
+        static constexpr unsigned led_selected = 0xffefbb;      // the selected tap, on
+        static constexpr unsigned power_on = 0x96efc7;          // the ON key's LED
+        static constexpr unsigned power_off = 0x131718;
+        // foot switches
+        static constexpr unsigned foot_active = 0xff8741;       // ACTIVE's light
+        static constexpr unsigned foot_text_off = 0x9ba29e;
+        static constexpr unsigned lamp_bezel = 0x493831;
+        static constexpr unsigned lamp_lens = 0x864828;
+        static constexpr unsigned lamp_hole = 0x111414;
+        static constexpr unsigned lamp_glint = 0xffecd0;
+        static constexpr unsigned foot_shadow = 0x171819;
+        static constexpr unsigned foot_well = 0x101111;
+        static constexpr unsigned chrome_light = 0xfffdf1;
+        static constexpr unsigned chrome_dark = 0x686962;
+        static constexpr unsigned foot_ring = 0x242725;
+        static constexpr unsigned cap_light = 0xfffdf0;
+        static constexpr unsigned cap_dark = 0xa5a79f;
+        static constexpr unsigned cap_off_light = 0xb0b3ac;     // TAP TEMPO while the host keeps the tempo
+        static constexpr unsigned cap_off_dark = 0x767b78;
+        static constexpr unsigned cap_edge_off = 0x939993;
+        // the display
+        static constexpr unsigned bezel_light = 0xfffcf3;
+        static constexpr unsigned bezel = 0x141718;
+        static constexpr unsigned bezel_inner = 0x080e0f;
+        static constexpr unsigned glass = 0x0d201f;
+        static constexpr unsigned glass_grid = 0x112725;
+        static constexpr unsigned glass_divider = 0x31504b;
+        static constexpr unsigned glass_field = 0x183a34;       // name and tempo
+        static constexpr unsigned etch = 0x89bfaa;              // printed on the glass
+        static constexpr unsigned phosphor = 0xa2f9db;          // lit segments
+        static constexpr unsigned edited = 0xffb662;            // an edited preset's line
+        static constexpr unsigned glass_key = 0x245349;         // the arrows; HOST SYNC under the mouse
+        static constexpr unsigned glass_key_off = 0x43695f;
+        static constexpr unsigned sync_hot = 0xf1fff6;          // HOST SYNC's frame under the mouse
+        static constexpr unsigned sync_off = 0x52746a;
+        // the scope
+        static constexpr unsigned scope_grid = 0x25433e;
+        static constexpr unsigned scope_centre = 0x416558;
+        static constexpr unsigned scope_axis = 0x32544e;
+        static constexpr unsigned scope_axis_lit = 0x75dabc;
+        static constexpr unsigned trace_glow = 0x265b50;
+        static constexpr unsigned trace_still = 0x345e52;       // the wave while nothing moves it
+        static constexpr unsigned dot_halo = 0x377b68;
+        static constexpr unsigned dot = 0x9affd6;
+        static constexpr unsigned dot_core = 0xe9fff7;
+        // the tempo lamp (off, on: the beat fades between them)
+        static constexpr unsigned beat_ring_off = 0x303536;
+        static constexpr unsigned beat_ring_on = 0x30574d;
+        static constexpr unsigned beat_body_on = 0x40816f;
+        static constexpr unsigned beat_body_off = 0x303536;
+        static constexpr unsigned beat_hole = 0x0c1615;
+        static constexpr unsigned beat_lens_off = 0x19332c;
+        static constexpr unsigned beat_lens_on = 0x68ffc7;
+        static constexpr unsigned beat_glint_off = 0x274439;
+        static constexpr unsigned beat_glint_on = 0xe8fff5;
+        // knobs (on the cream panel and on the dark deck)
+        static constexpr unsigned dial_warm = 0xff8041;         // PATCH LEVEL and OUTPUT's arc
+        static constexpr unsigned dial_mint = 0x93e6c5;         // EFFECT, DIRECT, DIRECT PAN's arc
+        static constexpr unsigned dial_orange = 0xf65c1c;       // the first knobs of a bank
+        static constexpr unsigned dial_teal = 0x007b76;         // the rest of a bank
+        static constexpr unsigned plate_cream = 0xebe8dd;
+        static constexpr unsigned plate_deck = 0x394343;
+        static constexpr unsigned ticks_cream = 0x797b71;
+        static constexpr unsigned ticks_deck = 0x78817f;
+        static constexpr unsigned knob_shadow_cream = 0xbdbcb3;
+        static constexpr unsigned knob_shadow_deck = 0x1b1d1e;
+        static constexpr unsigned knob_skirt = 0x141617;
+        static constexpr unsigned knob_body = 0x101112;
+        static constexpr unsigned knurl_lit = 0x515354;
+        static constexpr unsigned knurl_dark = 0x363839;
+        static constexpr unsigned knob_face = 0x535656;
+        static constexpr unsigned knob_face_hot = 0x686c6c;
+        static constexpr unsigned knob_face_bottom = 0x191b1c;
+        static constexpr unsigned knob_rim = 0x0f1112;
+        static constexpr unsigned pointer = 0xfffbe9;
+    };
+    using Pedal = PedalFinish;
+
+
+    void PedalKey(RECT r, const wchar_t* caption, bool hot, unsigned colour = 0, bool available = true) {
+        auto& g = graphics_;
+        g.Block(r, Pedal::key_well, 6);
+        InflateRect(&r, -Px(1), -Px(1));
+        r.bottom -= Px(3);
+        const bool amber = colour == Pedal::solo_amber;
+        const unsigned top = colour ? (amber ? Pedal::solo_top : Pedal::key_lit_top) : Pedal::key_top;
+        const unsigned bottom = colour ? (amber ? Pedal::solo_bottom : Pedal::key_lit_bottom) : Pedal::key_bottom;
+        g.Block(r, hot ? Pedal::key_rim_hot : colour ? Pedal::key_rim_lit : Pedal::key_rim, 5);
+        InflateRect(&r, -Px(1), -Px(1));
+        g.Shade(r, hot ? (colour ? Pedal::key_lit_hot_top : Pedal::key_hot_top) : top, bottom, 4);
+        g.Label(r, caption, V::Strong, !available ? Pedal::key_text_off : colour ? Pedal::key_text_lit : Pedal::ivory);
+    }
+
+    RECT ScopeBox() const { return Box(451, 129, 613, 190); }
+    RECT LampBox() const { return Box(866, 548, 894, 576); }
+
+    void PedalScope() {
+        auto& g = graphics_;
+        const int focus = state_.selected_band;
+        const auto& tap = state_.seen.patch.band[focus];
+        const bool moving = tap.depth > 0;
+        const double phase = moving ? turns_[focus] : 0;
+        // Vertical scale follows the knob so even the first few percent remain legible.
+        const double height = Px(22) * (moving ? std::sqrt(tap.depth / 10.0) : 0.80);
+        g.Block(ScopeBox(), Pedal::glass);
+        for (int y = 131; y < 190; y += 3) {
+            g.Stroke(Px(451), Px(y), Px(613), Px(y), Pedal::glass_grid);
+        }
+        for (int x = 458; x <= 606; x += 37) {
+            g.Stroke(Px(x), Px(132), Px(x), Px(186), x == 532 ? Pedal::scope_centre : Pedal::scope_grid);
+        }
+        g.Stroke(Px(458), Px(159), Px(606), Px(159), Pedal::scope_axis);
+        // Two cycles moving left. The centre dot is the actual position in the LFO cycle.
+        double previous = 0;
+        const double step = (Px(606) - Px(458)) / 148.0;
+        for (int i = 0; i <= 148; ++i) {
+            const float turns = static_cast<float>(Fraction(phase + i / 74.0));
+            const double y = Px(159) - height * ud::Engine::ModulationShape(tap.wave, turns);
+            if (i) {
+                const double x = Px(458) + i * step;
+                if (moving) {
+                    g.Stroke(x - step, previous, x, y, Pedal::trace_glow, 3.6f);
+                }
+                g.Stroke(x - step, previous, x, y, moving ? Pedal::phosphor : Pedal::trace_still, moving ? 1.7f : 1.3f);
+            }
+            previous = y;
+        }
+        if (moving) {
+            const double y = Px(159) - height * ud::Engine::ModulationShape(tap.wave, static_cast<float>(phase));
+            g.Disc(Px(532), y, 4.7f, Pedal::dot_halo);
+            g.Disc(Px(532), y, 3.0f, Pedal::dot);
+            g.Disc(Px(532), y, 1.7f, Pedal::dot_core);
+        } else {
+            g.Stroke(Px(458), Px(159), Px(606), Px(159), Pedal::scope_axis_lit, 1.6f);
+        }
+    }
+
+    void TempoLamp() {
+        auto& g = graphics_;
+        const int x = Px(880), y = Px(562);
+        // Reproduce the exact base plate behind the halo on partial repaints too.
+        g.PushClip(LampBox());
+        g.Shade(Box(866, 506, 894, 700), Pedal::deck_light, Pedal::body, 0);
+        g.PopClip();
+        const auto shade = [this](unsigned from, unsigned to) {
+            const auto channel = [&](int shift) {
+                return (((from >> shift) & 255) * (255 - tempo_light_) + ((to >> shift) & 255) * tempo_light_) / 255;
+            };
+            return (channel(16) << 16) | (channel(8) << 8) | channel(0);
+        };
+        g.Disc(x, y, 12, shade(Pedal::beat_ring_off, Pedal::beat_ring_on));
+        g.Disc(x, y, 9, shade(Pedal::beat_body_off, Pedal::beat_body_on));
+        g.Disc(x, y, 6, Pedal::beat_hole);
+        g.Disc(x, y, 4.8f, shade(Pedal::beat_lens_off, Pedal::beat_lens_on));
+        g.Disc(x - Px(1), y - Px(1), 2.5f, shade(Pedal::beat_glint_off, Pedal::beat_glint_on));
+    }
+
+    void PedalScreen() {
+        auto& g = graphics_;
+        g.Block(Box(38, 88, 1082, 214), Pedal::bezel_light, 10);
+        g.Block(Box(38, 86, 1082, 212), Pedal::bezel, 10);
+        g.Block(Box(43, 91, 1077, 207), Pedal::bezel_inner, 7);
+        g.Block(Box(45, 93, 1075, 205), Pedal::glass, 6);
+        for (int y = 98; y < 204; y += 3) {
+            g.Stroke(Px(47), Px(y), Px(789), Px(y), Pedal::glass_grid);
+        }
+        for (int x : {444, 620, 790}) {
+            g.Stroke(Px(x), Px(105), Px(x), Px(193), Pedal::glass_divider);
+        }
+        if (list_open_ || hover_.spot == Spot::Name) {
+            g.Block(NameBox(), Pedal::glass_field, 5);
+        }
+        const int place = plugin_.shown_place();
+        wchar_t text[64];
+        plugin_.DraftNumber(place, text, 64);
+        g.Label(Box(61, 103, 149, 128), L"P R E S E T", V::Caption, Pedal::etch, V::Left);
+        g.Label(Box(59, 125, 143, 185), text, std::wcslen(text) > 3 ? V::Value : V::Digits, Pedal::phosphor, V::Left);
+        const auto name = plugin_.DraftName(place);
+        const bool edited = plugin_.edited(place);
+        const std::wstring expression = plugin_.ExpressionName(place);
+        // Keep the sound name prominent and the controller suffix on a separate line.
+        const auto split = name.find(L" - ");
+        if (!expression.empty()) {                 // the preset's pedal under its name: "EXP  Tape Speed"
+            g.Label(Box(141, 104, 357, 137), name.empty() ? L"(empty)" : name.c_str(),
+                    name.size() <= 17 ? V::Lcd : name.size() <= 26 ? V::Header : V::Regular, Pedal::phosphor, V::Left);
+            g.Label(Box(141, 134, 357, 157), (L"EXP  " + expression).c_str(), V::Regular, Pedal::phosphor, V::Left);
+        } else if (split != std::wstring::npos && split <= 17 && name.size() > 17) {
+            g.Label(Box(141, 104, 357, 137), name.substr(0, split).c_str(), V::Lcd, Pedal::phosphor, V::Left);
+            g.Label(Box(141, 134, 357, 157), name.c_str() + split + 3, V::Regular, Pedal::phosphor, V::Left);
+        } else {
+            g.Label(Box(141, 109, 357, 160), name.empty() ? L"(empty)" : name.c_str(),
+                    name.size() <= 17 ? V::Lcd : name.size() <= 26 ? V::Header : V::Regular, Pedal::phosphor, V::Left);
+        }
+        int count = 0;
+        for (const auto& band : state_.seen.patch.band) {
+            count += band.on ? 1 : 0;
+        }
+        std::swprintf(text, 64, L"%ls   /   %d TAP%ls ON%ls", plugin_.Scene(place) ? L"DEMO" : IsUser(place) ? L"USER" : L"FACTORY", count,
+                      count == 1 ? L"" : L"S", edited ? L"   *" : L"");
+        g.Label(Box(141, 160, 359, 188), text, V::Caption, edited ? Pedal::edited : Pedal::etch, V::Left);
+        for (int i = 0; i < 2; ++i) {
+            const RECT arrow = i ? NextBox() : PreviousBox();
+            if (hover_.spot == (i ? Spot::Next : Spot::Previous)) {
+                g.Block(arrow, Pedal::glass_key, 4);
+            }
+            const bool allowed = i ? place < kPlaces - 1 : place > 0;
+            g.Label(arrow, i ? L"\u203a" : L"\u2039", V::Large, allowed ? Pedal::phosphor : Pedal::glass_key_off);
+        }
+        // The trace previews the selected modulation shape, not a second signal meter.
+        const int wave = Within(Whole(ValueOf(state_.seen.patch, state_.selected_band, Field::Wave)), 0, 3);
+        const wchar_t* shapes[] = {L"SINE", L"TRIANGLE", L"SAW UP", L"SAW DOWN"};
+        std::swprintf(text, 64, L"MOD    /    %ls", shapes[wave]);
+        g.Label(Box(458, 103, 609, 128), text, V::Caption, Pedal::etch, V::Left);
+        PedalScope();
+        const bool sync = plugin_.sync_host();
+        if (!sync && (hover_.spot == Spot::Tempo || drag_ == Drag::Tempo)) {
+            g.Block(TempoCell(), Pedal::glass_field, 5);
+        }
+        g.Label(Box(628, 103, 782, 125), L"TEMPO    /    BPM", V::Caption, Pedal::etch);
+        std::swprintf(text, 64, L"%.1f", static_cast<double>(state_.seen.bpm));
+        g.Label(Box(628, 121, 782, 158), text, V::Large, Pedal::phosphor);
+        RECT sync_box = SyncButton();
+        g.Block(sync_box, hover_.spot == Spot::Sync ? Pedal::sync_hot : sync ? Pedal::phosphor : Pedal::sync_off, 5);
+        InflateRect(&sync_box, -Px(1), -Px(1));
+        g.Block(sync_box, sync ? Pedal::phosphor : hover_.spot == Spot::Sync ? Pedal::glass_key : Pedal::glass, 4);
+        g.Label(sync_box, L"HOST SYNC", V::Caption, sync ? Pedal::glass : Pedal::etch);
+    }
+
+    void PedalKeys() {
+        auto& g = graphics_;
+        const int focus = state_.selected_band;
+        const auto solo = plugin_.solo();
+        if (solo) {
+            PedalKey(SoloClearBox(), L"Clear Solo", hover_.spot == Spot::ClearSolo, Pedal::solo_amber);
+        } else {
+            g.Label(SoloClearBox(), L"T A P", V::Strong, Pedal::bakelite);
+        }
+        for (int i = 0; i < ud::kBands; ++i) {
+            const RECT key = PickBox(i);
+            const bool selected = i == focus, on = state_.seen.patch.band[i].on;
+            wchar_t number[8];
+            std::swprintf(number, 8, L"  %02d", i + 1);
+            PedalKey(key, number, hover_.spot == Spot::Pick && hover_.band == i, selected ? Pedal::key_selected : 0);
+            const int lamp = key.left + Px(15);
+            g.Disc(lamp, Px(256), 4.7f, Pedal::led_socket);
+            if (on) {
+                g.Disc(lamp, Px(256), 3.6f, selected ? Pedal::led_selected : Pedal::led_on);
+            }
+            if (solo & (1u << i)) {
+                g.Block({key.left + Px(26), Px(274), key.right - Px(26), Px(278)}, Pedal::solo_bar, 2);
+            }
+        }
+        const bool on = state_.seen.patch.band[focus].on;
+        PedalKey(HeaderCell(focus), on ? L"ON" : L"OFF", hover_.spot == Spot::Header);
+        g.Disc(Px(909), Px(256), 4, on ? Pedal::power_on : Pedal::power_off);
+        PedalKey(SoloCell(focus), L"SOLO", hover_.spot == Spot::Solo, (solo & (1u << focus)) ? Pedal::solo_amber : 0,
+                 SoloAvailable(focus));
+    }
+
+    void PedalDial(const RECT& r, const wchar_t* label, const wchar_t* value, float fraction, unsigned colour,
+                   bool lower, bool hot, bool assigned) {
+        auto& g = graphics_;
+        const int x = (r.left + r.right) / 2, y = Px(lower ? 604 : 410);
+        const int body = lower ? 32 : 40, ring = body + 11;
+        const unsigned ink = lower ? Pedal::ivory : Pedal::bakelite;
+        const unsigned ticks = lower ? Pedal::ticks_deck : Pedal::ticks_cream;
+        const int title = lower ? 536 : 334, readout = lower ? 661 : 475;
+        if (hot) {
+            g.Block(r, lower ? Pedal::plate_deck : Pedal::plate_cream, 9);
+        }
+        g.Label({r.left, Px(title - 13), r.right, Px(title + 13)}, label, V::Strong, ink);
+        g.Label({r.left, Px(readout - 16), r.right, Px(readout + 16)}, value, lower ? V::Header : V::Title,
+                hot ? colour : ink);
+        if (assigned) {
+            g.Disc(r.right - Px(14), Px(title), 3.5f, colour);
+        }
+        const double s = host_.Scale();
+        const auto line = [&](double a, double b, double ra, double rb, unsigned tone, float width) {
+            g.Stroke(x + std::sin(a) * ra * s, y - std::cos(a) * ra * s,
+                     x + std::sin(b) * rb * s, y - std::cos(b) * rb * s, tone, width);
+        };
+        constexpr double sweep = 4.71238898038;
+        const double position = (WithinF(fraction, 0, 1) - 0.5) * sweep;
+        for (int tick = 0; tick <= 10; ++tick) {
+            const double a = (tick / 10.0 - 0.5) * sweep;
+            line(a, a, ring + 3, ring + (tick % 5 ? 5 : 8), ticks, 1.5f);
+        }
+        for (int i = 0; i < 72; ++i) {
+            const double a = (i / 72.0 - 0.5) * sweep, b = a + sweep / 72.0;
+            line(a, b + 0.005, ring, ring, ticks, 1.8f);
+            if (position > a) {
+                line(a, std::fmin(position, b + 0.012), ring, ring, colour, hot ? 5 : 4);
+            }
+        }
+        g.Disc(x, y + Px(5), body + 1, lower ? Pedal::knob_shadow_deck : Pedal::knob_shadow_cream);
+        g.Disc(x, y + Px(3), body + 1, Pedal::knob_skirt);
+        g.Disc(x, y, body, Pedal::knob_body);
+        for (int i = 0; i < 76; ++i) {
+            const double a = i * 6.28318530718 / 76;
+            line(a, a, body - 4, body - 1, std::cos(a) > 0 ? Pedal::knurl_lit : Pedal::knurl_dark, 1.4f);
+        }
+        const int face = Px(body - 5);
+        g.Shade({x - face, y - face, x + face, y + face}, hot ? Pedal::knob_face_hot : Pedal::knob_face, Pedal::knob_face_bottom, body - 5);
+        g.Disc(x, y, body - 5, Pedal::knob_rim, 0.9f);
+        line(position, position, body * 0.51, body - 1, Pedal::pointer, 3.2f);
+    }
+
+    void PedalBank() {
+        auto& g = graphics_;
+        const int focus = state_.selected_band;
+        const auto& patch = state_.seen.patch;
+        const wchar_t* titles[] = {L"TIME", L"FEEDBACK", L"SPEED", L"DEPTH", L"PAN", L"LEVEL"};
+        const wchar_t* detail[] = {L"TAP", L"LOW CUT", L"HIGH CUT", L"WAVE", L"SYNC", L"PHASE", L"SOURCE", L"GROUP", L"INPUT"};
+        for (int i = 0; i < (page_ ? 9 : 6); ++i) {
+            const Field field = page_ ? kEditFields[i] : kPlayFields[i];
+            const RECT r = PedalField(field);
+            const bool hot = (hover_.spot == Spot::Cell && hover_.field == field) ||
+                ((drag_ == Drag::Value || drag_ == Drag::Note || drag_ == Drag::Choice) && drag_field_ == field);
+            const bool assigned = plugin_.ControlOf(patch, focus, field) >= 0;
+            const int note = NoteAt(focus, field);
+            const float v = ValueOf(patch, focus, field);
+            wchar_t text[32];
+            TapText(focus, field, v, note, text);
+            if (page_ && i >= 3) {
+                if (field == Field::Connect && v > 0) {
+                    std::swprintf(text, 32, L"Tap %d", Whole(v));
+                }
+                g.Label({r.left, r.top, r.right, r.top + Px(25)}, detail[i], V::Caption, Pedal::bakelite);
+                RECT key = r;
+                key.top += Px(27);
+                key.bottom -= Px(5);
+                PedalKey(key, text, hot);
+                g.Label({key.right - Px(28), key.top, key.right - Px(6), key.bottom - Px(3)},
+                        field == Field::Phase || field == Field::Input ? L"\u21c4" : L"\u25be", V::Strong, Pedal::etch);
+                if (assigned) {
+                    g.Disc(key.left + Px(13), key.top + Px(22), 3, Pedal::phosphor);
+                }
+                continue;
+            }
+            float amount = v / 10.0f;
+            if (field == Field::Time) {
+                const float minimum = ud::scale::kMinTimeMs;
+                amount = std::log(v / minimum) / std::log(Longest(focus) / minimum);
+            } else if (field == Field::Tap) {
+                amount = v / 100.0f;
+            } else if (field == Field::Pan) {
+                amount = (v + 10.0f) / 20.0f;
+            }
+            if (!note && (field == Field::Time || field == Field::Tap)) {
+                std::wcsncat(text, field == Field::Time ? L" ms" : L" %", 31 - std::wcslen(text));
+            }
+            PedalDial(r, page_ ? detail[i] : titles[i], text, amount, i < (page_ ? 1 : 2) ? Pedal::dial_orange : Pedal::dial_teal,
+                      false, hot, assigned);
+        }
+    }
+
+    void PedalFoot(bool active) {
+        auto& g = graphics_;
+        const RECT button = FootBox(active);
+        const int x = (button.left + button.right) / 2, y = Px(618);
+        const bool lit = active && !plugin_.shown_bypass();
+        const bool disabled = !active && plugin_.sync_host();
+        const bool hot = !disabled && hover_.spot == (active ? Spot::Active : Spot::TapTempo);
+        const unsigned light = active ? Pedal::foot_active : Pedal::phosphor;
+        g.Label({button.left, Px(521), button.right, Px(551)}, active ? (lit ? L"ACTIVE" : L"BYPASS") : L"TAP TEMPO",
+                V::Strong, disabled ? Pedal::foot_text_off : hot ? light : Pedal::ivory);
+        if (!active) {
+            TempoLamp();
+        } else {
+            if (lit) {
+                g.Disc(x, Px(562), 11, Pedal::lamp_bezel);
+                g.Disc(x, Px(562), 8, Pedal::lamp_lens);
+            }
+            g.Disc(x, Px(562), 5.6f, Pedal::lamp_hole);
+            if (lit) {
+                g.Disc(x, Px(562), 4.5f, light);
+                g.Disc(x - Px(1), Px(561), 1.7f, Pedal::lamp_glint);
+            }
+        }
+        const auto chrome = [&](int radius, unsigned top, unsigned bottom) {
+            const int d = Px(radius);
+            g.Shade({x - d, y - d, x + d, y + d}, top, bottom, radius);
+        };
+        g.Disc(x, y + Px(5), 40, Pedal::foot_shadow);
+        g.Disc(x, y + Px(3), 39, hot ? light : Pedal::foot_well);
+        chrome(36, Pedal::chrome_light, Pedal::chrome_dark);
+        g.Disc(x, y, 31, Pedal::foot_ring);
+        chrome(27, disabled ? Pedal::cap_off_light : Pedal::cap_light, disabled ? Pedal::cap_off_dark : Pedal::cap_dark);
+        g.Disc(x, y, 25, disabled ? Pedal::cap_edge_off : Pedal::ivory, 1.2f);
+    }
+
+    void PaintVintage(const RECT& client) {
+        auto& g = graphics_;
+        g.Block(client, Pedal::body);
+        g.Shade(Box(0, 0, 1120, 505), Pedal::cream_light, Pedal::cream_shade, 0);
+        g.Shade(Box(0, 506, 1120, 700), Pedal::deck_light, Pedal::body, 0);
+        const int bars[] = {8, 15, 11, 6};
+        for (int i = 0; i < 4; ++i) {
+            const int x = 39 + i * 7;
+            g.Block(Box(x, 46 - bars[i], x + 4, 46 + bars[i]), Pedal::logo_bars, 2);
+        }
+        g.Label(Box(80, 11, 221, 28), L"ARCANE HARMONICS", V::Caption, Pedal::maker, V::Left);
+        g.Label(Box(78, 25, 217, 70), L"Atavachron", V::Logo, Pedal::bakelite, V::Left);
+        g.Label(Box(221, 34, 297, 64), L"D E L A Y", V::Strong, Pedal::bakelite, V::Left);
+        g.Block(Box(295, 34, 334, 40), Pedal::stripe_red);
+        g.Block(Box(295, 42, 334, 48), Pedal::stripe_orange);
+        g.Block(Box(295, 50, 334, 56), Pedal::stripe_gold);
+        CompareButtons();
+        for (int i = 0; i < 2; ++i) {
+            PedalKey(PageBox(i), i ? L"Edit" : L"Play", hover_.spot == Spot::Page && hover_.action == i,
+                     page_ == i ? Pedal::key_lit : 0);
+        }
+        PedalKey(ControlsButton(), L"Macros", hover_.spot == Spot::ControlsButton, panel_open_ ? Pedal::key_lit : 0);
+        PedalKey(ViewButton(), L"View  Vintage  \u25be", hover_.spot == Spot::ViewButton);
+        PedalScreen();
+        PedalKeys();
+        g.Stroke(Px(39), Px(306), Px(1081), Px(306), Pedal::groove_shadow);
+        g.Stroke(Px(39), Px(307), Px(1081), Px(307), Pedal::groove_light);
+        if (page_) {
+            g.Stroke(Px(559), Px(339), Px(559), Px(476), Pedal::divider);
+        } else {
+            for (int x : {382, 738}) {
+                g.Stroke(Px(x), Px(339), Px(x), Px(476), Pedal::divider);
+            }
+        }
+        PedalBank();
+        const wchar_t* labels[] = {L"EFFECT", L"DIRECT", L"DIRECT PAN", L"PATCH LEVEL"};
+        wchar_t value[32];
+        for (int i = 0; i < kWholeFieldCount; ++i) {
+            const Field field = kWholeFields[i];
+            const bool hot = (hover_.spot == Spot::Whole && hover_.field == field) || (drag_ == Drag::Value && drag_field_ == field);
+            const float v = ValueOf(state_.seen.patch, 0, field);
+            float amount = v / 10.0f;
+            if (field == Field::PatchLevel) {
+                amount = (v - ud::kLevelLowestDb) / (ud::kLevelHighestDb - ud::kLevelLowestDb);
+                std::swprintf(value, 32, L"%.1f dB", static_cast<double>(v));
+            } else {
+                CellText(state_.seen.patch, 0, field, value, 32);
+                if (field == Field::DirectPan) {
+                    amount = (v + 10.0f) / 20.0f;
+                    if (value[0] == L'r') {
+                        value[0] = L'R';
+                    }
+                }
+            }
+            PedalDial(WholeCell(i), labels[i], value, amount, i == 3 ? Pedal::dial_warm : Pedal::dial_mint, true, hot,
+                      plugin_.ControlOf(state_.seen.patch, 0, field) >= 0);
+        }
+        const int level = plugin_.shown_level();
+        std::swprintf(value, 32, L"%.1f dB", static_cast<double>(DbOfLevelStep(level)));
+        PedalDial(LevelBox(), L"OUTPUT", value, static_cast<float>(NormalizedOfLevelStep(level)), Pedal::dial_warm, true,
+                  hover_.spot == Spot::Level || drag_ == Drag::Level, false);
+        g.Stroke(Px(803), Px(530), Px(803), Px(675), Pedal::deck_divider);
+        PedalFoot(false);
+        PedalFoot(true);
+        for (int x : {15, 1105}) {
+            for (int y : {15, 685}) {
+                g.Disc(Px(x), Px(y), 6.5f, Pedal::screw_rim);
+                g.Disc(Px(x), Px(y), 5.3f, Pedal::screw_head);
+                g.Stroke(Px(x - 4), Px(y + 4), Px(x + 4), Px(y - 4), Pedal::screw_slot, 1.6f);
+            }
+        }
+    }
+
+    /// The surface of a 1120-wide layout, in the frame's pass.
+    void PaintSurface(const RECT& client) {
+        if constexpr (Vintage) {
+            PaintVintage(client);
+        } else if constexpr (Matrix) {
+            graphics_.Block(client, PaperColour());
+            WideTop();
+            MatrixGrid();
+            FullWidthFooter();
+        } else if constexpr (Modern) {
+            WideTop();
+            ModernMap();
+            ModernPanel();
+            FullWidthFooter();
+        } else {
+            WideTop();
+            WideMap();
+            WideGrid();
+            WideFooter();
+        }
+    }
+
+    static constexpr int kMeterOffset = Vintage ? -77 : FullFooter ? 413 : 0;
+    RECT MeterBounds() const override {
+        if (Vintage) {
+            return Box(792, 103, 1068, 194);
+        }
+        if (FullFooter) {
+            return Box(823, 593, 1099, 684);
+        }
+        return Wide ? Box(823, 180, 1099, 271) : Box(341, 236, 614, 264);
+    }
+
+    // Left third: -60 .. -24 dBFS. Reserve the other two thirds for -24 .. +6 dBFS.
+    int MeterX(float db) const {
+        const int start = Vintage ? 848 : Wide ? 879 : 376;
+        const int length = Wide ? 156 : 182;
+        const float level = WithinF(db, SignalMeters::floor_db, 6.0f);
+        const float fraction = level < -24.0f ? (level + 60.0f) / 108.0f : (level + 39.0f) / 45.0f;
+        return Px(start) + static_cast<int>(fraction * Px(length) + 0.5f);
+    }
+
+    // A small GDI layer shared by both renderers. The numeric value is the higher held peak of L and R.
+    void PaintMeters() {
+        const Palette& p = Colours();
+        const unsigned normal = p.meter_normal, amber = p.meter_warn, red = p.meter_clip;
+        const unsigned track = p.meter_track, ink = p.meter_ink, faint = p.meter_faint;
+        const auto& meters = plugin_.meters();
+        const int first = MeterX(-60.0f), warn = MeterX(-6.0f), zero = MeterX(0.0f), last = MeterX(6.0f);
+        VFill(MeterBounds(), p.meter_paper);
+        face_ = V::UiSmall;
+        if (Wide) {
+            for (int label : {-60, -24, -12, 0, 6}) {
+                const int x = MeterX(static_cast<float>(label));
+                wchar_t value[8];
+                std::swprintf(value, 8, label > 0 ? L"+%d" : L"%d", label);
+                VWrite(value, {x - Px(14), Px(182 + kMeterOffset), x + Px(14), Px(201 + kMeterOffset)}, faint, kCentred);
+            }
+            VWrite(L"dBFS", Box(Vintage ? 1018 : 1049, 182 + kMeterOffset, Vintage ? 1059 : 1090, 201 + kMeterOffset), faint, kCentred);
+        }
+        for (int pair = 0; pair < 2; ++pair) {
+            const int centre = Wide ? 217 + kMeterOffset + pair * 34 : 243 + pair * 14;
+            const auto& left = meters[2 * pair];
+            const auto& right = meters[2 * pair + 1];
+            const float peak = std::fmax(left.peak, right.peak);
+            const bool overload = left.overload || right.overload;
+            const int half = Wide ? 14 : 7;
+            const int label_x = Vintage ? 800 : Wide ? 831 : 342;
+            face_ = Wide ? V::UiName : V::UiSmall;
+            VWrite(pair ? L"OUT" : L"IN", Box(label_x, centre - half, label_x + 35, centre + half), ink, kCentred);
+            for (int channel = 0; channel < 2; ++channel) {
+                const auto& lane = meters[2 * pair + channel];
+                const int top = Px(centre + (channel ? 1 : (Wide ? -9 : -5)));
+                const int bottom = Px(centre + (channel ? (Wide ? 9 : 5) : -1));
+                const int end = MeterX(lane.bar);
+                VFill({first, top, last, bottom}, track);
+                const auto segment = [&](int x, int limit, unsigned colour) {
+                    if (end > x) {
+                        VFill({x, top, end < limit ? end : limit, bottom}, colour);
+                    }
+                };
+                segment(first, warn, normal);
+                segment(warn, zero, amber);
+                segment(zero, last, red);
+                const int notch = Px(1) > 0 ? Px(1) : 1;
+                if (Wide) {
+                    for (float db : {-24.0f, -12.0f, -6.0f}) {
+                        const int x = MeterX(db);
+                        VFill({x, top, x + notch, bottom}, p.meter_notch);
+                    }
+                }
+                VFill({zero, top, zero + notch, bottom}, faint);
+                if (lane.peak > SignalMeters::floor_db) {
+                    const int x = MeterX(lane.peak);
+                    VFill({x - notch, top, x + notch, bottom}, lane.peak >= 0 ? red : ink);
+                }
+                if (lane.overload) {
+                    VFill({last + Px(3), top, last + Px(7), bottom}, red);
+                }
+            }
+            wchar_t number[16];
+            if (peak <= SignalMeters::floor_db) {
+                std::swprintf(number, 16, L"\u2212\u221e");
+            } else {
+                std::swprintf(number, 16, peak > 0 ? L"+%.1f" : L"%.1f", static_cast<double>(peak));
+            }
+            face_ = Wide ? V::UiCell : V::UiSmall;
+            const int edge = Px(Vintage ? 1059 : Wide ? 1090 : 611);
+            VWrite(number, {last + Px(8), Px(centre - half), edge, Px(centre + half)},
+                  overload ? red : peak >= -6.0f ? amber : peak <= SignalMeters::floor_db ? faint : ink,
+                  DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+        }
+    }
+
+    // WM_PAINT can combine three disjoint invalid regions. Do not redraw the knobs for a new
+    // phase, beat or meter peak. Exposed surfaces, screenshots and overlays use the full painter.
+    // ---- drawing, for the platform: whole frames and the parts that move between them ------------------------------------
+
+    unsigned PaperRgb() const override { return PaperColour(); }
+
+    /// The whole frame, in the canvas the platform has begun: the layout's surface, the meters and the grip, then
+    /// everything over it.
+    void Render(const RECT& client) override {
+        if constexpr (Wide) {
+            PaintSurface(client);
+        } else {
+            VFill(client, PaperColour());
+            PaintGraph();
+            PaintGrid();
+        }
+        PaintMeters();
+        PaintGrip();
+        PaintOverlays(client);
+    }
+
+    /// While nothing lies over them, the meters (and in Vintage the scope and the tempo lamp) can be drawn alone,
+    /// many times a second, without the rest of the frame.
+    int Tiles(RECT* tiles, int room) override {
+        const bool covered = about_open_ || Numeric() || tip_visible_ || menu_.open || panel_open_ || notes_open_ || list_open_;
+        if (covered || room < 3) {
+            return 0;
+        }
+        int count = 0;
+        if (Vintage && !naming_ && !notice_ticks_) {
+            tiles[count++] = ScopeBox();
+            tiles[count++] = LampBox();
+        }
+        tiles[count++] = MeterBounds();
+        return count;
+    }
+    void RenderTile(const RECT& tile) override {
+        if constexpr (Vintage) {
+            const RECT scope = ScopeBox(), lamp = LampBox();
+            if (tile.left == scope.left && tile.top == scope.top) {
+                PedalScope();
+                return;
+            }
+            if (tile.left == lamp.left && tile.top == lamp.top) {
+                TempoLamp();
+                return;
+            }
+        }
+        PaintMeters();
+    }
+
+    // Keep the graph, table and D2D target idle while only levels are moving. When an overlay covers
+    // meters, use normal compositing instead. WM_PRINTCLIENT also takes the normal path for a full DC.
+
+    // One tooltip layer, anchored to the same rectangles as the mouse targets. No focus or input capture.
+    mutable wchar_t history_tip_[128] = {};
+    struct Tip {
+        RECT anchor = {};
+        const wchar_t* text = nullptr;
+        const wchar_t* key = nullptr;
+    };
+
+    void HideTip() {
+        tip_at_ = 0;
+        if (tip_visible_) {
+            tip_visible_ = false;
+            Redraw();
+        }
+    }
+    void ArmTip() {
+        tip_visible_ = false;
+        tip_at_ = plugin_.tooltips() ? NowMs() + 350 : 0;
+    }
+
+    const wchar_t* FieldTip(Field field) const {
+        switch (field) {
+            case Field::Time: return L"Delay time. Double-click to choose a note value.";
+            case Field::LowCut: return L"Cut low frequencies in this delay line.";
+            case Field::HighCut: return L"Cut high frequencies in this delay line.";
+            case Field::Feedback: return L"Set how much of the delay feeds back into itself.";
+            case Field::Tap: return L"Tap position as a percentage of delay time. Double-click for notes.";
+            case Field::Speed: return L"Modulation rate. Double-click to choose a note value.";
+            case Field::Depth: return L"Set how far modulation moves the delay time.";
+            case Field::Pan: return L"Position this tap between the left and right channels.";
+            case Field::Level: return L"Adjust the level of this tap in the wet mix.";
+            case Field::Connect: return L"Choose the input or another tap as the source.";
+            case Field::Group: return L"Group adjacent taps to share one delay line.";
+            case Field::Sync: return L"Choose which tap to synchronize modulation with.";
+            case Field::Wave: return L"Choose the modulation waveform.";
+            case Field::Phase: return L"Switch this tap between normal and inverted polarity.";
+            case Field::Input: return L"Allow or stop new signal entering this delay line.";
+            case Field::EffectLevel: return L"Set the signal level sent into the delay network.";
+            case Field::DirectLevel: return L"Adjust the dry signal level in this preset.";
+            case Field::DirectPan: return L"Pan the dry signal left or right.";
+            case Field::PatchLevel: return L"Adjust this preset's output level without changing other presets.";
+            default: return nullptr;
+        }
+    }
+
+    const wchar_t* MenuTip(const Item& item) const {
+        switch (item.action) {
+            case Action::SwitchView:
+                if (item.value == static_cast<int>(UiMode::Vintage)) {
+                    return L"Use the Vintage pedal with Play and Edit pages.";
+                }
+                if (item.value == static_cast<int>(UiMode::Modern)) {
+                    return L"Edit the selected tap beside the interactive arrival map.";
+                }
+                if (item.value == static_cast<int>(UiMode::Matrix)) {
+                    return L"Compare and edit all eight taps in the light Matrix layout.";
+                }
+                return item.value ? L"Show Expert Wide with the tap inspector." : L"Show the compact Expert layout.";
+            case Action::Palette:
+                switch (item.value) {
+                    case 0: return L"Mint: teal light on graphite.";
+                    case 1: return L"Sunset: warm coral on dusky plum.";
+                    default: return L"Atavachron: slate and silver planes with a single red.";
+                }
+            case Action::ToggleTooltips: return L"Show or hide hover tips in every layout.";
+            case Action::About: return L"Version and a quick guide to the controls.";
+            case Action::ToggleFlow: return L"Show signal moving along active routes. Short delays are slowed for clarity.";
+            case Action::Number: return L"Type an exact value. Enter to apply, Esc to cancel.";
+            case Action::Zoom: return L"Set the size of this layout.";
+            case Action::Assign: return L"Map this parameter to a host automation control.";
+            case Action::Release: return L"Remove the control assignment and keep the current value.";
+            case Action::Factory: return L"Restore the saved value of this parameter.";
+            case Action::Tools: return L"Compare or copy sounds without changing global output.";
+            case Action::Lock: return item.value ? L"Override the preset without writing into the bank." : L"Restore this preset's own values.";
+            case Action::History: return item.value < 0 ? L"Undo through this change." : L"Redo through this change.";
+            case Action::Revert: return L"Discard edits and restore the stored preset.";
+            case Action::SwitchOn: return L"Turn this tap on or off.";
+            case Action::Listen: return L"Use this source for the delay input.";
+            case Action::WholeRange: return L"Reset both ends of this control's range.";
+            case Action::Save: return L"Save changes to the current user preset.";
+            case Action::SaveAs: return L"Choose a user slot and name the new preset.";
+            case Action::Rename: return L"Change the name of this user preset.";
+            case Action::Clear: return L"Delete the saved preset from this user slot.";
+            default: return nullptr;
+        }
+    }
+
+    Tip HoverTip() const {
+        if (!plugin_.tooltips() || naming_ || Numeric() || drag_ != Drag::None) {
+            return {};
+        }
+        if (menu_.open) {
+            if (menu_.under < 0 || menu_.under >= menu_.count) {
+                return {};
+            }
+            if (MotionRow(menu_.under)) {
+                if (!plugin_.flow().Enabled()) {
+                    return {menu_.box, L"Enable Animate signal flow to adjust the sliders."};
+                }
+                return {menu_.box, SettingAt(menu_.under) == MotionSetting::Speed
+                    ? L"Pulse speed only. Shift for fine control. Double-click for 1.00x."
+                    : L"Pulse brightness. Shift for fine control. Double-click for 100%."};
+            }
+            const Item& item = menu_.items[menu_.under];
+            return {menu_.box, item.enabled ? MenuTip(item) : nullptr};
+        }
+        const Hit& hit = hover_;
+        if ((list_open_ && !OfList(hit.spot)) || (notes_open_ && hit.spot != Spot::Note)) {
+            return {};
+        }
+        if (OnNumber(hit, mouse_x_, mouse_y_)) {
+            return {ValueBox(hit), hit.spot == Spot::Cell && CanBeNote(hit.field)
+                ? L"Click to type. Double-click for notes." : L"Click to type. Drag right or up to increase, left or down to decrease."};
+        }
+        switch (hit.spot) {
+            case Spot::Previous:
+                return {PreviousBox(), plugin_.shown_place() ? L"Load the previous saved preset. Undo restores edits." : L"Already at the first preset.", L"\u2191"};
+            case Spot::Next:
+                return {NextBox(), plugin_.shown_place() + 1 < kPlaces ? L"Load the next saved preset. Undo restores edits." : L"Already at the last preset.", L"\u2193"};
+            case Spot::Toolbar: {
+                const RECT r = ToolBox(hit.action);
+                switch (hit.action) {
+                    case SideA: return {r, L"Switch to A. Right-click for copy and swap."};
+                    case SideB: return {r, plugin_.HaveOther() ? L"Switch to B. Right-click for copy and swap." : L"Start B from the current sound."};
+                    case Copy: return {r, plugin_.SideB() ? L"Overwrite A with B. Right-click to swap." : L"Overwrite B with A. Right-click to swap."};
+                    case Undo:
+                    case Redo: {
+                        const bool redo = hit.action == Redo;
+                        if (redo ? !plugin_.CanRedo() : !plugin_.CanUndo()) return {r, plugin_.StepTitle(redo)};
+                        std::swprintf(history_tip_, 128, L"%ls: %ls. Right-click for history.",
+                                      redo ? L"Redo (Ctrl+Shift+Z)" : L"Undo (Ctrl+Z)", plugin_.StepTitle(redo));
+                        return {r, history_tip_};
+                    }
+                    case LockMenu: return {r, L"Hold levels or tempo across presets, or use Send mode."};
+                    default: return {r, L"Compare, copy, undo, redo and mix locks."};
+                }
+            }
+            case Spot::Name: return {NameBox(), L"Browse presets. Ctrl+F to search. Right-click for actions."};
+            case Spot::About: return {LogoBox(), L"About Atavachron: version and a quick guide to the controls."};
+            case Spot::Level: return {LevelBox(), Vintage ? L"Drag to adjust output. Double-click for 0 dB."
+                                                         : L"Adjust output across all presets. Double-click for 0 dB."};
+            case Spot::ControlsButton:
+                return {ControlsButton(), panel_open_ ? L"Close the automation controls." : L"Show the eight host automation controls."};
+            case Spot::ViewButton: return {ViewButton(), L"Choose a layout or toggle tips. Double-click to switch layouts."};
+            case Spot::Routing: return {RouteSwitch(), routing_ ? L"Back to macros." : L"Edit the original host control assignments and ranges."};
+            case Spot::CenterMacro: return {MacroAction(1), L"Reset macro offsets only. Manual assignments are unchanged."};
+            case Spot::MapMacro: return {hit.control >= 0 ? MacroCard(hit.control) : MacroAction(0), L"Assign free controls at neutral (50%)."};
+            case Spot::Expression:
+                return {ExpressionStrip(), plugin_.ExpressionName(plugin_.shown_place()).empty()
+                                               ? L"Expression moves nothing in this preset yet: tag macro cards with EXP."
+                                               : L"The preset's pedal, the host's Expression parameter. Drag to play it; double-click for 50%, the saved sound."};
+            case Spot::ExpressionTag:
+                return {ExpressionTag(hit.control), plugin_.expression_plan(plugin_.shown_place()).macro[hit.control] != 0.f
+                                                        ? L"Expression moves this macro. Click to release it."
+                                                        : L"Let Expression move this macro too."};
+            case Spot::PanelClose: return {PanelClose(), L"Close the automation controls.", L"Esc"};
+            case Spot::Grip: return {GripBox(), L"Drag to resize. Double-click for 100%. Right-click for sizes."};
+            case Spot::Sync:
+                return {SyncButton(), plugin_.sync_host() ? L"Switch back to the preset's own tempo." : L"Follow the DAW tempo and transport."};
+            case Spot::Tempo:
+                return {TempoCell(), plugin_.sync_host() ? L"Turn off Host sync to edit the preset tempo."
+                                                         : L"Drag to set BPM. Hold Shift for fine adjustment."};
+            case Spot::Wire:
+                return {ConnectBox(), wiring_ ? L"Click the source tap or IN. Escape cancels." : L"Choose a new source for the selected tap. Or Shift-drag it onto a source."};
+            case Spot::Fit:
+                return {FitBox(), fit_short_ ? L"Return to the standard time scale." : L"Fit the time scale to short delays without changing the sound."};
+            case Spot::Pick:
+                return {PickBox(hit.band), wiring_ ? L"Use this tap as the source." : L"Click to inspect. Double-click turns the tap on or off. Right-click for routing."};
+            case Spot::Active:
+                return {FootBox(true), plugin_.shown_bypass() ? L"Enable the effect." : L"Bypass the effect and clear Solo."};
+            case Spot::TapTempo:
+                return {FootBox(false), plugin_.sync_host() ? L"LED follows the DAW tempo. Turn off Host sync to tap a tempo."
+                                                           : L"Tap twice for 30 to 300 BPM. The LED flashes on each beat."};
+            case Spot::Page:
+                if (Vintage) {
+                    return {PageBox(hit.action), hit.action == 0 ? L"Show the six main tap knobs."
+                        : L"Edit tap percentage, filters, waveform, sync and routing."};
+                }
+                return {PageBox(hit.action), hit.action == 0 ? L"Edit low cut and high cut."
+                    : hit.action == 1 ? L"Edit speed, depth, wave and modulation sync." : L"Edit the source, group, input and phase."};
+            case Spot::In:
+                return Modern ? Tip{InBox(FitGraph()), wiring_ ? L"Use the input as the source." : L"Shift-drag a tap here to feed it from the input."} : Tip{};
+            case Spot::Header: {
+                RECT box = HeaderCell(hit.band);
+                if (!SingleTap) {
+                    box.right = SoloCell(hit.band).left;
+                    return {box, L"Click to select. Double-click for on/off. Right-click for routing."};
+                }
+                return {box, state_.seen.patch.band[hit.band].on ? L"Turn this tap off. Right-click for routing."
+                                                               : L"Turn this tap on. Right-click for routing."};
+            }
+            case Spot::Solo:
+                if (!SoloAvailable(hit.band)) {
+                    return {SoloCell(hit.band), plugin_.shown_bypass() ? L"Turn off bypass to audition taps." : L"Turn this tap on to use Solo."};
+                }
+                return {SoloCell(hit.band), plugin_.solo() == (1u << hit.band) ? L"Return to the full mix. Shift-click to add other taps."
+                    : L"Listen to this tap alone. Shift-click to add or remove it."};
+            case Spot::ClearSolo:
+                return plugin_.solo() ? Tip{SoloClearBox(), L"Clear all solos and restore the full mix.", L"Esc"} : Tip{};
+            case Spot::Node: {
+                const RECT box = {mouse_x_ - Px(12), mouse_y_ - Px(16), mouse_x_ + Px(12), mouse_y_ + Px(16)};
+                if (Modern && wiring_) {
+                    return {box, L"Use this tap as the source of the selected tap."};
+                }
+                const GraphNodes stacked = DrawnNodes(FitGraph());
+                if (StackCount(stacked, hit.band) > 1) {
+                    return {box, L"These taps share pan and time. Click again for the next one; drag to pull it out."};
+                }
+                return {box, state_.seen.patch.band[hit.band].on ? L"Drag for pan and time. Shift-drag to connect. Double-click to turn off."
+                                                                : L"Double-click to turn this tap on."};
+            }
+            case Spot::Cell:
+                if (TapTrack(hit.field)) {
+                    return {FieldRect(hit.band, hit.field), NoteAt(hit.band, hit.field)
+                        ? L"Drag to change the note. Double-click for notes."
+                        : L"Click to set. Drag freely. Shift for fine control."};
+                }
+                for (int row = 0; row < kGridRows; ++row) {
+                    if (kRows[row] == hit.field) {
+                        return {CellBox(row, hit.band), FieldTip(hit.field)};
+                    }
+                }
+                break;
+            case Spot::Whole:
+                for (int i = 0; i < kWholeFieldCount; ++i) {
+                    if (kWholeFields[i] == hit.field) {
+                        if (FullFooter) {
+                            return {WholeCell(i), L"Click to set. Drag freely. Shift for fine control."};
+                        }
+                        return {WholeCell(i), FieldTip(hit.field)};
+                    }
+                }
+                break;
+            case Spot::Star: return {FilterStrip(), L"Add or remove this preset from favorites without loading it."};
+            case Spot::Browser:
+                if (picking_) return {};
+                if (hit.action == EndFilters) return {ShowShortcut(), L"Afterhours: 12 sounds with two Morph endpoints each."};
+                if (hit.action == Search) return {FilterBox(Search), L"Search by name or number. Enter loads a match. Esc closes."};
+                if (hit.action == Favorites) return {FilterBox(Favorites), L"Show only favorite presets."};
+                if (hit.action == Reset) return {FilterBox(Reset), L"Clear the search and filters. Favorites are kept."};
+                return {};
+            case Spot::ListBar: return {BarHandle(), L"Drag to scroll through the preset bank."};
+            case Spot::ListAction: {
+                if (hit.action < 0 || hit.action >= kActionCount) {
+                    return {};
+                }
+                const RECT box = ActionBox(hit.action);
+                if (picking_) {
+                    return hit.action == kActionCount - 1 ? Tip{box, L"Cancel Save As.", L"Esc"} : Tip{};
+                }
+                const bool enabled = ActionEnabled(hit.action);
+                switch (static_cast<ListDo>(hit.action)) {
+                    case ListDo::Save: return {box, plugin_.user_used(plugin_.shown_place()) ? L"Save changes to this user slot."
+                                                                                       : L"Save a copy in the user bank."};
+                    case ListDo::SaveAs: return {box, L"Choose a user slot and name the new preset."};
+                    case ListDo::Rename: return {box, enabled ? L"Rename this user preset." : L"Select a saved user preset to rename it."};
+                    case ListDo::Revert: return {box, enabled ? L"Discard edits and restore the stored preset." : L"No changes to undo in this preset."};
+                    case ListDo::Clear: return {box, enabled ? L"Ask before emptying this user slot." : L"Select a saved user preset to empty its slot."};
+                }
+                break;
+            }
+            case Spot::ControlName:
+            case Spot::ControlLeast:
+            case Spot::ControlMost:
+            case Spot::ControlBar: {
+                const int i = hit.control;
+                if (!routing_) return {MacroCard(i), L"Drag to adjust. Click the number to type. Right-click to unmap."};
+                const auto field = plugin_.assignment(i).target;
+                const RECT row = {ControlPart(i, 0).left, ControlPart(i, 0).top, ControlPart(i, 4).right, ControlPart(i, 4).bottom};
+                if (field == ud::ControlTarget::Off) {
+                    return {row, Vintage ? L"Right-click a pedal parameter to assign it to this control."
+                                        : Modern ? L"Right-click a parameter in the inspector to assign it to this control."
+                                        : L"Right-click a matrix parameter to assign it to this control."};
+                }
+                if (hit.spot == Spot::ControlBar) {
+                    return {row, L"Drag to adjust the assigned parameter within its range."};
+                }
+                if (hit.spot == Spot::ControlName) {
+                    return {row, OfPatch(FieldOf(field)) ? L"Right-click for control options." : L"Select the assigned tap. Right-click for options."};
+                }
+                return {row, hit.spot == Spot::ControlLeast ? L"Drag the lower limit. Double-click for the full range."
+                                                           : L"Drag the upper limit. Double-click for the full range."};
+            }
+            case Spot::Note:
+                if (hit.note >= 0) {
+                    return {NoteEntry(hit.note), hit.note == 0 ? L"Use a numeric value instead of tempo sync." : L"Use this note duration at the current tempo."};
+                }
+                break;
+            default: break;
+        }
+        return {};
+    }
+
+    void PaintTip() {
+        if (!tip_visible_) {
+            return;
+        }
+        Tip tip = HoverTip();
+        if (!tip.text) {
+            return;
+        }
+        const int pad = Px(6), height = Px(34);
+        const int measured = graphics_.Measure(tip.text, V::UiCell);
+        const int width = Within(measured + Px(tip.key ? 64 : 24), Px(36), Px(kViewWidth) - 2 * pad);
+        const int left = Within(static_cast<int>(tip.anchor.left), pad, Px(kViewWidth) - width - pad);
+        const int above = tip.anchor.top - pad - height;
+        const int limit = Px(kContentBottom + kMargin) - height - pad;
+        const int top = Within(above >= pad ? above : static_cast<int>(tip.anchor.bottom) + pad, pad, limit);
+        const RECT box = {left, top, left + width, top + height};
+        const Palette& p = Colours();
+        const unsigned gold = p.solo;
+        const float radius = Wide ? 5.0f : 0.0f;
+        graphics_.Shadow(box, radius, 0.9f);
+        VFill(box, p.tip_paper, radius);
+        VFrame(box, p.tip_edge, radius);
+        VFill({box.left + Px(1), box.top + Px(1), box.left + Px(4), box.bottom - Px(1)}, gold, radius > 0 ? 1.5f : 0.0f);
+        VText(tip.text, {box.left + Px(11), box.top, box.right - Px(tip.key ? 41 : 9), box.bottom}, p.tip_text, V::UiCell);
+        if (tip.key) {
+            const RECT key = {box.right - Px(39), box.top + Px(6), box.right - Px(7), box.bottom - Px(6)};
+            VFill(key, p.tip_key_paper, radius > 0 ? 3.0f : 0.0f);
+            VText(tip.key, key, gold, V::UiSmall, V::Centre);
+        }
+    }
+
+    // ---- the popups' vector pass: one Direct2D pass over the finished frame, in every layout ---------------------------
+
+    /// Popup corners: rounded in the 1120-wide layouts, nearly square in Compact's technical style.
+    static constexpr float kPopupRadius = Wide ? 6.0f : 2.0f;
+    void VFill(const RECT& r, unsigned colour, float radius = 0) { graphics_.Block(r, colour, radius); }
+    void VFrame(const RECT& r, unsigned colour, float radius = 0) { graphics_.Frame(r, colour, 1, radius); }
+    void VText(const wchar_t* text, const RECT& r, unsigned colour, V::Face face, V::Align align = V::Left) {
+        graphics_.Label(r, text, face, colour, align);
+    }
+    /// As GDI's DrawText with one line, vertically centred: `how` gives the side (DT_CENTER, DT_RIGHT or left),
+    /// the face is the one chosen last (face_), as a font selected into a DC.
+    void VWrite(const wchar_t* text, const RECT& r, unsigned colour, UINT how) {
+        graphics_.Label(r, text, face_, colour, (how & DT_CENTER) ? V::Centre : (how & DT_RIGHT) ? V::Right : V::Left,
+                        (how & DT_END_ELLIPSIS) != 0);
+    }
+    /// Menus, the tip, the typed value and the About card, drawn last. A failed pass (a lost device) is drawn
+    /// again with the next frame.
+    /// What lies over the layout's own surface, in the frame's single pass: Compact's top row (or a name being typed),
+    /// the notice, the panel, the notes, the preset list, menus, the tip, the typed value and the About card.
+    void PaintOverlays(const RECT& client) {
+        face_ = V::UiRow;
+        if (!Wide) {
+            PaintTop();
+        } else if (naming_) {
+            PaintNameBox();                         // the name being typed over the layout's own top row
+        }
+        PaintNotice();
+        PaintPanel();
+        PaintNotes();
+        PaintList();
+        PaintMenu();
+        PaintTip();
+        PaintNumber();
+        PaintAbout(client);
+    }
+
+
+    // ---- About ---------------------------------------------------------------------------------------------------------
+
+    void OpenAbout() {
+        if (Numeric()) {
+            CancelNumber();
+        }
+        if (menu_.open) {
+            CloseMenu();
+        }
+        if (list_open_) {
+            OpenList(false);
+        }
+        if (notes_open_) {
+            CloseNotes();
+        }
+        HideTip();
+        about_open_ = true;
+        Redraw();
+    }
+
+    /// The About card over the middle of the window, in the colours of the layout shown: the wordmark, the version
+    /// and format, a short guide to the mouse and keys. Any click or Escape closes it.
+    void PaintAbout(const RECT& client) {
+        if (!about_open_) {
+            return;
+        }
+        const auto wide_text = [](const char* from, wchar_t* to, int room) {
+            int i = 0;
+            for (; from[i] != 0 && i + 1 < room; ++i) {
+                to[i] = static_cast<wchar_t>(static_cast<unsigned char>(from[i]));
+            }
+            to[i] = 0;
+        };
+        const RECT card = AboutCard(client);
+        const int left = card.left, top = card.top;
+        // The wordmark's own colour in the 1120-wide layouts but Vintage, the amber of the rest.
+        const unsigned accent = Wide && !Vintage ? Colours().accent : AmberInkColour();
+        const float radius = Wide ? 10.0f : 2.0f;
+        graphics_.Opacity(Matrix ? 0.18f : 0.45f);   // the window recedes behind the card
+        graphics_.Block(client, Colours().scrim);
+        graphics_.Opacity(1);
+        graphics_.Shadow(card, radius, 1.4f);
+        VFill(card, MenuPaperColour(), radius);
+        VFrame(card, EdgeColour(), radius);
+        // The accent along the top, inside the rounded corners.
+        graphics_.PushClip(RECT{card.left, card.top, card.right, card.top + Px(4)});
+        VFill(card, accent, radius);
+        graphics_.PopClip();
+        const auto at = [&](int x, int y, int x1, int y1) { return RECT{left + Px(x), top + Px(y), left + Px(x1), top + Px(y1)}; };
+
+        const int bars[] = {16, 30, 22, 12};
+        for (int i = 0; i < 4; ++i) {
+            const int x = 30 + 8 * i, half = bars[i] / 2 + 3;
+            VFill(at(x, 54 - half, x + 5, 54 + half), accent, 2);
+        }
+        VText(L"A R C A N E   H A R M O N I C S", at(76, 22, 520, 40), FaintInkColour(), V::UiSmall);
+        VText(L"Atavachron", at(74, 34, 520, 82), InkColour(), V::UiWordmark);
+
+        wchar_t version[24], line[96];
+        wide_text(kVersion, version, 24);
+        VText(L"Eight-line modulation delay", at(30, 92, 520, 112), FaintInkColour(), V::UiCell);
+        std::swprintf(line, 96, L"Version %ls   \u00b7   VST3   \u00b7   Windows 64-bit", version);
+        VText(line, at(30, 114, 520, 136), InkColour(), V::UiName);
+        VText(L"Stereo in and out   \u00b7   zero latency   \u00b7   any sample rate", at(30, 136, 520, 154), DimInkColour(), V::UiSmall);
+
+        VFill(at(30, 166, 510, 167), EdgeColour());
+        VText(L"QUICK GUIDE", at(30, 174, 510, 192), accent, V::UiSmall);
+        static constexpr const wchar_t* kGuide[][2] = {
+            {L"Drag", L"Any direction. Right or up increases, Shift for fine steps."},
+            {L"Click a value", L"Type an exact number. Tab moves to the next one."},
+            {L"Double-click", L"Restore the saved value. On a tap number: on / off."},
+            {L"Right-click", L"Host control assignment, routing, copy and history."},
+            {L"Ctrl+Z", L"Undo. Ctrl+Shift+Z redoes."},
+            {L"Ctrl+F", L"Search the preset browser."},
+            {L"Esc", L"Close a menu or this card, then clear Solo."},
+        };
+        for (int i = 0; i < 7; ++i) {
+            const int y = 196 + 23 * i;
+            VText(kGuide[i][0], at(30, y, 160, y + 22), InkColour(), V::UiName);
+            VText(kGuide[i][1], at(160, y, 516, y + 22), FaintInkColour(), V::UiCell);
+        }
+
+        VFill(at(30, 366, 510, 367), EdgeColour());
+        VText(L"\u00a9 2026 Arcane Harmonics", at(30, 376, 300, 396), DimInkColour(), V::UiSmall);
+
+        // Support: the QR code of the page at the top right - dark on light, as a phone reads it - and a button under the
+        // guide; both open the page.
+        const RECT code = AboutCode(client);
+        VFill(code, 0xffffff, 4);
+        const int quiet = 2, span = kSupportCodeSize + 2 * quiet;
+        const double cell = static_cast<double>(code.right - code.left) / span;
+        for (int row = 0; row < kSupportCodeSize; ++row) {
+            for (int col = 0; col < kSupportCodeSize; ++col) {
+                if ((kSupportCode[row] >> col & 1u) == 0) {
+                    continue;
+                }
+                const auto edge = [&](int k) { return static_cast<LONG>(std::floor(code.left + (k + quiet) * cell + 0.5)); };
+                const auto edge_y = [&](int k) { return static_cast<LONG>(std::floor(code.top + (k + quiet) * cell + 0.5)); };
+                graphics_.Block(RECT{edge(col), edge_y(row), edge(col + 1), edge_y(row + 1)}, 0x101014);
+            }
+        }
+        VText(L"boosty.to/a_nee", at(404, 114, 526, 132), FaintInkColour(), V::UiSmall);
+        const RECT support = AboutSupport(client);
+        const bool hot = Inside(support, mouse_x_, mouse_y_) || Inside(code, mouse_x_, mouse_y_);
+        graphics_.Opacity(hot ? 1.0f : 0.88f);
+        VFill(support, accent, Wide ? 6.0f : 2.0f);
+        graphics_.Opacity(1);
+        VText(L"\u2665   Support Atavachron", support, MenuPaperColour(), V::UiName, V::Centre);
+    }
+    /// The About card over the middle of the window, and its parts: the QR code and the Support button.
+    RECT AboutCard(const RECT& client) const {
+        const int width = Px(540) < client.right - Px(24) ? Px(540) : static_cast<int>(client.right) - Px(24);
+        const int height = Px(412) < client.bottom - Px(24) ? Px(412) : static_cast<int>(client.bottom) - Px(24);
+        const int left = (client.right - width) / 2, top = (client.bottom - height) / 2;
+        return RECT{left, top, left + width, top + height};
+    }
+    RECT AboutCode(const RECT& client) const {
+        const RECT card = AboutCard(client);
+        return RECT{card.left + Px(420), card.top + Px(18), card.left + Px(510), card.top + Px(108)};
+    }
+    RECT AboutSupport(const RECT& client) const {
+        const RECT card = AboutCard(client);
+        return RECT{card.left + Px(338), card.top + Px(371), card.left + Px(510), card.top + Px(399)};
+    }
+    bool OverSupport(int x, int y) const {
+        const RECT client = host_.Client();
+        return Inside(AboutSupport(client), x, y) || Inside(AboutCode(client), x, y);
+    }
+
+    /// A small solid triangle around (x, y), pointing `way`: `half_long` from the middle of its base to either end,
+    /// `half_short` from there to its point and back.
+    void Triangle(int x, int y, Way way, int half_long, int half_short, unsigned colour) {
+        POINT points[3] = {};
+        switch (way) {
+            case Way::Left:
+                points[0] = POINT{x + half_short, y - half_long};
+                points[1] = POINT{x + half_short, y + half_long};
+                points[2] = POINT{x - half_short, y};
+                break;
+            case Way::Right:
+                points[0] = POINT{x - half_short, y - half_long};
+                points[1] = POINT{x - half_short, y + half_long};
+                points[2] = POINT{x + half_short, y};
+                break;
+            case Way::Down:
+                points[0] = POINT{x - half_long, y - half_short};
+                points[1] = POINT{x + half_long, y - half_short};
+                points[2] = POINT{x, y + half_short};
+                break;
+            case Way::Up:
+                points[0] = POINT{x - half_long, y + half_short};
+                points[1] = POINT{x + half_long, y + half_short};
+                points[2] = POINT{x, y - half_short};
+                break;
+        }
+        graphics_.Polygon(points, 3, colour);
+    }
+
+    /// The row along the top: the arrows to the patch before and after, the patch - the button of its list -, LEVEL's
+    /// bar and the controls' button.
+    void PaintTop() {
+        const int place = plugin_.shown_place();
+        PaintStep(PreviousBox(), Way::Left, place > 0, hover_.spot == Spot::Previous);
+        PaintStep(NextBox(), Way::Right, place < kPlaces - 1, hover_.spot == Spot::Next);
+        PaintNameBox();
+        if (Vintage && naming_) {
+            return;
+        }
+        PaintTopRest();
+    }
+
+    /// The patch: its number in the list's colour, a star when the window has changed it, its name; the arrow at
+    /// the right says that a list drops down. While a name is typed: the slot, the text and a caret.
+    void PaintNameBox() {
+        const int place = plugin_.shown_place();
+        const RECT name = NameBox();
+        VFill(name, list_open_ || hover_.spot == Spot::Name ? UnderMousePaperColour() : ListPaperColour());
+        VFrame(name, list_open_ ? BarHeldInkColour() : EdgeColour());
+        face_ = V::UiName;
+        wchar_t wide[128];
+        if (naming_) {                              // a name being typed: the slot's number, the text, a caret
+            VFill(name, UnderMousePaperColour());
+            VFrame(name, AmberInkColour());
+            CountOf(naming_to_, wide, 128);
+            VWrite(wide, RECT{name.left + Px(4), name.top, name.left + Px(30), name.bottom}, BlueInkColour(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            const RECT field = {name.left + Px(40), name.top + Px(4), name.right - Px(6), name.bottom - Px(4)};
+            const SIZE size = {graphics_.Measure(name_text_.c_str(), face_), 0};
+            const int reach = static_cast<int>(field.left) + static_cast<int>(size.cx) < static_cast<int>(field.right)
+                                  ? static_cast<int>(field.left) + static_cast<int>(size.cx) : static_cast<int>(field.right);
+            if (name_fresh_ && !name_text_.empty()) {
+                VFill(RECT{field.left - Px(1), field.top, reach + Px(1), field.bottom}, Colours().selection_paper);
+            }
+            VWrite(name_text_.c_str(), RECT{field.left, name.top, field.right, name.bottom},
+                  name_fresh_ ? Colours().selection_text : Colours().strong_text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            VFill(RECT{reach + Px(1), field.top, reach + Px(2), field.bottom}, Colours().strong_text);
+        } else {
+            plugin_.DraftNumber(place, wide, 128);
+            VWrite(wide, RECT{name.left + Px(4), name.top, name.left + Px(30), name.bottom}, BlueInkColour(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            if (plugin_.edited(place)) {
+                VWrite(L"*", RECT{name.left + Px(32), name.top, name.left + Px(40), name.bottom}, AmberInkColour(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            }
+            const std::wstring patch_name = plugin_.DraftName(place);
+            VWrite(patch_name.empty() ? L"(empty)" : patch_name.c_str(), RECT{name.left + Px(42), name.top, name.right - Px(24), name.bottom},
+                  patch_name.empty() ? FaintInkColour() : Colours().strong_text, kLeft);
+            Triangle(static_cast<int>(name.right) - Px(13), static_cast<int>(name.top + name.bottom) / 2, list_open_ ? Way::Up : Way::Down,
+                     Px(4), Px(2), FaintInkColour());
+        }
+    }
+
+    void PaintTopRest() {
+        wchar_t wide[128];
+        PaintTools();
+        const RECT view = ViewButton();
+        VFill(view, hover_.spot == Spot::ViewButton ? UnderMousePaperColour() : ListPaperColour());
+        VFrame(view, EdgeColour());
+        face_ = V::UiCell;
+        VWrite(L"View", view, TempoInkColour(), kCentred);
+        PaintLevel();
+        // The controls' button: lit while their panel is open; how many of them have something assigned.
+        const RECT button = ControlsButton();
+        VFill(button, panel_open_ ? ChosenPaperColour() : (hover_.spot == Spot::ControlsButton ? UnderMousePaperColour() : ListPaperColour()));
+        VFrame(button, panel_open_ ? BarHeldInkColour() : EdgeColour());
+        int assigned = 0;
+        for (int control = 0; control < kControls; ++control) {
+            assigned += plugin_.assignment(control).target != ud::ControlTarget::Off ? 1 : 0;
+        }
+        if (assigned > 0) {
+            std::swprintf(wide, 128, L"Macros %d", assigned);
+        } else {
+            std::swprintf(wide, 128, L"Macros");
+        }
+        face_ = V::UiCell;
+        VWrite(wide, RECT{button.left + Px(2), button.top, button.right - Px(14), button.bottom}, InkColour(), kCentred);
+        Triangle(static_cast<int>(button.right) - Px(10), static_cast<int>(button.top + button.bottom) / 2,
+                 panel_open_ ? Way::Up : Way::Down, Px(4), Px(2), FaintInkColour());
+    }
+
+    /// The grip in the lower right corner: three short slanting lines, brighter under the mouse and while held.
+    void PaintGrip() {
+        const RECT grip = GripBox();
+        const bool lit = drag_ == Drag::Grip || hover_.spot == Spot::Grip;
+        pen_ = VPen{lit ? InkColour() : DimInkColour(), static_cast<float>(1), V::Solid};
+        const int right = static_cast<int>(grip.right) - Px(2), bottom = static_cast<int>(grip.bottom) - Px(2);
+        for (int line = 1; line <= 3; ++line) {
+            const int reach = Px(3 * line);
+            VLine(right - reach, bottom, right + 1, bottom - reach - 1);
+        }
+    }
+
+    /// One of the arrows: dim where there is no patch that way.
+    void PaintStep(const RECT& box, Way way, bool possible, bool under_mouse) {
+        VFill(box, possible && under_mouse ? UnderMousePaperColour() : ListPaperColour());
+        VFrame(box, EdgeColour());
+        Triangle(static_cast<int>(box.left + box.right) / 2, static_cast<int>(box.top + box.bottom) / 2, way, Px(5), Px(3),
+                 possible ? InkColour() : DimInkColour());
+    }
+
+    /// LEVEL's bar: filled as far as the level reaches from -20 dB, a mark at 0 dB, and the value written on it - grey
+    /// while the effect is bypassed, LEVEL then having nothing to do.
+    void PaintLevel() {
+        const int step = plugin_.shown_level();
+        const bool bypassed = !Unpack(state_.pedal_state).effect_on;
+        const RECT box = LevelBox();
+        VFill(box, ListPaperColour());
+        const int width = static_cast<int>(box.right - box.left);
+        const int reach = static_cast<int>(box.left) + (step + 1) * width / kLevelSteps;
+        VFill(RECT{box.left, box.top, reach, box.bottom}, drag_ == Drag::Level ? BarHeldInkColour() : (bypassed ? BypassedInkColour() : LevelInkColour()));
+        const int zero = static_cast<int>(box.left) + (kLevelZeroStep + 1) * width / kLevelSteps;
+        VFill(RECT{zero - 1, box.top, zero + 1, box.bottom}, InkColour());
+        VFrame(box, EdgeColour());
+        char level[24];
+        LevelText(step, level, sizeof(level));
+        char text[48];
+        std::snprintf(text, sizeof(text), "%s  %s", bypassed ? "Bypassed" : Wide ? "Output" : "Level", level);
+        wchar_t wide[48];
+        PutText(wide, text);
+        face_ = V::UiName;
+        VWrite(wide, RECT{box.left + Px(2), box.top, zero - Px(2), box.bottom}, Colours().strong_text, kCentred);   // clear of the mark
+    }
+
+    /// The list, dropped down under the name: the rows in sight, and the bar that tells where in the list they are.
+    void PaintList() {
+        if (!list_open_) {
+            return;
+        }
+        const RECT list = ListBox();
+        if (Wide) {
+            const RECT top = ActionsBox();
+            graphics_.Shadow(RECT{top.left - 1, top.top - 1, list.right + 1, list.bottom + 1}, 2);
+        }
+        VFill(list, ListPaperColour());
+        PaintActions();
+        PaintFilters();
+        if (!state_.library.count) {
+            VWrite(L"No matching presets. Try a different search or Reset.", list, FaintInkColour(), kCentred);
+        }
+        const int chosen = plugin_.shown_place();
+        const int row_height = Px(kRowHeight);
+        face_ = V::UiRow;
+        for (int row = 0; row < kRowsShown && top_row_ + row < state_.library.count; ++row) {
+            const int place = state_.library.places[top_row_ + row];
+            const RECT box = {list.left, list.top + row * row_height, list.right - Px(kBarWidth), list.top + (row + 1) * row_height};
+            PaintRow(place, box, place == chosen, place == under_mouse_);
+        }
+        RECT handle = BarHandle();
+        handle.left += Px(2);
+        handle.right -= Px(2);
+        if (TopLimit()) VFill(handle, drag_ == Drag::ListBar ? BarHeldInkColour() : BarInkColour());
+        const RECT actions = ActionsBox();
+        VFrame(RECT{actions.left - 1, actions.top - 1, list.right + 1, list.bottom + 1}, BarHeldInkColour());
+    }
+
+    /// The buttons along the list's top - or, while Save as waits for a slot, what it waits for and Cancel.
+    void PaintActions() {
+        const RECT bar = ActionsBox();
+        VFill(bar, MenuPaperColour());
+        VFill(RECT{bar.left, bar.bottom - 1, bar.right, bar.bottom}, EdgeColour());
+        face_ = V::UiCell;
+        if (picking_) {
+            wchar_t line[96], count[16];
+            CountOf(pick_from_, count, 16);
+            std::swprintf(line, 96, L"Save %ls as: click a user slot (U1 .. U90)", count);
+            const RECT cancel = ActionBox(kActionCount - 1);
+            VWrite(line, RECT{bar.left + Px(8), bar.top, cancel.left - Px(4), bar.bottom}, AmberInkColour(), kLeft);
+            const bool under = hover_.spot == Spot::ListAction && hover_.action == kActionCount - 1;
+            VFill(cancel, under ? UnderMousePaperColour() : ListPaperColour());
+            VFrame(cancel, EdgeColour());
+            VWrite(L"Cancel", cancel, InkColour(), kCentred);
+            return;
+        }
+        const wchar_t* const names[kActionCount] = {L"Save", L"Save as ...", L"Rename ...", L"Revert", L"Empty ..."};
+        for (int action = 0; action < kActionCount; ++action) {
+            const RECT button = ActionBox(action);
+            const bool enabled = ActionEnabled(action);
+            const bool under = enabled && hover_.spot == Spot::ListAction && hover_.action == action;
+            VFill(button, under ? UnderMousePaperColour() : ListPaperColour());
+            VFrame(button, EdgeColour());
+            // Save in amber while there is something to save.
+            const bool urgent = action == static_cast<int>(ListDo::Save) && plugin_.edited(plugin_.shown_place());
+            VWrite(names[action], button, !enabled ? DimInkColour() : (urgent ? AmberInkColour() : InkColour()), kCentred);
+        }
+    }
+
+    /// A word for the user along the graph's top: what a name being typed is for, or what went wrong.
+    void PaintNotice() {
+        std::wstring line;
+        if (naming_) {
+            wchar_t count[16];
+            CountOf(naming_to_, count, 16);
+            line = naming_rename_ ? std::wstring(L"A new name for ") + count : std::wstring(L"Save as ") + count;
+            if (!naming_rename_ && plugin_.user_used(naming_to_) && naming_to_ != naming_from_) {
+                line += L" - in place of \"" + plugin_.UserName(naming_to_) + L"\"";
+            }
+            line += L":  type the name, Return keeps it, Escape leaves it";
+        } else if (notice_ticks_ > 0) {
+            line = notice_;
+        } else {
+            return;
+        }
+        const RECT box = Box(kRightLeft + 1, kGraphTop + 1, kRightLeft + kRightWidth - 1, kGraphTop + 22);
+        VFill(box, MenuPaperColour());
+        face_ = V::UiCell;
+        VWrite(line.c_str(), RECT{box.left + Px(8), box.top, box.right - Px(8), box.bottom}, AmberInkColour(), kLeft);
+    }
+
+    /// One row: the number in the list in the display's colour, a star when the window has changed the patch, the name;
+    /// a line where the original's next hundred - its next kind of patch - begins.
+    void PaintRow(int place, const RECT& box, bool chosen, bool under_mouse) {
+        if (chosen || under_mouse) {
+            VFill(box, chosen ? ChosenPaperColour() : UnderMousePaperColour());
+        }
+        if (chosen) {
+            VFill(RECT{box.left, box.top, box.left + Px(3), box.bottom}, BlueInkColour());
+        } else if (place > 0 && NumberOf(place) / 100 != NumberOf(place - 1) / 100) {
+            VFill(RECT{box.left, box.top, box.right, box.top + 1}, EdgeColour());
+        }
+        wchar_t wide[128];
+        CountOf(place, wide, 128);
+        VWrite(wide, RECT{box.left + Px(4), box.top, box.left + Px(30), box.bottom}, BlueInkColour(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        if (plugin_.edited(place)) {
+            VWrite(L"*", RECT{box.left + Px(32), box.top, box.left + Px(40), box.bottom}, AmberInkColour(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
+        const std::wstring name = plugin_.Name(place);
+        const unsigned ink = name.empty() ? FaintInkColour() : chosen ? Colours().strong_text : InkColour();
+        const RECT icon = StarBox(box);
+        int right = icon.left;
+        if (CanStar(place)) {
+            const bool starred = state_.library.star[place];
+            const bool pointed = under_mouse && hover_.spot == Spot::Star;
+            VWrite(starred || pointed ? L"\u2605" : L"\u2606", icon, starred || pointed ? AmberInkColour() : DimInkColour(), kCentred);
+            if (Wide) {
+                const auto bits = state_.library.tags[place];
+                const int priority[] = {PresetLibrary::Reverb, PresetLibrary::Rhythm, PresetLibrary::Chorus,
+                                        PresetLibrary::Mod, PresetLibrary::Delay, PresetLibrary::Other};
+                for (int tag : priority) {
+                    if (state_.library.family != PresetLibrary::Any && tag != state_.library.family) continue;
+                    if (!(bits & PresetLibrary::Mask(tag))) continue;
+                    const RECT badge = {icon.left - Px(68), box.top + Px(4), icon.left - Px(2), box.bottom - Px(4)};
+                    VFill(badge, chosen ? ListPaperColour() : MenuPaperColour());
+                    face_ = V::UiSmall;
+                    VWrite(PresetLibrary::types[tag], badge, chosen ? TempoInkColour() : FaintInkColour(), kCentred);
+                    face_ = V::UiRow;
+                    right = badge.left - Px(5);
+                    break;
+                }
+            }
+        }
+        VWrite(name.empty() ? L"(empty)" : name.c_str(), RECT{box.left + Px(42), box.top, right - Px(4), box.bottom}, ink, kLeft);
+    }
+
+    /// The controls' panel under their button: what each control is assigned to, the values at its two ends, and where
+    /// it stands; a cross to close it.
+    void DeckKey(RECT r, const wchar_t* label, bool active, bool hot) {
+        const int inset = Wide ? Px(4) : 0;
+        VFill(r, active ? TempoPaperColour() : hot ? UnderMousePaperColour() : ListPaperColour(), Wide ? 4.0f : 0.0f);
+        VWrite(label, r, active ? TempoInkColour() : InkColour(), kCentred);
+        if (active || hot) VFill({r.left + inset, r.bottom - Px(2), r.right - inset, r.bottom}, TempoInkColour(), Wide ? 1.0f : 0.0f);
+    }
+    void DeckNote(const wchar_t* text) {
+        face_ = V::UiSmall;
+        VWrite(text, Deck(16, 306, kDeckWidth - 32, 27), FaintInkColour(), kLeft);
+    }
+    // Sweep is one undoable editor gesture. If host recall, a program change,
+    // panel closure or a new gesture intervenes, never resume writing afterwards.
+    double sweep_start_ = 0, sweep_seconds_ = 0;
+    float sweep_from_ = 0, sweep_to_ = 1;
+    int sweep_place_ = -1;
+    unsigned sweep_revision_ = 0;
+    bool running_ = false;
+    RECT MorphKey(int action) const {
+        if (action == 0 || action == 1) return Deck(action ? kDeckWidth - 131 : 15, 50, 116, 28);
+        if (action == 2) return Deck(kDeckWidth / 2 - 84, 50, 101, 28);
+        if (action == 3) return Deck(kDeckWidth / 2 + 22, 50, 62, 28);
+        if (action < 7) return Deck(15 + (action - 4) * 78, 207, 75, 28);
+        if (action < 10) return Deck(kDeckWidth - 246 + (action - 7) * 78, 207, 75, 28);
+        if (action == 10) return Deck(28, 119, kDeckWidth - 56, 48);
+        if (action == 11 || action == 12) return Deck(kDeckWidth / 2 + (action == 11 ? -182 : 67), 253, 115, 37);
+        return Deck(kDeckWidth / 2 - 53, 253, 106, 37);
+    }
+    void StopSweep() {
+        if (!running_) return;
+        running_ = false;
+        plugin_.EndStep();
+        Redraw();
+    }
+    void SweepTick() {
+        if (!running_) return;
+        if (plugin_.shown_place() != sweep_place_ || !panel_open_ || plugin_.EditRevision() != sweep_revision_) {
+            StopSweep();
+            return;
+        }
+        const double u = (EditorSeconds() - sweep_start_) / sweep_seconds_;
+        const float curve = static_cast<float>(u * u * (3 - 2 * u));
+        plugin_.MorphTo(u >= 1 ? sweep_to_ : sweep_from_ + curve * (sweep_to_ - sweep_from_));
+        if (u >= 1) StopSweep();
+        Look();
+    }
+    void SetMorphX(int x) {
+        const RECT track = MorphKey(10);
+        plugin_.MorphTo(static_cast<float>(x - track.left) / (track.right - track.left));
+        Look();
+    }
+    void MorphAction(int action, int x) {
+        const auto& m = plugin_.Morph();
+        if (action < 10) {
+            plugin_.PinMorph(action);
+            Redraw();
+            return;
+        }
+        if (!m.Ready() || action == 13) return;
+        if (action == 10) {
+            drag_ = Drag::Morph;
+            host_.CapturePointer();
+            SetMorphX(x);
+            return;
+        }
+        sweep_place_ = plugin_.shown_place();
+        sweep_revision_ = plugin_.EditRevision();
+        sweep_from_ = m.position;
+        sweep_to_ = action == 11 ? 0.f : 1.f;
+        if (sweep_from_ == sweep_to_) {
+            plugin_.MorphTo(sweep_to_);
+            Look();
+            return;
+        }
+        sweep_seconds_ = m.duration == 0 ? .5 : m.duration == 1 ? 2.0 : 8.0;
+        running_ = true;
+        sweep_start_ = EditorSeconds();
+        Redraw();
+    }
+    void PaintMorph() {
+        const auto& m = plugin_.Morph();
+        const wchar_t* labels[] = {L"Capture A", L"Capture B", L"Use A/B", L"Clear", L"At start", L"Midpoint", L"At end",
+                                   L"0.5 s", L"2 s", L"8 s", L"", L"\u2039   To A", L"To B   \u203a", L"Stop"};
+        face_ = V::UiCell;
+        for (int i = 0; i < 14; ++i) {
+            if (i == 10) continue;
+            const bool active = (i < 2 && m.pin[i].place >= 0) || (i == 4 + static_cast<int>(m.switches))
+                || (i == 7 + static_cast<int>(m.duration)) || (running_ && (i == 13 || i == 11 + static_cast<int>(sweep_to_)));
+            const bool disabled = (i == 2 && !plugin_.HaveOther()) || (i == 3 && !m.Used()) || (i > 10 && !m.Ready()) || (i == 13 && !running_);
+            const RECT box = MorphKey(i);
+            if (disabled) VWrite(labels[i], box, DimInkColour(), kCentred);
+            else DeckKey(box, labels[i], active, hover_.spot == Spot::Morph && hover_.action == i);
+        }
+        face_ = V::UiSmall;
+        for (int i = 0; i < 2; ++i) {
+            const int place = m.pin[i].place;
+            const int id = m.pin[i].scene;
+            const std::wstring text = place < 0 ? L"Not captured" : !id ? plugin_.Label(place)
+                : std::wstring(kShows[id - 1].title) + L"  /  " + (i ? kShows[id - 1].finish : kShows[id - 1].start);
+            const auto r = Deck(i ? kDeckWidth / 2 + 52 : 15, 86, kDeckWidth / 2 - 67, 24);
+            VWrite(text.c_str(), r, FaintInkColour(), (i ? DT_RIGHT : DT_LEFT) | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+        const RECT track = MorphKey(10);
+        const int x = track.left + Whole((track.right - track.left) * m.position);
+        const int cy = track.top + Px(24);
+        const unsigned ink = m.Ready() ? TempoInkColour() : DimInkColour();
+        VFill({track.left, cy - Px(2), track.right, cy + Px(2)}, EdgeColour());
+        if (m.Ready()) VFill({track.left, cy - Px(2), x, cy + Px(2)}, ink);
+        for (int tick = 0; tick <= 20; ++tick) {
+            const int sx = track.left + (track.right - track.left) * tick / 20;
+            VFill({sx, cy + Px(8), sx + Px(1), cy + Px(tick % 5 ? 11 : 15)}, BarInkColour());
+        }
+        if (m.Ready()) VFill({x - Px(4), cy - Px(12), x + Px(4), cy + Px(12)}, ink);
+        wchar_t text[32];
+        std::swprintf(text, 32, L"%.1f%%", 100. * m.position);
+        face_ = V::UiName;
+        VWrite(m.Ready() ? text : L"\u2014", Deck(kDeckWidth / 2 - 50, 82, 100, 36), ink, kCentred);
+        face_ = V::UiSmall;
+        VWrite(L"SWITCHES & ROUTING", Deck(15, 174, 238, 25), FaintInkColour(), kLeft);
+        VWrite(L"SWEEP TIME", Deck(kDeckWidth - 246, 174, 231, 25), FaintInkColour(), kLeft);
+        DeckNote(m.Ready() ? L"Drag to blend or sweep to a pin. Editing the current preset only. Undo restores it."
+                                   : L"Capture a sound on each side, or use both snapshots from Compare A/B.");
+    }
+
+    RECT VariationKey(int key) const {
+        if (key < 3) return Deck(12 + key * 80, 45, 76, 26);
+        if (key == 3) return Deck(kDeckWidth - 280, 45, 74, 26);
+        if (key == 4) return Deck(kDeckWidth - 202, 45, 80, 26);
+        if (key == 5) return Deck(kDeckWidth - 118, 45, 106, 26);
+        const int row = (key - 6) / 9, col = (key - 6) % 9;
+        const int w = (kDeckWidth - 119) / 8;
+        return Deck(col ? 107 + (col - 1) * w : 12, 79 + 22 * row, col ? w - 2 : 93, 20);
+    }
+    void VariationClick(int key) {
+        if (key < 3) plugin_.intensity = key;
+        else if (key <= 4) {
+            for (auto& mask : plugin_.locks) mask = key == 3 ? 255 : 0;
+        } else if (key == 5) {
+            plugin_.Randomize();
+            Look();
+        } else {
+            const int row = (key - 6) / 9 - 1, col = (key - 6) % 9 - 1;
+            if (row < 0 && col < 0) return;
+            bool all = true;
+            for (int r = 0; r < 9; ++r) {
+                if (row >= 0 && r != row) continue;
+                const unsigned mask = col < 0 ? 255 : plugin_.Linked(r, col);
+                if ((plugin_.locks[r] & mask) != mask) all = false;
+            }
+            for (int r = 0; r < 9; ++r) {
+                if (row >= 0 && r != row) continue;
+                const unsigned mask = col < 0 ? 255 : plugin_.Linked(r, col);
+                if (all) plugin_.locks[r] &= ~mask;
+                else plugin_.locks[r] |= mask;
+            }
+        }
+        Redraw();
+    }
+    void PaintVariation() {
+        face_ = V::UiCell;
+        const wchar_t* keys[] = {L"Subtle", L"Musical", L"Bold", L"Lock all", L"Unlock all", L"Randomize"};
+        const wchar_t* rows[] = {L"Time", L"Tap %", L"Level", L"Pan", L"Feedback", L"Low cut", L"High cut", L"Speed", L"Depth"};
+        const auto hot = [&](int key) { return hover_.spot == Spot::Variation && hover_.action == key; };
+        for (int key = 0; key < 6; ++key) {
+            DeckKey(VariationKey(key), keys[key], key == plugin_.intensity || key == 5, hot(key));
+        }
+        face_ = V::UiSmall;
+        VWrite(L"LOCKS", VariationKey(6), FaintInkColour(), kCentred);
+        const auto& patch = state_.seen.patch;
+        for (int i = 0; i < 8; ++i) {
+            wchar_t number[8];
+            std::swprintf(number, 8, L"%02d", i + 1);
+            DeckKey(VariationKey(7 + i), number, false, hot(7 + i));
+        }
+        for (int r = 0; r < 9; ++r) {
+            const int first = 15 + r * 9;
+            DeckKey(VariationKey(first), rows[r], plugin_.locks[r] == 255, hot(first));
+            const Field field = plugin_.VariationField(r);
+            for (int i = 0; i < 8; ++i) {
+                const int key = first + i + 1;
+                const auto cell = VariationKey(key);
+                const bool frozen = plugin_.Protected(r, i), held = (plugin_.locks[r] & plugin_.Linked(r, i)) != 0;
+                VFill(cell, held ? TempoPaperColour() : hot(key) ? UnderMousePaperColour() : ListPaperColour());
+                wchar_t number[32];
+                ValueText(field, ValueOf(patch, i, field), number, 32);
+                VWrite(number, cell, frozen ? DimInkColour() : held ? TempoInkColour() : InkColour(), kCentred);
+                if (held) VFill({cell.left, cell.top, cell.left + Px(3), cell.bottom}, TempoInkColour());
+            }
+        }
+        DeckNote(L"Click a value, row or tap to lock. Dim values stay fixed. Mix and routing never change.");
+    }
+
+    void PaintPatterns() {
+        const wchar_t* labels[] = {L"Ping Pong", L"Stereo Spread", L"Rhythmic", L"Golden Ratio", L"Cluster", L"Reverse Spread",
+                                   L"Short", L"Mid", L"Long", L"50%", L"75%", L"100%", L"Apply"};
+        face_ = V::UiCell;
+        for (int i = 0; i < 13; ++i) {
+            const bool selected = i == pattern_ || i == 6 + size_ || i == 9 + width_ || i == 12;
+            DeckKey(PatternKey(i), labels[i], selected, hover_.spot == Spot::Pattern && hover_.action == i);
+        }
+        ud::Patch patch;
+        Tempo tempo;
+        PatternPreview(patch, tempo);
+        VFill(Deck(12, 126, kDeckWidth - 24, 165), ListPaperColour());
+        face_ = V::UiSmall;
+        wchar_t line[100];
+        std::swprintf(line, 100, L"PREVIEW   /   %ls     \u00b7     %.1f BPM     \u00b7     Pan & time", labels[pattern_],
+                      static_cast<double>(plugin_.ShownBpm(plugin_.shown_place())));
+        VWrite(line, Deck(24, 130, kDeckWidth - 48, 22), FaintInkColour(), kLeft);
+        const int stride = (kDeckWidth - 36) / 8;
+        VFill(Deck(24, 201, kDeckWidth - 48, 1), EdgeColour());
+        for (int i = 0; i < 8; ++i) {
+            const auto& b = patch.band[i];
+            const int x = 18 + stride * i, mid = x + stride / 2, y = 201 + Whole(b.pan * 3.7f);
+            VFill(Deck(mid, 161, 1, 81), EdgeColour());
+            std::swprintf(line, 100, L"%d", i + 1);
+            DeckKey(Deck(mid - 13, y - 11, 26, 22), line, true, false);
+            std::swprintf(line, 100, L"%.1f ms", static_cast<double>(b.time_ms));
+            VWrite(line, Deck(x, 250, stride, 20), InkColour(), kCentred);
+            if (tempo.time[i]) std::swprintf(line, 100, L"%ls", kNotes[tempo.time[i] - 1].name);
+            else std::swprintf(line, 100, L"%lc%.1f", b.pan < 0 ? L'L' : L'R', std::fabs(static_cast<double>(b.pan)));
+            VWrite(line, Deck(x, 268, stride, 18), FaintInkColour(), kCentred);
+        }
+        VWrite(L"Replaces all 8 paths with parallel taps. Mix and controls stay intact.", Deck(15, 302, kDeckWidth - 143, 26), FaintInkColour(), kLeft);
+    }
+
+    RECT ShowKey(int i) const {
+        const int pitch = (kDeckWidth - 16) / 3;
+        return Deck(12 + (i % 3) * pitch, 79 + (i / 3) * 51, pitch - 8, 45);
+    }
+    RECT ShowMorph() const { return Deck(kDeckWidth - 122, 44, 110, 27); }
+    void PaintShows() {
+        const int current = plugin_.Scene(plugin_.shown_place());
+        const int focus = hover_.spot == Spot::Demo && hover_.action >= 0 && hover_.action < kShowCount ? hover_.action + 1 : current;
+        face_ = V::UiName;
+        VWrite(L"A F T E R H O U R S", Deck(16, 44, 165, 27), TempoInkColour(), kLeft);
+        face_ = V::UiSmall;
+        VWrite(L"12 performances    /    24 morph scenes", Deck(181, 44, 262, 27), FaintInkColour(), kLeft);
+        if (current) DeckKey(ShowMorph(), L"Open Morph", true, false);
+        for (int i = 0; i < kShowCount; ++i) {
+            const auto& s = kShows[i];
+            const auto r = ShowKey(i);
+            const bool selected = i + 1 == current;
+            const bool hot = i + 1 == focus;
+            VFill(r, selected ? TempoPaperColour() : hot ? UnderMousePaperColour() : ListPaperColour());
+            if (selected || hot) VFill({r.left, r.top, r.left + Px(3), r.bottom}, TempoInkColour());
+            wchar_t label[40];
+            std::swprintf(label, 40, L"%02d", i + 1);
+            face_ = V::UiSmall;
+            VWrite(label, {r.left + Px(9), r.top, r.left + Px(31), r.bottom}, TempoInkColour(), kLeft);
+            face_ = V::UiCell;
+            VWrite(s.title, {r.left + Px(34), r.top + Px(2), r.right, r.top + Px(25)}, InkColour(), kLeft);
+            std::swprintf(label, 40, L"%ls   /   %d", s.family, s.bpm);
+            face_ = V::UiSmall;
+            VWrite(label, {r.left + Px(34), r.top + Px(22), r.right, r.bottom - Px(2)}, FaintInkColour(), kLeft);
+        }
+        if (focus) {
+            const auto& s = kShows[focus - 1];
+            wchar_t line[100];
+            std::swprintf(line, 100, L"A    %ls      \u2192      B    %ls", s.start, s.finish);
+            VWrite(line, Deck(16, 281, kDeckWidth - 32, 23), TempoInkColour(), kLeft);
+            DeckNote(s.cue);
+        } else {
+            VWrite(L"Click a card to load the sound and both Morph endpoints.", Deck(16, 281, kDeckWidth - 32, 23), InkColour(), kLeft);
+            DeckNote(L"Undo restores the previous sound. Your saved presets are never overwritten.");
+        }
+    }
+
+    /// Expression in the Macros page's head: EXPRESSION, what it moves in this preset, its bar from the middle, its value.
+    void PaintExpression() {
+        const std::wstring name = plugin_.ExpressionName(plugin_.shown_place());
+        const bool hot = hover_.spot == Spot::Expression || drag_ == Drag::Expression;
+        VFill(ExpressionStrip(), hot ? UnderMousePaperColour() : ListPaperColour());
+        face_ = V::UiSmall;
+        VWrite(L"EXPRESSION", Deck(24, 44, 78, 25), FaintInkColour(), kLeft);
+        VWrite(name.empty() ? L"tag macros with EXP" : name.c_str(), Deck(104, 44, 124, 25), name.empty() ? FaintInkColour() : InkColour(), kLeft);
+        const float position = plugin_.shown_expression();
+        const RECT bar = ExpressionBar();
+        const int cy = (bar.top + bar.bottom) / 2, mid = (bar.left + bar.right) / 2;
+        const int x = bar.left + Whole((bar.right - bar.left) * position);
+        const auto ink = name.empty() ? DimInkColour() : TempoInkColour();
+        VFill({bar.left, cy - Px(2), bar.right, cy + Px(2)}, EdgeColour());
+        VFill({x < mid ? x : mid, cy - Px(2), x < mid ? mid : x, cy + Px(2)}, ink);
+        VFill({mid, cy - Px(5), mid + Px(1), cy + Px(5)}, BarHeldInkColour());
+        VFill({x - Px(2), cy - Px(7), x + Px(2), cy + Px(7)}, ink);
+        wchar_t value[16];
+        std::swprintf(value, 16, L"%d%%", Whole(100.0f * position));
+        face_ = V::UiCell;
+        VWrite(value, ExpressionValue(), ink, kCentred);
+    }
+
+    void PaintDeck() {
+        face_ = V::UiName;
+        const wchar_t* pages[] = {L"Macros", L"Patterns", L"Randomize", L"Morph", L"Demos"};
+        for (int i = 0; i < 5; ++i) {
+            DeckKey(PageTab(i), pages[i], deck_ == i, hover_.spot == Spot::DeckPage && hover_.action == i);
+        }
+        face_ = V::UiSmall;
+        DeckKey(RouteSwitch(), L"Routing", false, hover_.spot == Spot::Routing);
+        VWrite(L"\u00d7", PanelClose(), hover_.spot == Spot::PanelClose ? TempoInkColour() : InkColour(), kCentred);
+        VFill(Deck(12, 37, kDeckWidth - 24, 1), EdgeColour());
+        if (deck_ == 4) {
+            PaintShows();
+            return;
+        }
+        if (deck_ == 3) {
+            PaintMorph();
+            return;
+        }
+        if (deck_ == 2) {
+            PaintVariation();
+            return;
+        }
+        if (deck_ == 1) {
+            PaintPatterns();
+            return;
+        }
+        PaintExpression();
+        DeckKey(MacroAction(0), L"Auto map", false, hover_.spot == Spot::MapMacro && hover_.control < 0);
+        DeckKey(MacroAction(1), L"Center", false, hover_.spot == Spot::CenterMacro);
+        const ExpressionPlan plan = plugin_.expression_plan(plugin_.shown_place());
+        int free = 0;
+        for (int i = 0; i < kControls; ++i) {
+            const auto& lane = plugin_.assignment(i);
+            const bool vacant = lane.target == ud::ControlTarget::Off;
+            const bool hot = hover_.control == i;
+            const auto ink = vacant ? DimInkColour() : TempoInkColour();
+            const RECT card = MacroCard(i);
+            VFill(card, hot ? UnderMousePaperColour() : ListPaperColour());
+            const int left = card.left + Px(13), right = card.right - Px(13), mid = (right + left) / 2, y = card.top;
+            wchar_t text[48];
+            std::swprintf(text, 48, L"C%d", i + 1);
+            face_ = V::UiSmall;
+            VWrite(text, {left, y + Px(3), right, y + Px(24)}, ink, kLeft);
+            if (vacant) {
+                ++free;
+                std::swprintf(text, 48, L"%ls", MacroName(i, plugin_.shown_place(), SceneRole(plugin_.Scene(plugin_.shown_place()))));
+            } else ControlSummary(i, text, 48);
+            face_ = V::UiName;
+            VWrite(text, {card.left, y + Px(22), card.right, y + Px(45)}, InkColour(), kCentred);
+            const float pos = vacant ? .5f : plugin_.shown_position(i);
+            const int x = left + Whole((right - left) * pos), cy = y + Px(60);
+            VFill({left, cy - Px(2), right, cy + Px(2)}, EdgeColour());
+            const int anchor = IsMacro(lane) ? mid : left;
+            if (!vacant) VFill({x < anchor ? x : anchor, cy - Px(2), x < anchor ? anchor : x, cy + Px(2)}, ink);
+            VFill({mid, cy - Px(5), mid + Px(1), cy + Px(5)}, BarHeldInkColour());
+            if (!vacant) VFill({x - Px(2), cy - Px(7), x + Px(2), cy + Px(7)}, ink);
+            if (vacant) std::swprintf(text, 48, L"+ Map");
+            else if (IsMacro(lane)) std::swprintf(text, 48, L"%.1f%%", 100.0 * pos);
+            else ControlText(lane, pos, text, 48);
+            face_ = V::UiCell;
+            VWrite(text, MacroNumber(i), vacant ? FaintInkColour() : ink, kCentred);
+            // EXP: Expression moves this macro - filled; where the preset has no recipe of its own, an outline to click.
+            const bool moved = plan.macro[i] != 0.f;
+            if (moved || plan.recipe == nullptr) {
+                const RECT tag = ExpressionTag(i);
+                const bool over = hover_.spot == Spot::ExpressionTag && hover_.control == i;
+                face_ = V::UiSmall;
+                if (moved) {
+                    VFill(tag, TempoInkColour());
+                    VWrite(L"EXP", tag, ListPaperColour(), kCentred);
+                } else {
+                    VFrame(tag, over ? DimInkColour() : EdgeColour());
+                    VWrite(L"EXP", tag, over ? DimInkColour() : FaintInkColour(), kCentred);
+                }
+            }
+        }
+        DeckNote(free ? L"Auto map fills free controls only. Click a card to map just that control."
+                              : L"Drag to adjust. Click a value to type. Center restores the original macro sound (50%).");
+    }
+
+    void PaintPanel() {
+        if (!panel_open_) {
+            return;
+        }
+        const RECT panel = PanelBox();
+        if (Wide) {
+            graphics_.Shadow(panel, 2);
+        }
+        VFill(panel, MenuPaperColour());
+        VFrame(panel, BarHeldInkColour());
+        if (!routing_) {
+            PaintDeck();
+            return;
+        }
+        face_ = V::UiSmall;
+        const int left = kPanelLeft + kPanelPadding;
+        const RECT head = Box(left, kControlsTop, left + kControlRowWidth - 20, kControlsTop + kControlsHeadHeight);
+        VWrite(L"<  Macros    /    Routing", head, FaintInkColour(), kLeft);
+        const RECT cross = PanelClose();
+        const bool on_cross = hover_.spot == Spot::PanelClose;
+        if (on_cross) {
+            VFill(cross, UnderMousePaperColour());
+        }
+        face_ = V::UiName;
+        VWrite(L"\u00D7", cross, on_cross ? Colours().strong_text : FaintInkColour(), kCentred);
+        face_ = V::UiSmall;
+        for (int control = 0; control < kControls; ++control) {
+            const ud::ControlSetting& setting = plugin_.assignment(control);
+            const bool assigned = setting.target != ud::ControlTarget::Off;
+            const Field field = FieldOf(setting.target);
+            const bool under = hover_.control == control && hover_.spot >= Spot::ControlName && hover_.spot <= Spot::ControlBar;
+            const RECT number = ControlPart(control, 0);
+            VFill(number, Matrix ? (assigned ? TempoPaperColour() : ListPaperColour()) : Mix(kHues[control], assigned ? 0.85 : 0.3));
+            wchar_t text[48];
+            std::swprintf(text, 48, L"C%d", control + 1);
+            VWrite(text, number, assigned ? Colours().chip_text : FaintInkColour(), kCentred);
+            RECT name = ControlPart(control, 1);
+            name.left += Px(4);
+            if (assigned) {
+                ControlSummary(control, text, 48);
+            } else {
+                std::swprintf(text, 48, L"\u2014");
+            }
+            VWrite(text, name, assigned ? InkColour() : DimInkColour(), kLeft);
+            for (int end = 0; end < 2 && assigned && !IsMacro(setting); ++end) {
+                const RECT cell = ControlPart(control, 2 + end);
+                VFill(cell, ListPaperColour());
+                if (under && hover_.spot == (end == 0 ? Spot::ControlLeast : Spot::ControlMost)) {
+                    VFrame(cell, BarInkColour());
+                }
+                {
+                    const float value = end == 0 ? setting.minimum : setting.maximum;
+                    if (field == Field::Time) {
+                        std::swprintf(text, 48, L"%.0f%%", static_cast<double>(value));
+                    } else {
+                        ValueText(field, value, text, 48);
+                    }
+                    VWrite(text, cell, FaintInkColour(), kCentred);
+                }
+            }
+            const RECT bar = ControlPart(control, 4);
+            VFill(bar, ListPaperColour());
+            const float position = plugin_.shown_position(control);
+            const int reach = static_cast<int>(bar.left) + static_cast<int>(position * static_cast<float>(bar.right - bar.left) + 0.5f);
+            const bool moving = drag_ == Drag::ControlBar && drag_control_ == control;
+            VFill(RECT{bar.left, bar.top, reach, bar.bottom},
+                 Matrix ? (moving ? ChosenPaperColour() : TempoPaperColour()) : Mix(kHues[control], moving ? 0.8 : 0.5));
+            if (assigned) {
+                const float value = ud::ControlValue(setting, position);
+                if (field == Field::Time) {
+                    std::swprintf(text, 48, L"%.0f%%", static_cast<double>(value));
+                } else {
+                    ValueText(field, value, text, 48);
+                }
+            } else {
+                std::swprintf(text, 48, L"%.0f%%", 100.0 * position);
+            }
+            VWrite(text, bar, InkColour(), kCentred);
+            VFrame(bar, under && hover_.spot == Spot::ControlBar ? BarHeldInkColour() : EdgeColour());
+        }
+    }
+
+    /// A line with the current pen bowed `bend` pixels off the straight way (lines into one stack).
+    void VBentLine(double from_x, double from_y, double to_x, double to_y, double bend) {
+        if (bend == 0) {
+            VLine(from_x, from_y, to_x, to_y);
+            return;
+        }
+        const auto path = VectorCanvas::BentPath(from_x, from_y, to_x, to_y, false, bend);
+        graphics_.Curve(path.x0, path.y0, path.x1, path.y1, path.x2, path.y2, path.x3, path.y3, pen_.colour,
+                        pen_.width / static_cast<float>(host_.Scale()), pen_.style);
+    }
+    /// A line with the current pen, from and to whole pixels as GDI drew it.
+    void VLine(double from_x, double from_y, double to_x, double to_y) {
+        graphics_.Line(std::floor(from_x + 0.5), std::floor(from_y + 0.5), std::floor(to_x + 0.5), std::floor(to_y + 0.5),
+                       pen_.colour, pen_.width, pen_.style);
+    }
+
+    /// A circle round a whole pixel, outlined with the current pen and filled with `fill` (none: kNoFill).
+    void VCircle(double x, double y, int radius, unsigned fill = V::kNoFill) {
+        graphics_.Circle(std::floor(x + 0.5), std::floor(y + 0.5), static_cast<float>(radius), fill, pen_.colour, pen_.width);
+    }
+
+    /// The band the graph says most about: the one held, the one under the mouse, or the one picked.
+    int TalkedAbout() const {
+        if (drag_ == Drag::Node || drag_ == Drag::Connect) {
+            return drag_band_;
+        }
+        return under_node_ >= 0 ? under_node_ : state_.selected_band;
+    }
+
+    /// CONNECT as ChowMatrix draws its delays, stood upright: PAN across, how late an echo comes up.
+    void PaintGraph() {
+        const RECT box = GraphBox();
+        VFill(box, ListPaperColour());
+        const GraphFrame frame = FitGraph();
+        const GraphNodes nodes = DrawnNodes(frame);
+        graphics_.PushClip(box);
+        face_ = V::UiSmall;
+        const int left = static_cast<int>(frame.left + 0.5), right = static_cast<int>(frame.right + 0.5);
+        const int top = static_cast<int>(frame.top + 0.5), bottom = static_cast<int>(frame.bottom + 0.5);
+        // The scale of time: a line across at 1, 10 and 100 ms, 1 and 10 s, as far up as the graph reaches - one too
+        // close to the one below it left out; IN's line at the bottom. The ends of PAN, L10 and r10, up the sides.
+        {
+            pen_ = VPen{EdgeColour(), static_cast<float>(1), V::Dotted};
+            const double times[5] = {1.0, 10.0, 100.0, 1000.0, 10000.0};
+            const wchar_t* const names[5] = {L"1 ms", L"10 ms", L"100 ms", L"1 s", L"10 s"};
+            int below = bottom;
+            for (int line = 0; line < 5 && times[line] <= frame.longest_ms; ++line) {
+                const int y = static_cast<int>(frame.bottom - Rise(times[line], frame.longest_ms) * (frame.bottom - frame.top) + 0.5);
+                if (below - y < Px(10)) {
+                    continue;
+                }
+                VLine(left, y, right, y);
+                VWrite(names[line], RECT{box.left + Px(2), y - Px(7), left - Px(14), y + Px(7)}, DimInkColour(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                below = y;
+            }
+            VLine(left, top, left, bottom);
+            VLine(right, top, right, bottom);
+        }
+        {
+            pen_ = VPen{BarInkColour(), static_cast<float>(1), V::Solid};
+            VLine(left, bottom, right, bottom);
+        }
+        VWrite(L"L10", RECT{left - Px(18), top - Px(14), left + Px(18), top - Px(1)}, DimInkColour(), kCentred);
+        VWrite(L"r10", RECT{right - Px(18), top - Px(14), right + Px(18), top - Px(1)}, DimInkColour(), kCentred);
+        PaintBloomPlate(frame);
+        // What each band listens to: a line from there; red and broken where the engine opens a ring.
+        for (int band = 0; band < ud::kBands; ++band) {
+            if (nodes.tray[band]) {
+                continue;
+            }
+            const ud::BandParams& params = state_.seen.patch.band[band];
+            const int parent = nodes.parent[band];
+            const double from_x = parent >= 0 ? nodes.x[parent] : frame.in_x(), from_y = parent >= 0 ? nodes.y[parent] : frame.in_y();
+            const int head = ud::GroupHead(state_.seen.patch, band);
+            const double bend = LinkBend(nodes, band);
+            if (nodes.opened[band]) {
+                pen_ = VPen{kHues[3], static_cast<float>(1), V::Dashed};
+                VBentLine(from_x, from_y, nodes.x[band], nodes.y[band], bend);
+            } else if (!params.on) {
+                pen_ = VPen{DimInkColour(), static_cast<float>(1), V::Dotted};
+                VBentLine(from_x, from_y, nodes.x[band], nodes.y[band], bend);
+            } else {
+                pen_ = VPen{Mix(kHues[head], 0.55), static_cast<float>(Px(2)), V::Solid};
+                VBentLine(from_x, from_y, nodes.x[band], nodes.y[band], bend);
+            }
+        }
+        // The bands of a group: one delay line, read at each band's TAP - a dotted line from the head to each.
+        for (int band = 0; band < ud::kBands; ++band) {
+            const int head = ud::GroupHead(state_.seen.patch, band);
+            if (head != band && !nodes.tray[band] && !nodes.tray[head]) {
+                pen_ = VPen{kHues[head], static_cast<float>(1), V::Dotted};
+                VLine(nodes.x[head], nodes.y[head], nodes.x[band], nodes.y[band]);
+            }
+        }
+        // The bands: their colour as bright as their LEVEL; a ring as thick as FEEDBACK; the one picked ringed white.
+        // Those off that nothing listens to wait in a row at the bottom.
+        bool any_in_tray = false;
+        for (int band = 0; band < ud::kBands; ++band) {
+            any_in_tray = any_in_tray || nodes.tray[band];
+        }
+        if (any_in_tray) {
+            VWrite(L"off:", RECT{box.left + Px(8), box.bottom - Px(22), box.left + Px(34), box.bottom - Px(4)}, DimInkColour(), kLeft);
+        }
+        PaintBloomMarks(nodes);
+        face_ = V::UiNode;
+        for (int pass : {0, 1}) {                   // the selected band last: it lies on top where circles touch
+            for (int band = 0; band < ud::kBands; ++band) {
+                if ((band == state_.selected_band) != (pass == 1) || !DrawnAlone(nodes, band)) {
+                    continue;
+                }
+                const ud::BandParams& params = state_.seen.patch.band[band];
+                const int head = ud::GroupHead(state_.seen.patch, band);
+                const int count = StackCount(nodes, band);
+                const int radius = static_cast<int>(Px(9) * graph::StackRadius(1.0, count) + 0.5);
+                if (count > 1) {                    // a stack: the edge of a second circle behind
+                    pen_ = VPen{DimInkColour(), 1.0f, V::Solid};
+                    VCircle(nodes.x[band] + Px(3), nodes.y[band] - Px(3), radius, Colours().list_paper);
+                }
+                if (params.on) {
+                    const double bright = 0.35 + 0.065 * params.level;
+                    pen_ = VPen{kHues[band], 1.0f, V::Solid};
+                    VCircle(nodes.x[band], nodes.y[band], radius, Mix(kHues[band], bright));
+                    const double feedback = state_.seen.patch.band[head].feedback;
+                    if (band == head && feedback > 0.0) {
+                        pen_ = VPen{Mix(kHues[band], 0.75), static_cast<float>(1 + static_cast<int>(feedback * 0.3 * host_.Scale())), V::Solid};
+                        VCircle(nodes.x[band], nodes.y[band], radius + Px(4));
+                    }
+                } else {
+                    pen_ = VPen{DimInkColour(), static_cast<float>(1), V::Solid};
+                    VCircle(nodes.x[band], nodes.y[band], radius);
+                }
+                if (band == state_.selected_band) {
+                    pen_ = VPen{Colours().strong_text, static_cast<float>(Px(2) > 1 ? Px(2) : 1), V::Solid};
+                    VCircle(nodes.x[band], nodes.y[band], radius + Px(2));
+                }
+                wchar_t number[24];
+                StackLabel(nodes, band, number, 24);
+                const int cx = static_cast<int>(nodes.x[band] + 0.5), cy = static_cast<int>(nodes.y[band] + 0.5);
+                const bool dark = params.on && 0.35 + 0.065 * params.level > 0.6;
+                face_ = count > 1 ? V::UiSmall : V::UiNode;
+                VWrite(number, RECT{cx - radius, cy - radius, cx + radius + 1, cy + radius + 1}, dark ? Colours().chip_text : InkColour(), kCentred);
+            }
+        }
+        // IN.
+        const RECT in = InBox(frame);
+        const bool dropping_on_in = drag_ == Drag::Connect && Inside(in, mouse_x_, mouse_y_);
+        VFill(in, dropping_on_in ? ChosenPaperColour() : Colours().in_paper);
+        VFrame(in, BarHeldInkColour());
+        face_ = V::UiCell;
+        VWrite(L"IN", in, InkColour(), kCentred);
+        // A CONNECT being dragged: a broken line to the mouse.
+        if (drag_ == Drag::Connect) {
+            pen_ = VPen{Colours().strong_text, static_cast<float>(1), V::Dashed};
+            VLine(nodes.x[drag_band_], nodes.y[drag_band_], mouse_x_, mouse_y_);
+        }
+        // At the top right, when it is worth saying: no sound runs through the plug-in (the window shows what the
+        // pedal will play), or it runs at another rate than the pedal's.
+        wchar_t status[64] = L"";
+        if (!state_.running) {
+            std::swprintf(status, 64, L"no sound is running");
+        } else if (state_.rate != 48000) {
+            std::swprintf(status, 64, L"at %.1f kHz (the pedal: 48)", state_.rate / 1000.0);
+        }
+        int line_right = static_cast<int>(box.right) - Px(8);
+        if (status[0] != 0) {
+            const SIZE extent = {graphics_.Measure(status, face_), 0};
+            VWrite(status, RECT{line_right - static_cast<int>(extent.cx), box.top + Px(4), line_right, box.top + Px(20)}, FaintInkColour(),
+                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            line_right -= static_cast<int>(extent.cx) + Px(16);
+        }
+        // What the band talked about is, in a line at the top: what it listens to, how long after that it is heard
+        // and how long after the input.
+        const int band = TalkedAbout();
+        if (band >= 0 && band < ud::kBands) {
+            const ud::BandParams& params = state_.seen.patch.band[band];
+            const int head = ud::GroupHead(state_.seen.patch, band), end = ud::GroupEnd(state_.seen.patch, head);
+            wchar_t heard[16], arrival[16], tap[16], pan[16], feedback[16], level[16], from[24], group[24];
+            ValueText(Field::Time, static_cast<float>(nodes.heard_ms[band]), heard, 16);
+            ValueText(Field::Time, static_cast<float>(nodes.arrival_ms[band]), arrival, 16);
+            ValueText(Field::Tap, params.tap, tap, 16);
+            ValueText(Field::Pan, params.pan, pan, 16);
+            ValueText(Field::Feedback, state_.seen.patch.band[head].feedback, feedback, 16);
+            ValueText(Field::Level, params.level, level, 16);
+            if (nodes.parent[band] >= 0) {
+                std::swprintf(from, 24, L"band %d", nodes.parent[band] + 1);
+            } else {
+                std::swprintf(from, 24, L"%ls", nodes.opened[band] ? L"IN (a ring, opened)" : L"IN");
+            }
+            group[0] = 0;
+            if (end > head) {
+                std::swprintf(group, 24, L"  group %d-%d", head + 1, end + 1);
+            }
+            wchar_t line[200];
+            std::swprintf(line, 200, L"Band %d%ls  from %ls  +%ls ms (TAP %ls%%) = %ls ms after IN  PAN %ls  FB %ls  LEVEL %ls%ls", band + 1,
+                          params.on ? L"" : L" (off)", from, heard, tap, arrival, pan, feedback, level, group);
+            VWrite(line, RECT{box.left + Px(8), box.top + Px(4), line_right, box.top + Px(20)}, InkColour(), kLeft);
+        }
+        graphics_.PopClip();
+        VFrame(RECT{box.left - 1, box.top - 1, box.right + 1, box.bottom + 1}, EdgeColour());
+    }
+
+    /// The control that scales DELAY TIME of a band's group, or -1.
+    int TimeControlOf(int band) const {
+        const int head = ud::GroupHead(state_.seen.patch, band), end = ud::GroupEnd(state_.seen.patch, head);
+        for (int control = 0; control < kControls; ++control) {
+            const ud::ControlSetting& setting = plugin_.assignment(control);
+            if (setting.target == ud::ControlTarget::Time && setting.band >= head + 1 && setting.band <= end + 1) {
+                return control;
+            }
+        }
+        return -1;
+    }
+
+    /// One value of the grid: amber where it is not the factory's, in a control's colour where a control has it, dim
+    /// where the band shows its group's; a control's mark at its left edge.
+    void PaintValue(const RECT& cell, int band, Field field, bool hovered, bool held) {
+        if (held) {
+            VFill(cell, ChosenPaperColour());
+        }
+        if (hovered) {
+            VFrame(cell, BarInkColour());
+        }
+        const int owner = OfPatch(field) ? band : OwnerOf(state_.seen.patch, band, field);
+        const int control = plugin_.ControlOf(state_.seen.patch, band, field);
+        if (control >= 0) {
+            VFill(RECT{cell.left + 1, cell.top + 2, cell.left + 1 + Px(3), cell.bottom - 2}, kHues[control]);
+        }
+        wchar_t text[32];
+        CellText(state_.seen.patch, band, field, text, 32);
+        const int note = OfPatch(field) ? 0 : NoteAt(band, field);
+        if (note != 0) {                            // a note: its name, in the tempo's colour
+            std::swprintf(text, 32, L"%ls", kNotes[note - 1].name);
+        }
+        const bool factory = ValueOf(plugin_.Stored(state_.seen.place), band, field) == ValueOf(state_.seen.patch, band, field);
+        const bool on = OfPatch(field) || state_.seen.patch.band[band].on;
+        unsigned ink = on ? InkColour() : FaintInkColour();
+        if (owner != band) {
+            ink = DimInkColour();
+        } else if (note != 0) {
+            ink = TempoInkColour();
+        } else if (control >= 0 && field != Field::Time) {
+            ink = kHues[control];
+        } else if (!factory) {
+            ink = AmberInkColour();
+        }
+        VWrite(text, cell, ink, kCentred);
+        if (field == Field::Time && owner == band) {
+            const int timed = TimeControlOf(band);
+            const float scale = state_.seen.time_scale[timed >= 0 ? plugin_.assignment(timed).band - 1 : band];
+            if (timed >= 0) {
+                const int width = static_cast<int>((cell.right - cell.left - Px(8)) * scale + 0.5f);
+                VFill(RECT{cell.left + Px(4), cell.bottom - Px(3), cell.left + Px(4) + width, cell.bottom - Px(1)}, kHues[timed]);
+            }
+        }
+    }
+
+    /// The eight bands, as the original's panel sets them.
+    // Also keep Modern usable on systems without Direct2D, using its real hit boxes, not the Wide table.
+
+    void PaintGrid() {
+        const RECT area = Box(kRightLeft, kGridTop, kRightLeft + kRightWidth, RowTop(kGridRows));
+        VFill(area, ListPaperColour());
+        const RECT picked = CellBox(0, state_.selected_band);
+        // Expert Compact (the only layout with this grid): the selected band's column in a warm tint of the
+        // buttons' amber, with an amber rule under its header and faint amber edges, so that it reads at a
+        // glance; hovered cells keep their frame and held cells their own fill on top of it.
+        const Palette& p = Colours();
+        const RECT column{picked.left, area.top, picked.right, area.bottom};
+        VFill(column, p.column_paper);
+        VFill(RECT{column.left, column.top, column.left + 1, column.bottom}, p.column_edge);
+        VFill(RECT{column.right - 1, column.top, column.right, column.bottom}, p.column_edge);
+        const RECT header = HeaderCell(state_.selected_band);
+        VFill(RECT{column.left, header.bottom - Px(2), column.right, header.bottom}, p.amber_ink);
+        // The bands' buttons: lit while the band is on, as the original's EFFECT BAND 1-8.
+        face_ = V::UiSmall;
+        const unsigned mask = plugin_.solo();
+        const unsigned gold = p.solo;
+        if (mask) {
+            VFill(SoloClearBox(), p.solo_clear_paper);
+            VWrite(L"Clear solo", SoloClearBox(), gold, kCentred);
+        } else {
+            VWrite(L"BAND", Box(kRightLeft + 6, kGridTop, kRightLeft + kGridLabelWidth, kGridTop + kHeaderHeight), FaintInkColour(), kLeft);
+        }
+        face_ = V::UiName;
+        for (int band = 0; band < ud::kBands; ++band) {
+            RECT button = HeaderCell(band);
+            RECT solo = SoloCell(band);
+            button.right = solo.left;
+            InflateRect(&button, -Px(3), -Px(3));
+            solo.top = button.top;
+            solo.bottom = button.bottom;
+            solo.right -= Px(2);
+            const bool active = (mask & (1u << band)) != 0;
+            const bool over = hover_.spot == Spot::Solo && hover_.band == band && SoloAvailable(band);
+            VFill(solo, active ? gold : over ? p.solo_hover : p.solo_idle);
+            VWrite(L"S", solo, active ? p.solo_text : over ? gold : SoloAvailable(band) ? p.ink : p.dim_ink, kCentred);
+            const bool on = state_.seen.patch.band[band].on;
+            VFill(button, on ? p.amber_ink : p.band_off);
+            if (band == state_.selected_band) {
+                VFrame(button, p.strong_text);
+            } else if (hover_.spot == Spot::Header && hover_.band == band) {
+                VFrame(button, BarHeldInkColour());
+            }
+            wchar_t number[4];
+            std::swprintf(number, 4, L"%d", band + 1);
+            VWrite(number, button, on ? p.chip_text : p.faint_ink, kCentred);
+        }
+        face_ = V::UiCell;
+        for (int row = 0; row < kGridRows; ++row) {
+            const Field field = kRows[row];
+            RECT label = RowBox(row);
+            label.left += Px(6);
+            label.right = label.left + Px(kGridLabelWidth - 8);
+            VWrite(NameOf(field), label, FaintInkColour(), kLeft);
+            if (field == Field::Connect) {                  // the switches begin
+                const RECT line = RowBox(row);
+                VFill(RECT{line.left, line.top, line.right, line.top + 1}, EdgeColour());
+            }
+            for (int band = 0; band < ud::kBands; ++band) {
+                const bool hovered = hover_.spot == Spot::Cell && hover_.band == band && hover_.field == field;
+                const bool held = (drag_ == Drag::Value || drag_ == Drag::Choice) && drag_band_ == band && drag_field_ == field;
+                PaintValue(CellBox(row, band), band, field, hovered, held);
+            }
+        }
+        VFrame(RECT{area.left - 1, area.top - 1, area.right + 1, area.bottom + 1}, EdgeColour());
+        PaintFooter();
+    }
+
+    void PaintFooter() {
+        // The patch's own: EFFECT LEVEL, DIRECT LEVEL, DIRECT PAN, LEVEL.
+        for (int index = 0; index < kWholeFieldCount; ++index) {
+            const Field field = kWholeFields[index];
+            RECT label = WholeLabel(index);
+            label.right -= Px(6);
+            if (!Wide) {
+                VWrite(NameOf(field), label, FaintInkColour(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            }
+            const RECT cell = WholeCell(index);
+            VFill(cell, ListPaperColour());
+            VFrame(cell, EdgeColour());
+            const bool hovered = hover_.spot == Spot::Whole && hover_.field == field;
+            const bool held = (drag_ == Drag::Value) && drag_field_ == field;
+            PaintValue(cell, 0, field, hovered, held);
+        }
+        // The tempo the notes go by: the patch's own - to be moved -, or with Sync to host the host's (grey: not the
+        // window's to move; when the host gives none, the patch's own still counts).
+        RECT label = TempoLabel();
+        label.right -= Px(6);
+        if (!Wide) {
+            VWrite(L"TEMPO", label, FaintInkColour(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        }
+        const RECT tempo = TempoCell();
+        const bool synced = plugin_.sync_host();
+        VFill(tempo, drag_ == Drag::Tempo ? ChosenPaperColour() : ListPaperColour());
+        VFrame(tempo, !synced && hover_.spot == Spot::Tempo ? BarInkColour() : EdgeColour());
+        wchar_t text[32];
+        std::swprintf(text, 32, L"%.1f", static_cast<double>(state_.seen.bpm));
+        VWrite(text, tempo, synced ? (state_.seen.host_tempo ? FaintInkColour() : DimInkColour()) : TempoInkColour(), kCentred);
+        const RECT sync = SyncButton();
+        VFill(sync, synced ? TempoPaperColour() : (hover_.spot == Spot::Sync ? UnderMousePaperColour() : ListPaperColour()));
+        VFrame(sync, synced ? TempoInkColour() : EdgeColour());
+        VWrite(L"Sync to host", sync, synced ? TempoInkColour() : FaintInkColour(), kCentred);
+    }
+
+    /// The notes' list over the graph: "a number" first, then the 78 notes, each with what it comes to at the tempo of
+    /// now - longer than the band can be, grey. The note the value is, marked; the one under the mouse, lit.
+    void PaintNotes() {
+        if (!notes_open_) {
+            return;
+        }
+        const RECT box = NotesBox();
+        if (Wide) {
+            graphics_.Shadow(box, 2);
+        }
+        VFill(box, Colours().notes_paper);
+        VFrame(box, BarHeldInkColour());
+        const Field field = notes_field_;
+        const int band = notes_band_;
+        const int now = NoteOf(state_.seen.tempo, band, field);
+        const double bpm = state_.seen.bpm;
+        const float limit_ms = field == Field::Time ? Longest(band)
+                             : (field == Field::Tap ? state_.seen.patch.band[ud::GroupHead(state_.seen.patch, band)].time_ms : 0.0f);
+        wchar_t head[128];
+        std::swprintf(head, 128, L"%ls  band %d   -   tempo %.1f (%ls)   -   %ls at this tempo on the right", ShortNameOf(field), band + 1,
+                      bpm, state_.seen.host_tempo ? L"host" : L"patch", field == Field::Speed ? L"one turn a note, Hz" : L"ms");
+        face_ = V::UiCell;
+        VWrite(head, RECT{box.left + Px(8), box.top, box.right - Px(8), box.top + Px(kNotesHead - 2)}, FaintInkColour(), kLeft);
+        VFill(RECT{box.left + 1, box.top + Px(kNotesHead - 2), box.right - 1, box.top + Px(kNotesHead - 1)}, EdgeColour());
+        face_ = V::UiSmall;
+        for (int index = 0; index <= kNoteCount; ++index) {
+            const RECT entry = NoteEntry(index);
+            const bool chosen = index == now;
+            if (chosen) {
+                VFill(entry, TempoPaperColour());
+                VFill(RECT{entry.left, entry.top, entry.left + Px(2), entry.bottom}, TempoInkColour());
+            } else if (hover_.spot == Spot::Note && hover_.note == index) {
+                VFill(entry, UnderMousePaperColour());
+            }
+            wchar_t name[32], amount[32];
+            bool too_long = false;
+            if (index == 0) {
+                std::swprintf(name, 32, L"%ls", field == Field::Time ? L"time ms" : (field == Field::Tap ? L"TAP %" : L"SPEED"));
+                ValueText(field, ValueOf(state_.seen.patch, band, field), amount, 32, band);
+            } else {
+                std::swprintf(name, 32, L"%ls", kNotes[index - 1].name);
+                const double ms = NoteMs(index, bpm);
+                if (field == Field::Speed) {
+                    std::swprintf(amount, 32, L"%.2f", 1000.0 / ms);
+                } else {
+                    std::swprintf(amount, 32, ms < 100.0 ? L"%.1f" : L"%.0f", ms);
+                    too_long = ms > static_cast<double>(limit_ms) + 0.05;
+                }
+            }
+            const unsigned ink = too_long ? DimInkColour() : (chosen ? TempoInkColour() : InkColour());
+            VWrite(name, RECT{entry.left + Px(6), entry.top, entry.right - Px(40), entry.bottom}, ink, kLeft);
+            VWrite(amount, RECT{entry.right - Px(46), entry.top, entry.right - Px(4), entry.bottom}, too_long ? DimInkColour() : FaintInkColour(),
+                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        }
+    }
+
+    void PaintMotionRow(int index, const RECT& row) {
+        const bool enabled = plugin_.flow().Enabled();
+        const bool active = enabled && (menu_.under == index || menu_.drag_row == index);
+        const auto which = SettingAt(index);
+        const int value = plugin_.motion().Value(which);
+        const RECT track = MotionTrack(index);
+        const int centre = (track.left + track.right) / 2, y = (track.top + track.bottom) / 2;
+        const int thumb = MotionX(index, value);
+        const Palette& p = Colours();
+        const unsigned tint = enabled ? p.wide_menu_mark : p.wide_menu_mark_off;
+        const unsigned label = enabled ? p.wide_menu_text : p.wide_menu_text_off;
+        if (active) {
+            VFill(row, p.wide_menu_motion_hover, 4);
+        }
+        wchar_t number[24];
+        if (which == MotionSetting::Speed) {
+            std::swprintf(number, 24, L"%.2f\u00d7", value / 100.0);
+        } else {
+            std::swprintf(number, 24, L"%d%%", value);
+        }
+        const RECT caption = {track.left, row.top + Px(3), track.right, row.top + Px(25)};
+        VText(menu_.items[index].text, caption, label, V::UiCell);
+        VText(number, caption, tint, V::UiName, V::Right);
+        VFill({track.left, y - Px(2), track.right, y + Px(2)}, p.wide_menu_track, 2);
+        VFill({track.left, y - Px(2), thumb, y + Px(2)}, enabled ? p.wide_menu_fill : p.wide_menu_fill_off, 2);
+        VFill({centre, y - Px(5), centre + Px(1), y + Px(5)}, p.wide_menu_centre);
+        graphics_.Disc(thumb + 0.5, y + 0.5, active ? 7.0f : 6.0f, tint);
+    }
+
+    /// The menu that is open, on top of everything.
+    void PaintMenu() {
+        if (!menu_.open) {
+            return;
+        }
+        const bool modern = MotionMenu() || EditMenu();
+        const Palette& p = Colours();
+        graphics_.Shadow(menu_.box, kPopupRadius);
+        VFill(menu_.box, modern ? p.wide_menu_paper : p.menu_paper, kPopupRadius);
+        VFrame(menu_.box, modern ? p.wide_menu_edge : p.bar_held_ink, kPopupRadius);
+        for (int index = 0; index < menu_.count; ++index) {
+            const Item& item = menu_.items[index];
+            const RECT row = MenuRow(index);
+            if (item.rule) {
+                const int y = row.top - (Px(kMenuRuleGap) + 1) / 2;
+                VFill({menu_.box.left + Px(modern ? 14 : 8), y, menu_.box.right - Px(modern ? 14 : 8), y + 1},
+                      modern ? p.wide_menu_rule : p.edge);
+            }
+            if (MotionRow(index)) {
+                PaintMotionRow(index, row);
+                continue;
+            }
+            if (item.caption) {
+                VText(item.text, {row.left + Px(modern ? 13 : 7), row.top + Px(2), row.right - Px(6), row.bottom},
+                      modern ? p.wide_menu_text_off : p.faint_ink, V::UiSmall);
+                continue;
+            }
+            const bool flow = item.action == Action::ToggleFlow;
+            const bool check = item.action == Action::ToggleTooltips || flow ||
+                               (item.action == Action::Lock && item.value != 0 && item.value != MixHold::Pair);
+            const bool marked = flow ? plugin_.flow().Enabled() : item.checked;
+            const float row_radius = Wide ? 4.0f : 0.0f;
+            if (index == menu_.under && item.enabled) {
+                VFill(row, modern ? p.wide_menu_hover : p.chosen_paper, row_radius);
+            } else if (modern && !check && marked) {
+                VFill(row, p.wide_menu_marked, row_radius);
+            }
+            const int indent = Px(modern ? 32 : 20);
+            if (marked) {
+                VText(check ? L"\u2713" : L"\u25CF", {row.left + Px(modern ? 10 : 4), row.top, row.left + indent - Px(2), row.bottom},
+                      modern ? p.wide_menu_mark : p.amber_ink, V::UiCell, V::Centre);
+            }
+            const auto ink = modern ? (marked && !check ? p.wide_menu_mark : p.wide_menu_text) : p.ink;
+            VText(item.text, {row.left + indent, row.top, row.right - Px(6), row.bottom}, item.enabled ? ink : DimInkColour(), V::UiCell);
+        }
+    }
+
+    // ---- input, for the platform ------------------------------------------------------------------------------------------
+
+    void PointerDown(int x, int y, bool twice, bool shift, bool control) override {
+        MouseDown(x, y, twice, shift, control);
+        CommitAction();
+    }
+    void PointerMoved(int x, int y, bool shift) override { MouseMoved(x, y, shift); }
+    void PointerUp(int x, int y) override {
+        MouseUp(x, y);
+        CommitAction();
+    }
+    void PointerRight(int x, int y) override { RightButton(x, y); }
+    void PointerLost() override {
+        if (drag_ != Drag::None) {
+            DragLost();
+            CommitAction();
+        }
+    }
+    void PointerLeft() override {
+        HideTip();
+        bloom_want_ = false;                        // an open group closes
+        bloom_candidate_ = 0;
+        menu_.under = -1;
+        watching_mouse_ = false;
+        under_mouse_ = -1;
+        under_node_ = -1;
+        hover_ = Hit{};
+        Redraw();
+    }
+    bool WantsTyping() const override { return Numeric(); }
+    void FocusLost() override {
+        if (Numeric()) CancelNumber();
+        if (searching_) SearchFocus(false);
+    }
+
+    /// The pointer's shape over (x, y); Default where the platform's own arrow will do.
+    Cursor CursorAt(int x, int y) override {
+        if (about_open_) {
+            return OverSupport(x, y) ? Cursor::Hand : Cursor::Arrow;
+        }
+        if (Numeric() || (list_open_ && !menu_.open)) {
+            return Inside(Numeric() ? input_box_ : FilterBox(Search), x, y) ? Cursor::Text : Cursor::Arrow;
+        }
+        if (menu_.open && MotionMenu()) {
+            if (drag_ == Drag::Motion || (Inside(menu_.box, x, y) && MotionRow(MenuItemAt(y)))) {
+                return plugin_.flow().Enabled() ? Cursor::Arrow : Cursor::Forbidden;
+            }
+        }
+        if (!menu_.open && drag_ == Drag::None) {
+            const Hit hit = HitAt(x, y);
+            if (HasNumber(hit) || hit.spot == Spot::Header) {
+                return hit.spot == Spot::Header ? Cursor::Hand : Cursor::Arrow;
+            }
+            if (hit.spot == Spot::About) {
+                return Cursor::Hand;
+            }
+            if (hit.spot == Spot::Toolbar) {
+                return ToolEnabled(hit.action) ? Cursor::Hand : Cursor::Arrow;
+            }
+            if (hit.spot == Spot::ClearSolo || hit.spot == Spot::Solo) {
+                return hit.spot == Spot::ClearSolo || SoloAvailable(hit.band) ? Cursor::Hand : Cursor::Forbidden;
+            }
+        }
+        if (Wide && !menu_.open && drag_ != Drag::Grip) {
+            const Hit hit = HitAt(x, y);
+            if (Vintage && hit.spot == Spot::TapTempo && plugin_.sync_host()) {
+                return Cursor::Forbidden;
+            }
+            if (SingleTap && (hit.spot == Spot::Pick || hit.spot == Spot::Page || hit.spot == Spot::Wire || hit.spot == Spot::Fit
+                           || hit.spot == Spot::Active || hit.spot == Spot::TapTempo
+                           || (wiring_ && (hit.spot == Spot::Node || hit.spot == Spot::In)))) {
+                return Cursor::Hand;
+            }
+            if (hit.spot == Spot::Node || hit.spot == Spot::ViewButton || (hit.spot == Spot::Cell && IsChoice(hit.field))) {
+                return hit.spot == Spot::Node ? Cursor::Move : Cursor::Hand;
+            }
+        }
+        if (drag_ == Drag::Grip || Inside(GripBox(), x, y)) {
+            return Cursor::ResizeDiagonal;
+        }
+        return Cursor::Default;
+    }
+
+    /// A key the window itself received (where a host gave it the keyboard): `code` is one of the kKey codes or 0,
+    /// `letter` the key's letter or digit (upper case) or 0.
+    bool WindowKey(int code, wchar_t letter, HeldKeys held) override {
+        if (held.control && !held.alt && letter && TextShortcut(letter)) return true;
+        if (Typing()) {
+            if (!keys_by_host_ && code) {
+                keys_by_window_ = true;
+                EditKey(code, 0, held.shift);
+            }
+            return true;
+        }
+        if (letter == L'Z' && held.control && !held.alt && HistoryKey(held.shift)) return true;
+        // Only where a host has put the keyboard's focus on this window by itself.
+        if ((code == kKeyEscape && Dismiss()) || (code == kKeyReturn && CloseList())) {
+            return true;
+        }
+        const bool moves = code == kKeyUp || code == kKeyDown || code == kKeyPageUp || code == kKeyPageDown
+                        || code == kKeyHome || code == kKeyEnd;
+        return Key(moves ? code : 0);
+    }
+    bool WindowChar(wchar_t letter) override {
+        if (!Typing()) {
+            return false;
+        }
+        if (!keys_by_host_ && letter >= 32) {
+            keys_by_window_ = true;
+            EditKey(0, letter);
+        }
+        return true;
+    }
+
+    unsigned edit_revision_ = 0;
+    int page_ = 0;                                  // Modern detail tab or Vintage Play/Edit
+    double last_beat_ = 0.0;
+    double clock_time_ = 0, beat_fraction_ = 0;
+    double turns_[ud::kBands] = {};
+    unsigned timing_serial_ = 0;
+    int tempo_light_ = 0;
+    bool wiring_ = false, fit_short_ = false, wired_click_ = false;
+    bool about_open_ = false, about_closed_click_ = false;    // the About card; its closing click was the first of two
+    VectorCanvas& graphics_;                        // the platform's canvas, shared by all layouts
+    struct VPen {                                   // the pen VLine and VCircle draw with, as a DC's selected pen
+        unsigned colour = Rgb(255, 255, 255);
+        float width = 1;
+        VectorCanvas::LineStyle style = VectorCanvas::Solid;
+    };
+    VPen pen_{};
+    VectorCanvas::Face face_ = VectorCanvas::UiRow;   // the face VWrite sets text in, as a DC's selected font
+    RECT input_box_{};
+
+    // The patch and its list.
+    bool searching_ = false, select_query_ = false, browser_error_ = false;
+    bool list_open_ = false;                        // dropped down under the name
+    int top_row_ = 0;                               // the place in the list's first row
+    int under_mouse_ = -1;                          // the place in the list the mouse is over, -1: none
+    bool watching_mouse_ = false;
+    int held_at_ = 0;                               // the scroll bar's handle is held by this point of it, from its top
+    int wheel_kept_ = 0;                            // what the wheel has turned short of a whole row ...
+    int value_wheel_kept_ = 0;                      // ... and short of a notch, over anything else
+    bool panel_open_ = false;                       // the controls' panel
+    bool routing_ = false;
+    int deck_ = 0, pattern_ = 0, size_ = 1, width_ = 2;
+    bool notes_open_ = false;                       // the notes' list, over the graph ...
+    int notes_band_ = 0;                            // ... for this band ...
+    Field notes_field_ = Field::Time;               // ... and this of its values
+    int drag_start_note_ = 0;                       // a note dragged: where it began
+    bool picking_ = false;                          // Save as: the list waits for a user slot to be clicked ...
+    int pick_from_ = 0;                             // ... for the patch at this place
+    bool naming_ = false;                           // a name is typed in the patch's box ...
+    int naming_to_ = 0, naming_from_ = 0;           // ... for this slot, of the patch at this place ...
+    bool naming_rename_ = false;                    // ... only to rename it
+    std::wstring name_text_;                        // what is typed so far ...
+    bool name_fresh_ = false;                       // ... all of it marked: the first key replaces it
+    bool keys_by_host_ = false, keys_by_window_ = false;   // which way the keys come (IPlugView::onKeyDown, or Windows)
+    std::wstring notice_;                           // a word for the user, along the graph's top ...
+    int notice_ticks_ = 0;                          // ... for so many ticks yet
+
+    // The patch: the grid, the graph, the controls.
+    int under_node_ = -1;                           // the band whose circle the mouse is over
+    std::uint64_t tip_at_ = 0;
+    bool tip_visible_ = false;
+    Hit hover_;                                     // what else it is over
+    Drag drag_ = Drag::None;                        // what the held mouse does ...
+    int drag_x_ = 0, drag_y_ = 0;                   // ... from where ...
+    bool drag_moved_ = false;                       // ... and whether it has moved far enough to be a drag
+    int drag_band_ = 0;
+    Field drag_field_ = Field::On;
+    int drag_control_ = -1;
+    bool drag_least_ = false;                       // a control's lower end, not its upper one
+    float drag_start_value_ = 0.0f, drag_last_value_ = 0.0f, drag_last_pan_ = 0.0f;
+    double drag_offset_x_ = 0.0, drag_offset_y_ = 0.0;   // a band in the graph: where it is against where the mouse took it
+    bool drag_moved_across_ = false, drag_moved_up_ = false;
+    bool stack_cycle_ = false;                      // this click on a stack brings its next tap on top when let go
+    int stack_cycled_from_ = -1;                    // the tap the last such click took off the top
+    unsigned bloom_group_ = 0;                      // the hovered group that opens, a bit a tap ...
+    unsigned bloom_candidate_ = 0;                  // ... the one the mouse rests on ...
+    std::uint64_t bloom_candidate_since_ = 0;       // ... since when ...
+    std::uint64_t bloom_stepped_at_ = 0;            // ... the timer's last step ...
+    bool bloom_want_ = false;                       // ... whether it is to be open ...
+    double bloom_open_ = 0.0;                       // ... and how far open it is, 0..1
+    int last_drag_x_ = 0, last_drag_y_ = 0, travel_fifths_ = 0;
+    bool fine_time_ = false;
+    Hit pressed_number_{};
+    bool over_number_ = false;
+    bool time_gesture_open_ = false, pan_gesture_open_ = false;
+    bool gesture_open_ = false;                     // the drag has told the host "begin"
+    GraphFrame held_frame_;                         // the graph's scale while a band is dragged
+    int mouse_x_ = 0, mouse_y_ = 0;
+    Hit numeric_menu_;
+    Menu menu_;
+};
+
+}  // namespace expert
+
+// ---- VST3 and Win32 window lifetime, independent of the active editor -----------------------------------------------------
+
+class View final : private EditorHost {
+  public:
+    explicit View(Plugin& plugin) : plugin_(plugin), compact_(*this, canvas_, plugin, state_), wide_(*this, canvas_, plugin, state_),
+                                    matrix_(*this, canvas_, plugin, state_), modern_(*this, canvas_, plugin, state_),
+                                    vintage_(*this, canvas_, plugin, state_) {
+        view_ = Face{&kViewTable, this};
+        scaling_ = Face{&kScalingTable, this};
+        plugin_.Keep();
+        base_scale_ = ScaleOf(nullptr);
+        surface_ = Surface(plugin_.mode());
+        zoom_ = plugin_.view_zoom(plugin_.mode());
+        scale_ = base_scale_ * zoom_;
+        objects_alive.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~View() {
+        Close();
+        if (frame_ != nullptr) {
+            frame_->lpVtbl->release(frame_);
+        }
+        plugin_.Drop();
+        objects_alive.fetch_sub(1, std::memory_order_relaxed);
+    }
+
+    Steinberg_IPlugView* AsPlugView() { return reinterpret_cast<Steinberg_IPlugView*>(&view_); }
+
+    // ---- FUnknown ---------------------------------------------------------------------------------------------------------
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Query(void* face, const Steinberg_TUID iid, void** object) {
+        View& view = Of<View>(face);
+        if (object == nullptr) {
+            return Steinberg_kInvalidArgument;
+        }
+        Face* found = nullptr;
+        if (SameId(iid, Steinberg_FUnknown_iid) || SameId(iid, Steinberg_IPlugView_iid)) {
+            found = &view.view_;
+        } else if (SameId(iid, Steinberg_IPlugViewContentScaleSupport_iid)) {
+            found = &view.scaling_;
+        }
+        *object = found;
+        if (found == nullptr) {
+            return Steinberg_kNoInterface;
+        }
+        view.references_.fetch_add(1, std::memory_order_relaxed);
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_uint32 SMTG_STDMETHODCALLTYPE AddRef(void* face) {
+        return Of<View>(face).references_.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+    static Steinberg_uint32 SMTG_STDMETHODCALLTYPE Release(void* face) {
+        View& view = Of<View>(face);
+        const std::uint32_t left = view.references_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (left == 0) {
+            delete &view;
+        }
+        return left;
+    }
+
+    // ---- IPlugView --------------------------------------------------------------------------------------------------------
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE IsPlatformTypeSupported(void*, Steinberg_FIDString type) {
+        return type != nullptr && std::strcmp(type, Steinberg_kPlatformTypeHWND) == 0 ? Steinberg_kResultTrue : Steinberg_kResultFalse;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Attached(void* face, void* parent, Steinberg_FIDString type) {
+        View& view = Of<View>(face);
+        if (parent == nullptr || IsPlatformTypeSupported(face, type) != Steinberg_kResultTrue || view.open_) {
+            return Steinberg_kResultFalse;
+        }
+        return view.Open(static_cast<HWND>(parent)) ? Steinberg_kResultOk : Steinberg_kResultFalse;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Removed(void* face) {
+        Of<View>(face).Close();
+        return Steinberg_kResultOk;
+    }
+    /// The wheel, when the host has it and passes it on: `distance` in notches, away from the user counted up.
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE OnWheel(void* face, float distance) {
+        View& view = Of<View>(face);
+        POINT mouse;
+        if (view.window_ == nullptr || !GetCursorPos(&mouse) || !ScreenToClient(view.window_, &mouse)) {
+            return Steinberg_kResultFalse;
+        }
+        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        return view.surface_->Wheel(mouse.x, mouse.y, static_cast<int>(distance * WHEEL_DELTA), shift) ? Steinberg_kResultTrue : Steinberg_kResultFalse;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE OnKeyDown(void* face, Steinberg_char16 key, Steinberg_int16 code, Steinberg_int16 modifiers) {
+        const bool used = Of<View>(face).surface_->KeyDown(static_cast<wchar_t>(key), code, modifiers);
+        return used ? Steinberg_kResultTrue : Steinberg_kResultFalse;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE OnKeyUp(void* face, Steinberg_char16, Steinberg_int16 code, Steinberg_int16 modifiers) {
+        return Of<View>(face).surface_->KeyUp(code, modifiers) ? Steinberg_kResultTrue : Steinberg_kResultFalse;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetSize(void* face, Steinberg_ViewRect* size) {
+        View& view = Of<View>(face);
+        if (size == nullptr) {
+            return Steinberg_kInvalidArgument;
+        }
+        *size = view.Size();
+        view.told_width_ = size->right;
+        view.told_height_ = size->bottom;
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE OnSize(void* face, Steinberg_ViewRect* size) {
+        View& view = Of<View>(face);
+        if (size == nullptr) {
+            return Steinberg_kInvalidArgument;
+        }
+        // The host's size - after checkSizeConstraint() one of the window's own - says the zoom.
+        const int width = size->right - size->left, height = size->bottom - size->top;
+        view.ApplyZoom(view.ZoomFor(width, height, view.zoom_));
+        if (view.window_ != nullptr) {
+            SetWindowPos(view.window_, nullptr, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE OnFocus(void*, Steinberg_TBool) { return Steinberg_kResultOk; }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE SetFrame(void* face, Steinberg_IPlugFrame* frame) {
+        View& view = Of<View>(face);
+        if (frame != nullptr) {
+            frame->lpVtbl->addRef(frame);
+        }
+        if (view.frame_ != nullptr) {
+            view.frame_->lpVtbl->release(view.frame_);
+        }
+        view.frame_ = frame;
+        return Steinberg_kResultOk;
+    }
+    /// The window can be made larger and smaller - all of it at once, in its own proportions: by the host's frame, by
+    /// the grip in its corner, by the grip's menu.
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE CanResize(void*) { return Steinberg_kResultTrue; }
+    /// A size the host would give is turned into the nearest of the window's own, wherever the host puts it.
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE CheckSizeConstraint(void* face, Steinberg_ViewRect* rect) {
+        if (rect == nullptr) {
+            return Steinberg_kInvalidArgument;
+        }
+        const View& view = Of<View>(face);
+        const Steinberg_ViewRect size = view.SizeAt(view.ZoomFor(rect->right - rect->left, rect->bottom - rect->top, view.zoom_));
+        rect->right = rect->left + size.right;
+        rect->bottom = rect->top + size.bottom;
+        return Steinberg_kResultTrue;
+    }
+
+    // ---- IPlugViewContentScaleSupport -----------------------------------------------------------------------------------
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE SetContentScaleFactor(void* face, Steinberg_IPlugViewContentScaleSupport_ScaleFactor factor) {
+        View& view = Of<View>(face);
+        if (!(factor >= 0.25f && factor <= 8.0f)) {
+            return Steinberg_kResultFalse;
+        }
+        view.scale_named_ = true;
+        view.Rescale(factor);
+        return Steinberg_kResultOk;
+    }
+
+    static const Steinberg_IPlugViewVtbl kViewTable;
+    static const Steinberg_IPlugViewContentScaleSupportVtbl kScalingTable;
+
+  private:
+    Steinberg_ViewRect Size() const { return SizeAt(zoom_); }
+    Steinberg_ViewRect SizeAt(float zoom) const override {
+        return surface_->Layout().SizeAt(base_scale_ * zoom);
+    }
+    float ZoomFor(int width, int height, float from) const override {
+        return surface_->Layout().ZoomFor(width, height, base_scale_, from);
+    }
+
+    // ---- opening and closing ---------------------------------------------------------------------------------------------
+    bool Open(HWND parent) {
+        if (!scale_named_) {
+            base_scale_ = ScaleOf(parent);
+        }
+        surface_ = Surface(plugin_.mode());
+        zoom_ = plugin_.view_zoom(plugin_.mode());
+        scale_ = base_scale_ * zoom_;
+        wchar_t name[64];
+        ClassName(name);
+        if (windows_open == 0) {
+            WNDCLASSEXW kind = {};
+            kind.cbSize = sizeof(kind);
+            kind.lpfnWndProc = &View::Messages;
+            kind.hInstance = module_handle;
+            kind.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            kind.lpszClassName = name;
+            kind.style = CS_DBLCLKS;                // a double click: LEVEL to 0 dB, a value to the factory's, a band on or off
+            if (RegisterClassExW(&kind) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+                return false;
+            }
+        }
+        ++windows_open;
+        open_ = true;
+        plugin_.EditorOpened();
+        plugin_.meters().Attach();
+        state_.Attached();
+        surface_->Prepare();
+        plugin_.Look(state_.seen);                  // a synchronous paint can arrive inside CreateWindowExW
+        Steinberg_ViewRect size = Size();
+        window_ = CreateWindowExW(0, name, L"Atavachron", WS_CHILD | WS_VISIBLE, 0, 0, size.right, size.bottom, parent, nullptr,
+                                  module_handle, this);
+        if (window_ == nullptr) {
+            Close();
+            return false;
+        }
+        surface_->Tick();
+        InvalidateRect(window_, nullptr, FALSE);
+        SetTimer(window_, kTimerId, kTimerMs, nullptr);
+        // The host was given a size for the screen's scale, and its window turns out to have another: it is told.
+        if (frame_ != nullptr && told_width_ != 0 && (size.right != told_width_ || size.bottom != told_height_)) {
+            told_width_ = size.right;
+            told_height_ = size.bottom;
+            frame_->lpVtbl->resizeView(frame_, AsPlugView(), &size);
+        }
+        return true;
+    }
+
+    void Close() {
+        if (window_ != nullptr) {
+            KillTimer(window_, kTimerId);
+            DestroyWindow(window_);                 // WM_NCDESTROY forgets it
+        }
+        window_ = nullptr;
+        if (!open_) {
+            return;
+        }
+        open_ = false;
+        plugin_.EditorClosed();
+        plugin_.meters().Detach();
+        surface_->Finish();
+        canvas_.Release();                          // the window's device resources go with the window
+        if (--windows_open == 0) {
+            wchar_t name[64];
+            ClassName(name);
+            UnregisterClassW(name, module_handle);  // Windows does not do that by itself when the file is unloaded
+        }
+    }
+
+    /// The window drawn at another zoom: everything laid out again, the plug-in told for the project. The host has
+    EditorSurface* Surface(UiMode mode) {
+        switch (mode) {
+            case UiMode::Wide: return &wide_;
+            case UiMode::Matrix: return &matrix_;
+            case UiMode::Modern: return &modern_;
+            case UiMode::Vintage: return &vintage_;
+            default: return &compact_;
+        }
+    }
+
+    // A host may synchronously call checkSizeConstraint, onSize or paint inside resizeView. Prepare the
+    // target first, retain the old resources until success, and leave both zoom preferences intact on refusal.
+    bool SwitchView(UiMode mode) override {
+        EditorSurface* next = Surface(mode);
+        if (next == surface_) {
+            return true;
+        }
+        if (switching_ || !window_ || GetCapture() == window_) {
+            return false;
+        }
+        switching_ = true;
+        EditorSurface* old = surface_;
+        const float old_zoom = zoom_;
+        const float wanted = plugin_.view_zoom(mode);
+        const int old_w = told_width_, old_h = told_height_;
+        surface_ = next;
+        zoom_ = wanted;
+        scale_ = zoom_ * base_scale_;
+        next->Prepare();
+        Steinberg_ViewRect size = Size();
+        const Steinberg_ViewRect original = old->Layout().SizeAt(old_zoom * base_scale_);
+        const bool same_size = original.right == size.right && original.bottom == size.bottom;
+        const bool accepted = same_size || !frame_ || frame_->lpVtbl->resizeView(frame_, AsPlugView(), &size) == Steinberg_kResultTrue;
+        if (accepted && window_) {
+            old->Finish();
+            plugin_.RememberView(mode, old->Mode());
+            plugin_.set_view_zoom(mode, zoom_);
+            size = Size();
+            told_width_ = size.right;
+            told_height_ = size.bottom;
+        } else {
+            next->Finish();
+            surface_ = old;
+            zoom_ = old_zoom;
+            scale_ = zoom_ * base_scale_;
+            told_width_ = old_w;
+            told_height_ = old_h;
+            size = Size();
+            if (!open_) {
+                old->Finish();
+            }
+        }
+        switching_ = false;
+        if (window_) {
+            SetWindowPos(window_, nullptr, 0, 0, size.right, size.bottom, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            InvalidateRect(window_, nullptr, FALSE);
+        }
+        return accepted && window_;
+    }
+
+    /// already given the room, or is not to be asked.
+    void ApplyZoom(float zoom) {
+        if (zoom == zoom_) {
+            return;
+        }
+        zoom_ = zoom;
+        scale_ = base_scale_ * zoom_;
+        if (!switching_) {
+            plugin_.set_view_zoom(surface_->Mode(), zoom_);
+        }
+        if (!open_ || window_ == nullptr) {
+            return;
+        }
+        surface_->ScaleChanged();
+        const Steinberg_ViewRect size = Size();
+        told_width_ = size.right;
+        told_height_ = size.bottom;
+        InvalidateRect(window_, nullptr, FALSE);
+    }
+
+    /// The grip or its menu asks for a zoom: the host is asked for the room - it may refuse it, and then nothing
+    /// changes; most hosts answer by onSize() before they return.
+    void AskZoom(float wanted) override {
+        const float zoom = ZoomWithin(wanted);
+        if (zoom == zoom_ || window_ == nullptr) {
+            return;
+        }
+        Steinberg_ViewRect size = SizeAt(zoom);
+        if (frame_ != nullptr && frame_->lpVtbl->resizeView(frame_, AsPlugView(), &size) != Steinberg_kResultTrue) {
+            return;
+        }
+        ApplyZoom(zoom);
+        if (window_ != nullptr) {
+            SetWindowPos(window_, nullptr, 0, 0, size.right, size.bottom, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+
+    /// Another scale of the screen, or named by the host: everything is laid out again at the same zoom, and the host
+    /// is asked for the room.
+    void Rescale(float scale) {
+        if (scale == base_scale_) {
+            return;
+        }
+        base_scale_ = scale;
+        scale_ = base_scale_ * zoom_;
+        if (!open_ || window_ == nullptr) {
+            return;
+        }
+        surface_->ScaleChanged();
+        Steinberg_ViewRect size = Size();
+        SetWindowPos(window_, nullptr, 0, 0, size.right, size.bottom, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(window_, nullptr, FALSE);
+        told_width_ = size.right;
+        told_height_ = size.bottom;
+        if (frame_ != nullptr) {
+            frame_->lpVtbl->resizeView(frame_, AsPlugView(), &size);
+        }
+    }
+
+    // ---- messages -----------------------------------------------------------------------------------------------------------
+    static LRESULT CALLBACK Messages(HWND window, UINT message, WPARAM wide, LPARAM value) {
+        if (message == WM_NCCREATE) {
+            SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(value)->lpCreateParams));
+        }
+        View* view = reinterpret_cast<View*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (view == nullptr) {
+            return DefWindowProcW(window, message, wide, value);
+        }
+        switch (message) {
+            case WM_PAINT: {
+                PAINTSTRUCT paint;
+                HDC target = BeginPaint(window, &paint);
+                view->Draw(target);
+                EndPaint(window, &paint);
+                return 0;
+            }
+            case WM_PRINTCLIENT:
+                view->Draw(reinterpret_cast<HDC>(wide));
+                return 0;
+            case WM_ERASEBKGND:
+                return 1;                               // Paint covers everything
+            case WM_TIMER:
+                if (wide == kTimerId) {
+                    view->surface_->Tick();
+                }
+                return 0;
+            case WM_NCDESTROY:
+                // Gone - also when the host took its own window away without a word.
+                view->window_ = nullptr;
+                SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+                break;
+            default:
+                if (view->Input(message, wide, value)) {
+                    return message == WM_SETCURSOR ? TRUE : message == WM_GETDLGCODE ? DLGC_WANTTAB | DLGC_WANTCHARS | DLGC_WANTARROWS : 0;
+                }
+                break;
+        }
+        return DefWindowProcW(window, message, wide, value);
+    }
+
+    /// Win32's messages as the surface's events. True: handled, nothing for DefWindowProc.
+    bool Input(UINT message, WPARAM wide, LPARAM value) {
+        EditorSurface& surface = *surface_;
+        const int x = static_cast<short>(LOWORD(value)), y = static_cast<short>(HIWORD(value));      // of the mouse, where it has one
+        const bool shift = (wide & MK_SHIFT) != 0, control = (wide & MK_CONTROL) != 0;
+        switch (message) {
+            case WM_LBUTTONDOWN:
+            case WM_LBUTTONDBLCLK:
+                surface.PointerDown(x, y, message == WM_LBUTTONDBLCLK, shift, control);
+                return true;
+            case WM_MOUSEMOVE:
+                surface.PointerMoved(x, y, shift);
+                return true;
+            case WM_LBUTTONUP:
+                surface.PointerUp(x, y);
+                return true;
+            case WM_RBUTTONDOWN:
+                surface.PointerRight(x, y);
+                return true;
+            case WM_RBUTTONUP:
+                return true;                            // the menu opened on the press; nothing for the host's own menu
+            case WM_CAPTURECHANGED:
+                if (reinterpret_cast<HWND>(value) != window_) {
+                    surface.PointerLost();
+                }
+                return true;
+            case WM_SETCURSOR: {
+                if (LOWORD(value) != HTCLIENT) {
+                    return false;
+                }
+                const POINT mouse = PointerAt();
+                const Cursor shape = surface.CursorAt(mouse.x, mouse.y);
+                if (shape == Cursor::Default) {
+                    return false;
+                }
+                const LPCWSTR names[] = {IDC_ARROW, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENWSE};
+                SetCursor(LoadCursorW(nullptr, names[static_cast<int>(shape)]));
+                return true;
+            }
+            case WM_MOUSELEAVE:
+                surface.PointerLeft();
+                return true;
+            case WM_MOUSEWHEEL: {
+                POINT mouse = {x, y};                   // this one comes in the screen's coordinates
+                ScreenToClient(window_, &mouse);
+                return surface.Wheel(mouse.x, mouse.y, GET_WHEEL_DELTA_WPARAM(wide), (GET_KEYSTATE_WPARAM(wide) & MK_SHIFT) != 0);
+            }
+            case WM_GETDLGCODE:
+                return surface.WantsTyping();
+            case WM_KILLFOCUS:
+                surface.FocusLost();
+                return false;
+            case WM_KEYDOWN: {
+                const int code = wide == VK_RETURN ? kKeyReturn : wide == VK_ESCAPE ? kKeyEscape : wide == VK_BACK ? kKeyBack
+                               : wide == VK_DELETE ? kKeyDelete : wide == VK_UP ? kKeyUp : wide == VK_DOWN ? kKeyDown
+                               : wide == VK_PRIOR ? kKeyPageUp : wide == VK_NEXT ? kKeyPageDown
+                               : wide == VK_HOME ? kKeyHome : wide == VK_END ? kKeyEnd : wide == VK_TAB ? kKeyTab : 0;
+                const bool alphanumeric = (wide >= 'A' && wide <= 'Z') || (wide >= '0' && wide <= '9');
+                return surface.WindowKey(code, alphanumeric ? static_cast<wchar_t>(wide) : 0, Held());
+            }
+            case WM_CHAR:
+                return surface.WindowChar(static_cast<wchar_t>(wide));
+            default:
+                return false;
+        }
+    }
+
+    // ---- drawing --------------------------------------------------------------------------------------------------------
+
+    /// A frame into `target`: only the parts that moved when nothing else is to be drawn again, else the whole
+    /// frame in a buffer of its own, shown at once.
+    void Draw(HDC target) {
+        RECT tiles[3];
+        const int count = surface_->Tiles(tiles, 3);
+        if (count > 0 && DrawTiles(target, tiles, count)) {
+            return;
+        }
+        RECT client;
+        GetClientRect(window_, &client);
+        HDC canvas = CreateCompatibleDC(target);
+        HBITMAP bitmap = CreateCompatibleBitmap(target, client.right, client.bottom);
+        HGDIOBJ bitmap_before = SelectObject(canvas, bitmap);
+        Direct2DCanvas& g = canvas_;
+        bool drawn = g.Begin(canvas, client, scale_);
+        if (drawn) {
+            surface_->Render(client);
+            drawn = g.End();
+        }
+        if (!drawn) {                               // a lost device: plain paper now, the whole frame again next tick
+            const unsigned paper = surface_->PaperRgb();
+            Fill(canvas, client, RGB((paper >> 16) & 0xff, (paper >> 8) & 0xff, paper & 0xff));
+            surface_->LostFrame();
+        }
+        BitBlt(target, 0, 0, client.right, client.bottom, canvas, 0, 0, SRCCOPY);
+        SelectObject(canvas, bitmap_before);
+        DeleteObject(bitmap);
+        DeleteDC(canvas);
+    }
+
+    /// The parts alone, when what is to be drawn again lies wholly within them.
+    bool DrawTiles(HDC target, const RECT* tiles, int count) {
+        const int saved = SaveDC(target);
+        if (!saved) {
+            return false;
+        }
+        for (int i = 0; i < count; ++i) {
+            ExcludeClipRect(target, tiles[i].left, tiles[i].top, tiles[i].right, tiles[i].bottom);
+        }
+        RECT remaining;
+        const bool local = GetClipBox(target, &remaining) == NULLREGION;
+        RestoreDC(target, saved);
+        if (!local) {
+            return false;
+        }
+        bool any = false;
+        Direct2DCanvas& g = canvas_;
+        for (int i = 0; i < count; ++i) {
+            const RECT& box = tiles[i];
+            if (!RectVisible(target, &box)) {
+                continue;
+            }
+            const RECT tile = {0, 0, box.right - box.left, box.bottom - box.top};
+            HDC dc = CreateCompatibleDC(target);
+            HBITMAP buffer = dc ? CreateCompatibleBitmap(target, tile.right, tile.bottom) : nullptr;
+            bool ok = dc && buffer;
+            HGDIOBJ original = ok ? SelectObject(dc, buffer) : nullptr;
+            if (ok && (ok = g.Begin(dc, tile, scale_))) {
+                g.Origin(-box.left, -box.top);
+                surface_->RenderTile(box);
+                g.Origin(0, 0);
+                ok = g.End() && BitBlt(target, box.left, box.top, tile.right, tile.bottom, dc, 0, 0, SRCCOPY) != 0;
+            }
+            if (original) {
+                SelectObject(dc, original);
+            }
+            if (buffer) {
+                DeleteObject(buffer);
+            }
+            if (dc) {
+                DeleteDC(dc);
+            }
+            if (!ok) {
+                return false;
+            }
+            any = true;
+        }
+        return any;
+    }
+
+    // ---- the platform's services to the surface (EditorHost) ------------------------------------------------------
+
+    bool Shown() const override { return window_ != nullptr; }
+    void Invalidate(const RECT* area) override {
+        if (window_ != nullptr) {
+            InvalidateRect(window_, area, FALSE);
+        }
+    }
+    void CapturePointer() override {
+        if (window_ != nullptr) {
+            SetCapture(window_);
+        }
+    }
+    void ReleasePointer() override {
+        if (window_ != nullptr && GetCapture() == window_) {
+            ReleaseCapture();
+        }
+    }
+    bool WatchPointerLeaving() override {
+        TRACKMOUSEEVENT watch = {sizeof(TRACKMOUSEEVENT), TME_LEAVE, window_, 0};
+        return window_ != nullptr && TrackMouseEvent(&watch) != 0;
+    }
+    POINT PointerAt() const override {
+        POINT point = {};
+        GetCursorPos(&point);
+        if (window_ != nullptr) {
+            ScreenToClient(window_, &point);
+        }
+        return point;
+    }
+    HeldKeys Held() const override {
+        HeldKeys held;
+        held.shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        held.control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        held.alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        return held;
+    }
+    void TakeFocus() override {
+        if (window_ != nullptr) {
+            focus_before_ = GetFocus();
+            SetFocus(window_);
+        }
+    }
+    void ReturnFocus() override {
+        HWND before = focus_before_;
+        focus_before_ = nullptr;
+        if (window_ != nullptr && GetFocus() == window_ && before && IsWindow(before)) {
+            SetFocus(before);
+        }
+    }
+    void SetTitle(const wchar_t* title) override {
+        if (window_ != nullptr) {
+            SetWindowTextW(window_, title);
+        }
+    }
+    RECT Client() const override {
+        RECT client = {};
+        if (window_ != nullptr) {
+            GetClientRect(window_, &client);
+        }
+        return client;
+    }
+    /// The browser opens the page - through the shell, loaded only now: no plug-in that is never asked pays for it.
+    /// For the checks, MULTITAP_LINK_LOG names a file the link is written to instead.
+    void OpenLink(const wchar_t* url) override {
+        wchar_t log[MAX_PATH] = {};
+        const DWORD named = GetEnvironmentVariableW(L"MULTITAP_LINK_LOG", log, MAX_PATH);
+        if (named > 0 && named < MAX_PATH) {
+            HANDLE file = CreateFileW(log, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file != INVALID_HANDLE_VALUE) {
+                char line[256] = {};
+                const int length = WideCharToMultiByte(CP_UTF8, 0, url, -1, line, sizeof(line) - 2, nullptr, nullptr);
+                if (length > 0) {
+                    line[length - 1] = '\n';
+                    DWORD written = 0;
+                    WriteFile(file, line, static_cast<DWORD>(length), &written, nullptr);
+                }
+                CloseHandle(file);
+            }
+            return;
+        }
+        using Execute = HINSTANCE(WINAPI*)(HWND, const wchar_t*, const wchar_t*, const wchar_t*, const wchar_t*, int);
+        HMODULE shell = LoadLibraryW(L"shell32.dll");
+        if (shell == nullptr) {
+            return;
+        }
+        const auto execute = reinterpret_cast<Execute>(reinterpret_cast<void*>(GetProcAddress(shell, "ShellExecuteW")));
+        if (execute != nullptr) {
+            execute(window_, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        FreeLibrary(shell);
+    }
+
+    Face view_, scaling_;
+    std::atomic<std::uint32_t> references_{1};
+    Plugin& plugin_;
+    Steinberg_IPlugFrame* frame_ = nullptr;
+    bool open_ = false;                             // between attached() and removed()
+    float base_scale_ = 1.0f;
+    bool scale_named_ = false;                      // by the host: then its word counts, not the window's
+    int told_width_ = 0, told_height_ = 0;          // the size the host was given last
+
+    EditorState state_;
+    Direct2DCanvas canvas_;                         // before the layouts, which draw in it
+    expert::TapView<UiMode::Compact> compact_;
+    expert::TapView<UiMode::Wide> wide_;
+    expert::TapView<UiMode::Matrix> matrix_;
+    expert::TapView<UiMode::Modern> modern_;
+    expert::TapView<UiMode::Vintage> vintage_;
+    EditorSurface* surface_ = nullptr;
+    bool switching_ = false;
+    HWND window_ = nullptr;                         // the window the host gave us a child in
+    HWND focus_before_ = nullptr;                   // where the keyboard was before a typed value took it
+};
+
+const Steinberg_IPlugViewVtbl View::kViewTable = {
+    &View::Query, &View::AddRef, &View::Release,
+    &View::IsPlatformTypeSupported, &View::Attached, &View::Removed, &View::OnWheel, &View::OnKeyDown, &View::OnKeyUp,
+    &View::GetSize, &View::OnSize, &View::OnFocus, &View::SetFrame, &View::CanResize, &View::CheckSizeConstraint,
+};
+
+const Steinberg_IPlugViewContentScaleSupportVtbl View::kScalingTable = {
+    &View::Query, &View::AddRef, &View::Release,
+    &View::SetContentScaleFactor,
+};
+
+Steinberg_IPlugView* SMTG_STDMETHODCALLTYPE Plugin::CreateView(void* face, Steinberg_FIDString name) {
+    if (name == nullptr || std::strcmp(name, Steinberg_Vst_ViewType_kEditor) != 0) {
+        return nullptr;
+    }
+    View* view = new (std::nothrow) View(Of<Plugin>(face));
+    return view == nullptr ? nullptr : view->AsPlugView();
+}
+
+
+// ---- the factory: what a host asks first -----------------------------------------------------------------------------------
+
+struct Factory {
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Query(void* face, const Steinberg_TUID iid, void** object) {
+        if (object == nullptr) {
+            return Steinberg_kInvalidArgument;
+        }
+        const bool known = SameId(iid, Steinberg_FUnknown_iid) || SameId(iid, Steinberg_IPluginFactory_iid)
+            || SameId(iid, Steinberg_IPluginFactory2_iid) || SameId(iid, Steinberg_IPluginFactory3_iid);
+        *object = known ? face : nullptr;
+        return known ? Steinberg_kResultOk : Steinberg_kNoInterface;
+    }
+    // One factory, there for as long as the file is loaded: nothing to count.
+    static Steinberg_uint32 SMTG_STDMETHODCALLTYPE AddRef(void*) { return 1; }
+    static Steinberg_uint32 SMTG_STDMETHODCALLTYPE Release(void*) { return 1; }
+
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetFactoryInfo(void*, Steinberg_PFactoryInfo* info) {
+        if (info == nullptr) {
+            return Steinberg_kInvalidArgument;
+        }
+        std::memset(info, 0, sizeof(*info));
+        PutText(info->vendor, kVendor);
+        PutText(info->url, kSupportUrl);
+        info->flags = Steinberg_PFactoryInfo_FactoryFlags_kUnicode;
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_int32 SMTG_STDMETHODCALLTYPE CountClasses(void*) { return 1; }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE ClassInfo(void*, Steinberg_int32 index, Steinberg_PClassInfo* info) {
+        if (index != 0 || info == nullptr) {
+            return Steinberg_kInvalidArgument;
+        }
+        std::memset(info, 0, sizeof(*info));
+        std::memcpy(info->cid, kClassId, sizeof(Steinberg_TUID));
+        info->cardinality = Steinberg_PClassInfo_ClassCardinality_kManyInstances;
+        PutText(info->category, "Audio Module Class");
+        PutText(info->name, kPluginName);
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE CreateInstance(void*, Steinberg_FIDString class_id, Steinberg_FIDString iid, void** object) {
+        if (object == nullptr || class_id == nullptr || iid == nullptr) {
+            return Steinberg_kInvalidArgument;
+        }
+        *object = nullptr;
+        if (!SameId(class_id, kClassId)) {
+            return Steinberg_kNoInterface;
+        }
+        Plugin* plugin = new (std::nothrow) Plugin;
+        if (plugin == nullptr) {
+            return Steinberg_kOutOfMemory;
+        }
+        Face any = Face{nullptr, plugin};           // Query only wants to be led to the object
+        const Steinberg_tresult result = Plugin::Query(&any, iid, object);
+        plugin->Drop();                             // the factory's own hold: the host has the object now, or nobody
+        return result;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE ClassInfo2(void*, Steinberg_int32 index, Steinberg_PClassInfo2* info) {
+        if (index != 0 || info == nullptr) {
+            return Steinberg_kInvalidArgument;
+        }
+        std::memset(info, 0, sizeof(*info));
+        std::memcpy(info->cid, kClassId, sizeof(Steinberg_TUID));
+        info->cardinality = Steinberg_PClassInfo_ClassCardinality_kManyInstances;
+        PutText(info->category, "Audio Module Class");
+        PutText(info->name, kPluginName);
+        info->classFlags = 0;                       // not "distributable": processor and controller are one object
+        PutText(info->subCategories, Steinberg_Vst_PlugType_kFxDelay);
+        PutText(info->vendor, kVendor);
+        PutText(info->version, kVersion);
+        PutText(info->sdkVersion, Steinberg_Vst_SDKVersionString);
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE ClassInfoUnicode(void*, Steinberg_int32 index, Steinberg_PClassInfoW* info) {
+        if (index != 0 || info == nullptr) {
+            return Steinberg_kInvalidArgument;
+        }
+        std::memset(info, 0, sizeof(*info));
+        std::memcpy(info->cid, kClassId, sizeof(Steinberg_TUID));
+        info->cardinality = Steinberg_PClassInfo_ClassCardinality_kManyInstances;
+        PutText(info->category, "Audio Module Class");
+        PutText(info->name, kPluginName);
+        info->classFlags = 0;
+        PutText(info->subCategories, Steinberg_Vst_PlugType_kFxDelay);
+        PutText(info->vendor, kVendor);
+        PutText(info->version, kVersion);
+        PutText(info->sdkVersion, Steinberg_Vst_SDKVersionString);
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE SetHostContext(void*, Steinberg_FUnknown*) { return Steinberg_kNotImplemented; }
+};
+
+const Steinberg_IPluginFactory3Vtbl kFactoryTable = {
+    &Factory::Query, &Factory::AddRef, &Factory::Release,
+    &Factory::GetFactoryInfo, &Factory::CountClasses, &Factory::ClassInfo, &Factory::CreateInstance,
+    &Factory::ClassInfo2,
+    &Factory::ClassInfoUnicode, &Factory::SetHostContext,
+};
+
+Face factory = Face{&kFactoryTable, nullptr};
+
+}  // namespace
+
+// ---- what the file offers a host ---------------------------------------------------------------------------------------------
+
+extern "C" {
+
+__declspec(dllexport) bool InitDll() { return true; }
+__declspec(dllexport) bool ExitDll() { return true; }
+
+__declspec(dllexport) Steinberg_IPluginFactory* SMTG_STDMETHODCALLTYPE GetPluginFactory() {
+    return reinterpret_cast<Steinberg_IPluginFactory*>(&factory);
+}
+
+/// Not VST3's, the check program's: plug-ins and windows that have been made and not yet let go of.
+__declspec(dllexport) int MultiTapObjectsAlive() { return objects_alive.load(std::memory_order_relaxed); }
+
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        module_handle = instance;
+        DisableThreadLibraryCalls(instance);
+    }
+    return TRUE;
+}
+
+}  // extern "C"

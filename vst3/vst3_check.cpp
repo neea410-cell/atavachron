@@ -1,0 +1,7575 @@
+// Checks the VST3 plug-in the way a host meets it: loads the file, asks its factory, makes the plug-in, plays
+// sound through it, switches its bypass, opens its window and clicks in it. Not part of the firmware; build.ps1 -Check builds and runs it.
+//
+//   vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe>]
+//   vst3_check unseen <file for what it prints> <program> [its arguments ...]
+//                                     runs another program - a validator that opens the plug-in's window - on a
+//                                     desktop of its own: its windows are real, but nobody sees them and nothing
+//                                     takes the keyboard away from what the user is doing. Exit code: the program's
+//
+// The sound is compared with host::PedalOnBoard played directly, without its board, as the plug-in has it - the
+// plug-in has to give the very same bits, whatever the size of the host's blocks - and, with --ud-host, with the WAV
+// files "ud_host render <patch> --board none" makes of the same recording. Its Level is checked against the same
+// sound times the gain of LEVEL. The window is opened in a window of this program's that is on the screen but cannot
+// be seen (it lets everything through and takes no clicks), so that it is really painted; its pictures are written
+// to <folder>\window*.png.
+//
+// The exit code is 0 when everything is as it should be.
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdarg>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+// The firmware's headers come first: windows.h turns words they use as names into macros.
+#include "../host/pedal_on_board.h"
+#include "../host/png.h"
+#include "../host/wav.h"
+#include "graph_spread.h"
+
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-const-variable"
+#pragma clang diagnostic ignored "-Wconstant-conversion"
+#endif
+#include "../reference/vst3_c_api/vst3_c_api.h"
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef UNICODE
+#define UNICODE
+#endif
+#include <windows.h>
+#include <xmmintrin.h>
+
+namespace {
+
+// ---- the report -----------------------------------------------------------------------------------------------------------
+
+int checks_passed = 0, checks_failed = 0;
+
+void Report(bool good, const char* format, ...) {
+    char line[1024];
+    va_list arguments;
+    va_start(arguments, format);
+    std::vsnprintf(line, sizeof(line), format, arguments);
+    va_end(arguments);
+    std::printf("%s  %s\n", good ? "ok  " : "FAIL", line);
+    std::fflush(stdout);
+    (good ? checks_passed : checks_failed) += 1;
+}
+
+void Note(const char* format, ...) {
+    char line[1024];
+    va_list arguments;
+    va_start(arguments, format);
+    std::vsnprintf(line, sizeof(line), format, arguments);
+    va_end(arguments);
+    std::printf("      %s\n", line);
+    std::fflush(stdout);
+}
+
+// ---- what the plug-in is expected to be ------------------------------------------------------------------------------------
+
+const Steinberg_TUID kClassId = SMTG_INLINE_UID(0xFBD469FD, 0xB2D44613, 0x8B3FD40C, 0x2F970A0A);
+constexpr Steinberg_Vst_ParamID kPatchParameter = 0;
+constexpr Steinberg_Vst_ParamID kBypassParameter = 1;
+constexpr Steinberg_Vst_ParamID kLevelParameter = 2;
+constexpr Steinberg_Vst_ParamID kFirstControlParameter = 3;     // "Control 1" .. "Control 8"
+constexpr int kControls = 8;
+constexpr Steinberg_Vst_ParamID kExpressionParameter = kFirstControlParameter + kControls;     // "Expression" (0.3.1)
+constexpr int kParameters = 4 + kControls;
+constexpr int kFactoryPlaces = ud::kPedalPatchCount;   // 1 .. 90, the factory's ...
+constexpr int kUserPlaces = 90;                          // ... and U1 .. U90, the user's (0.5.0)
+constexpr int kPlaces = kFactoryPlaces + kUserPlaces;
+/// LEVEL as the plug-in's description has it: -20..+6 dB in steps of 0.5 - 53 steps, 0 dB the 41st.
+constexpr int kLevelSteps = 53;
+constexpr int kLevelZeroStep = 40;
+static_assert(ud::kLevelLowestDb == -20.0f && ud::kLevelHighestDb == 6.0f && ud::kLevelStepDb == 0.5f,
+              "the pedal's LEVEL has another range than the plug-in's description");
+
+/// The pedal as the plug-in has it (multitap_vst3.cpp, PluginBoard): no board around it - what the engine computes
+/// is what comes out -, the Live mode, and "effect off" the pedal's "Dry" mode.
+host::BoardModel PluginBoard() {
+    host::BoardModel model;
+    model.bypass = ud::BypassMode::Dry;
+    model.dry = ud::DryPath::Live;
+    model.board = false;
+    return model;
+}
+
+double NormalizedOf(int place) { return static_cast<double>(place) / static_cast<double>(kPlaces - 1); }
+int NumberOf(int place) {
+    return place >= kFactoryPlaces ? 1000 + place - kFactoryPlaces + 1 : static_cast<int>(ud::kPedalPatches.number[place]);
+}
+
+/// LEVEL's step n: the value n / 52, the decibels -20 + n / 2, and the gain the pedal's own LevelGain makes of them.
+double NormalizedOfLevel(int step) { return static_cast<double>(step) / static_cast<double>(kLevelSteps - 1); }
+float DbOfLevel(int step) { return ud::kLevelLowestDb + static_cast<float>(step) * ud::kLevelStepDb; }
+float GainOfLevel(int step) { return ud::LevelGain(DbOfLevel(step)); }
+
+/// "-3.5 dB", "0.0 dB", "+6.0 dB": the text the description gives a step of LEVEL.
+std::string LevelText(int step) {
+    char text[24];
+    const float db = DbOfLevel(step);
+    std::snprintf(text, sizeof(text), db > 0.0f ? "+%.1f dB" : "%.1f dB", static_cast<double>(db));
+    return text;
+}
+
+/// A number of 32 bits, low byte first, as the state keeps them.
+std::uint32_t TakeNumber(const unsigned char* from) {
+    return from[0] | (from[1] << 8) | (from[2] << 16) | (static_cast<std::uint32_t>(from[3]) << 24);
+}
+
+float TakeFloat(const unsigned char* from) {
+    const std::uint32_t bits = TakeNumber(from);
+    float value = 0.0f;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+void PushNumber(std::vector<unsigned char>& bytes, std::uint32_t number) {
+    for (int byte = 0; byte < 4; ++byte) {
+        bytes.push_back(static_cast<unsigned char>(number >> (8 * byte)));
+    }
+}
+
+void PushFloat(std::vector<unsigned char>& bytes, float value) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    PushNumber(bytes, bits);
+}
+
+/// A patch as the description of the state has it: for each band its eight switches and choices, a byte each (on,
+/// input, CONNECT, PHASE, GROUP's first and last, SYNC, WAVE), its nine knobs as floats (TIME, LCF, HCF, FEEDBACK, TAP,
+/// SPEED, DEPTH, PAN, LEVEL); then EFFECT LEVEL, DIRECT LEVEL, DIRECT PAN, the dry sound's way (0 analogue, 1 the
+/// engine's) and LEVEL - 372 bytes.
+void PushPatch(std::vector<unsigned char>& bytes, const ud::Patch& patch) {
+    for (const ud::BandParams& band : patch.band) {
+        const unsigned char switches[8] = {static_cast<unsigned char>(band.on ? 1 : 0), static_cast<unsigned char>(band.input_on ? 1 : 0),
+                                           band.connect, static_cast<unsigned char>(band.phase_reverse ? 1 : 0),
+                                           band.group_first, band.group_last, band.sync, static_cast<unsigned char>(band.wave)};
+        bytes.insert(bytes.end(), switches, switches + 8);
+        for (const float knob : {band.time_ms, band.low_cut, band.high_cut, band.feedback, band.tap, band.speed, band.depth, band.pan, band.level}) {
+            PushFloat(bytes, knob);
+        }
+    }
+    PushFloat(bytes, patch.effect_level);
+    PushFloat(bytes, patch.direct_level);
+    PushFloat(bytes, patch.direct_pan);
+    PushNumber(bytes, patch.dry_way == ud::DryWay::Analogue ? 0u : 1u);
+    PushFloat(bytes, patch.level_db);
+}
+
+/// A control as the state keeps it: where it stands, its parameter (ud::ControlTarget), its band, its two ends.
+struct ControlBytes {
+    float position = 0.0f;
+    ud::ControlTarget target = ud::ControlTarget::Off;
+    std::uint32_t band = 1;
+    float minimum = 0.0f, maximum = 10.0f;
+};
+
+/// A state put together from the description (multitap_vst3.cpp, "what a project keeps") - not by the plug-in's code:
+/// version 5, the patch's number, the bypass, LEVEL in tenths of a decibel, eight controls, the patches edited, and the
+/// names of the user patches among them. A later version may be written, with records longer than 376 bytes: what it
+/// adds to a record is filled with 0xEE. Version 4 has no names.
+std::vector<unsigned char> StateBytes(int number, bool bypassed, std::int32_t tenths, const std::vector<ControlBytes>& controls = std::vector<ControlBytes>(8),
+                                      const std::vector<std::pair<int, ud::Patch>>& edited = {}, std::uint32_t version = 6,
+                                      std::uint32_t record = 404, const std::vector<std::pair<int, std::u16string>>& names = {},
+                                      bool sync = false, const std::vector<std::vector<unsigned char>>& tempos = {}) {
+    std::vector<unsigned char> bytes = {'U', 'D', 'M', 'T'};
+    for (const std::uint32_t value : {version, static_cast<std::uint32_t>(number), 0u, bypassed ? 1u : 0u, static_cast<std::uint32_t>(tenths)}) {
+        PushNumber(bytes, value);
+    }
+    PushNumber(bytes, static_cast<std::uint32_t>(controls.size()));
+    for (const ControlBytes& control : controls) {
+        PushFloat(bytes, control.position);
+        PushNumber(bytes, static_cast<std::uint32_t>(control.target));
+        PushNumber(bytes, control.band);
+        PushFloat(bytes, control.minimum);
+        PushFloat(bytes, control.maximum);
+    }
+    PushNumber(bytes, record);
+    PushNumber(bytes, static_cast<std::uint32_t>(edited.size()));
+    for (std::size_t index = 0; index < edited.size(); ++index) {
+        PushNumber(bytes, static_cast<std::uint32_t>(edited[index].first));
+        PushPatch(bytes, edited[index].second);
+        if (record >= 404) {                        // from version 6: the patch's tempo - 120, no notes, unless given
+            if (index < tempos.size()) {
+                bytes.insert(bytes.end(), tempos[index].begin(), tempos[index].end());
+            } else {
+                PushFloat(bytes, 120.0f);
+                bytes.insert(bytes.end(), 24, 0);
+            }
+        }
+        bytes.insert(bytes.end(), record > 404 ? record - 404 : (record > 376 && record < 404 ? record - 376 : 0), 0xEE);
+    }
+    if (version >= 5) {                             // each name: the number, then 48 characters of UTF-16
+        PushNumber(bytes, 100u);
+        PushNumber(bytes, static_cast<std::uint32_t>(names.size()));
+        for (const auto& one : names) {
+            PushNumber(bytes, static_cast<std::uint32_t>(one.first));
+            for (int sign = 0; sign < 48; ++sign) {
+                const char16_t letter = sign < static_cast<int>(one.second.size()) && sign < 47 ? one.second[static_cast<std::size_t>(sign)] : u'\0';
+                bytes.push_back(static_cast<unsigned char>(letter & 0xFF));
+                bytes.push_back(static_cast<unsigned char>(letter >> 8));
+            }
+        }
+    }
+    if (version >= 6) {                             // the plug-in's own settings: Sync to host
+        PushNumber(bytes, 4u);
+        PushNumber(bytes, sync ? 1u : 0u);
+    }
+    return bytes;
+}
+
+/// The state's patch number, bypass and LEVEL (the first twenty-four bytes), whatever follows them.
+bool StateSays(const std::vector<unsigned char>& state, int number, bool bypassed, std::int32_t tenths) {
+    return state.size() >= 24 && std::memcmp(state.data(), "UDMT", 4) == 0 && TakeNumber(state.data() + 4) == 6
+        && static_cast<int>(TakeNumber(state.data() + 8)) == number && TakeNumber(state.data() + 16) == (bypassed ? 1u : 0u)
+        && static_cast<std::int32_t>(TakeNumber(state.data() + 20)) == tenths;
+}
+
+/// The patches a state of version 4 says were edited, by their numbers - and how many there are (-1: none of that kind).
+int EditedIn(const std::vector<unsigned char>& state, std::vector<std::pair<int, ud::Patch>>* edited = nullptr) {
+    if (state.size() < 28 || TakeNumber(state.data() + 4) < 4) {
+        return -1;
+    }
+    const std::size_t controls = TakeNumber(state.data() + 24);
+    const std::size_t at = 28 + controls * 20;
+    if (state.size() < at + 8) {
+        return -1;
+    }
+    const std::size_t record = TakeNumber(state.data() + at), count = TakeNumber(state.data() + at + 4);
+    if (state.size() < at + 8 + record * count) {
+        return -1;
+    }
+    for (std::size_t index = 0; edited != nullptr && index < count; ++index) {
+        const unsigned char* from = state.data() + at + 8 + index * record;
+        ud::Patch patch = ud::BlankPatch();
+        for (int band = 0; band < ud::kBands; ++band) {
+            const unsigned char* bytes = from + 4 + band * 44;
+            ud::BandParams& params = patch.band[band];
+            params.on = bytes[0] != 0;
+            params.input_on = bytes[1] != 0;
+            params.connect = bytes[2];
+            params.phase_reverse = bytes[3] != 0;
+            params.group_first = bytes[4];
+            params.group_last = bytes[5];
+            params.sync = bytes[6];
+            params.wave = static_cast<ud::Wave>(bytes[7]);
+            float* knobs[9] = {&params.time_ms, &params.low_cut, &params.high_cut, &params.feedback, &params.tap, &params.speed, &params.depth, &params.pan, &params.level};
+            for (int knob = 0; knob < 9; ++knob) {
+                *knobs[knob] = TakeFloat(bytes + 8 + 4 * knob);
+            }
+        }
+        const unsigned char* rest = from + 4 + ud::kBands * 44;
+        patch.effect_level = TakeFloat(rest);
+        patch.direct_level = TakeFloat(rest + 4);
+        patch.direct_pan = TakeFloat(rest + 8);
+        patch.dry_way = TakeNumber(rest + 12) == 0 ? ud::DryWay::Analogue : ud::DryWay::Engine;
+        patch.level_db = TakeFloat(rest + 16);
+        edited->push_back({static_cast<int>(TakeNumber(from)), patch});
+    }
+    return static_cast<int>(count);
+}
+
+/// A control of a state of version 4.
+ControlBytes ControlIn(const std::vector<unsigned char>& state, int control) {
+    ControlBytes read;
+    const std::size_t at = 28 + static_cast<std::size_t>(control) * 20;
+    if (state.size() >= at + 20) {
+        read.position = TakeFloat(state.data() + at);
+        read.target = static_cast<ud::ControlTarget>(TakeNumber(state.data() + at + 4));
+        read.band = TakeNumber(state.data() + at + 8);
+        read.minimum = TakeFloat(state.data() + at + 12);
+        read.maximum = TakeFloat(state.data() + at + 16);
+    }
+    return read;
+}
+
+/// The label of a place, as the plug-in names it - the user's slots empty, as the check's own bank leaves them.
+std::string LabelOf(int place) {
+    char label[160];
+    if (place >= kFactoryPlaces) {
+        std::snprintf(label, sizeof(label), "U%d (empty)", place - kFactoryPlaces + 1);
+    } else if (place < 27) {
+        const char* family = place < 12 ? "Chorus" : place < 21 ? "Stereo Lead" : place < 23 ? "Swell" : "Vintage Echo";
+        if (place == 23) {
+            return "24 Legacy Mic Echo";
+        }
+        const int first = place < 12 ? 0 : place < 21 ? 12 : place < 23 ? 21 : 24;
+        std::snprintf(label, sizeof(label), "%d Legacy %s %02d", place + 1, family, place - first + 1);
+    } else {
+        // The sheet's "(AC: ...)" is the Expression parameter from 0.3.1 on: not part of the name any more.
+        std::string name = ud::kFactoryPatchNames[ud::kPedalPatches.factory[place]].name;
+        const std::size_t mark = name.find(" - (AC: ");
+        if (mark != std::string::npos) {
+            name.resize(mark);
+        }
+        std::snprintf(label, sizeof(label), "%d %s", place + 1, name.c_str());
+    }
+    return label;
+}
+
+/// "011" to the place in the pedal's list.
+int PlaceOfName(const std::string& name) { return ud::PedalPlace(ud::kPedalPatches, std::atoi(name.c_str())); }
+
+std::string Narrow(const char16_t* text) {
+    std::string narrow;
+    for (; *text != 0; ++text) {
+        narrow.push_back(*text < 128 ? static_cast<char>(*text) : '?');
+    }
+    return narrow;
+}
+
+std::vector<char16_t> Wide(const std::string& text) {
+    std::vector<char16_t> wide(text.begin(), text.end());
+    wide.push_back(0);
+    return wide;
+}
+
+bool SameId(const char* one, const char* other) { return std::memcmp(one, other, sizeof(Steinberg_TUID)) == 0; }
+
+// ---- the host's side of the interfaces ---------------------------------------------------------------------------------
+
+/// One interface of an object: a pointer to this is what the plug-in is given.
+struct Face {
+    const void* table = nullptr;
+    void* self = nullptr;
+};
+
+template <typename Object>
+Object& Of(void* face) {
+    return *static_cast<Object*>(static_cast<Face*>(face)->self);
+}
+
+/// Reference counting for objects of this program that live on its stack: the count is only looked at, at the end
+/// - whoever took a hold has to have let go of it.
+struct Counted {
+    int holds = 1;
+};
+
+template <typename Object>
+Steinberg_uint32 SMTG_STDMETHODCALLTYPE Hold(void* face) {
+    return static_cast<Steinberg_uint32>(++Of<Object>(face).holds);
+}
+
+template <typename Object>
+Steinberg_uint32 SMTG_STDMETHODCALLTYPE LetGo(void* face) {
+    return static_cast<Steinberg_uint32>(--Of<Object>(face).holds);
+}
+
+/// What the plug-in gets at initialize(): the host itself.
+struct HostContext : Counted {
+    Face face;
+    HostContext() { face = Face{&kTable, this}; }
+    Steinberg_FUnknown* AsUnknown() { return reinterpret_cast<Steinberg_FUnknown*>(&face); }
+
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Query(void* face, const Steinberg_TUID iid, void** object) {
+        const bool known = SameId(iid, Steinberg_FUnknown_iid) || SameId(iid, Steinberg_Vst_IHostApplication_iid);
+        *object = known ? face : nullptr;
+        if (known) {
+            ++Of<HostContext>(face).holds;
+        }
+        return known ? Steinberg_kResultOk : Steinberg_kNoInterface;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetName(void*, Steinberg_Vst_TChar* name) {
+        const char text[] = "MultiTap check";
+        for (std::size_t at = 0; at < sizeof(text); ++at) {
+            name[at] = static_cast<char16_t>(text[at]);
+        }
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE CreateInstance(void*, char*, char*, void** object) {
+        *object = nullptr;
+        return Steinberg_kNotImplemented;
+    }
+    static const Steinberg_Vst_IHostApplicationVtbl kTable;
+};
+
+const Steinberg_Vst_IHostApplicationVtbl HostContext::kTable = {
+    &HostContext::Query, &Hold<HostContext>, &LetGo<HostContext>, &HostContext::GetName, &HostContext::CreateInstance,
+};
+
+/// What the plug-in tells when its window changes a parameter. A host hands such a value on to process(): the
+/// audio thread of this program does (Audio, below) when `forward_to` is set - the patch there, LEVEL's step to
+/// `forward_level_to`.
+struct Handler : Counted {
+    Face face, second;                              // IComponentHandler, IComponentHandler2
+    int begun = 0, performed = 0, ended = 0, restarts = 0;
+    int dirty = 0;                                  // setDirty(true): the project has changed
+    bool in_order = true;                           // begin, perform, end - and nothing in between
+    Steinberg_Vst_ParamID last_id = 0xFFFFFFFFu;
+    double last_value = -1.0;
+    std::atomic<int>* forward_to = nullptr;
+    std::atomic<int>* forward_level_to = nullptr;
+    std::atomic<double>* forward_controls_to = nullptr;    // eight of them
+    Steinberg_int32 last_restart = 0;
+
+    Handler() {
+        face = Face{&kTable, this};
+        second = Face{&kSecondTable, this};
+    }
+    Steinberg_Vst_IComponentHandler* AsHandler() { return reinterpret_cast<Steinberg_Vst_IComponentHandler*>(&face); }
+    void Forget() {
+        begun = performed = ended = 0;
+        in_order = true;
+    }
+
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Query(void* face, const Steinberg_TUID iid, void** object) {
+        Handler& handler = Of<Handler>(face);
+        Face* found = nullptr;
+        if (SameId(iid, Steinberg_FUnknown_iid) || SameId(iid, Steinberg_Vst_IComponentHandler_iid)) {
+            found = &handler.face;
+        } else if (SameId(iid, Steinberg_Vst_IComponentHandler2_iid)) {
+            found = &handler.second;
+        }
+        *object = found;
+        if (found != nullptr) {
+            ++handler.holds;
+        }
+        return found != nullptr ? Steinberg_kResultOk : Steinberg_kNoInterface;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE SetDirty(void* face, Steinberg_TBool state) {
+        Of<Handler>(face).dirty += state ? 1 : 0;
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE RequestOpenEditor(void*, Steinberg_FIDString) { return Steinberg_kResultFalse; }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE GroupEdit(void*) { return Steinberg_kResultOk; }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE BeginEdit(void* face, Steinberg_Vst_ParamID id) {
+        Handler& handler = Of<Handler>(face);
+        handler.in_order = handler.in_order && handler.begun == handler.ended;
+        ++handler.begun;
+        handler.last_id = id;
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE PerformEdit(void* face, Steinberg_Vst_ParamID id, Steinberg_Vst_ParamValue value) {
+        Handler& handler = Of<Handler>(face);
+        handler.in_order = handler.in_order && handler.begun == handler.ended + 1 && id == handler.last_id;
+        ++handler.performed;
+        handler.last_value = value;
+        if (handler.forward_to != nullptr && id == kPatchParameter) {
+            handler.forward_to->store(static_cast<int>(value * (kPlaces - 1) + 0.5), std::memory_order_relaxed);
+        }
+        if (handler.forward_level_to != nullptr && id == kLevelParameter) {
+            handler.forward_level_to->store(static_cast<int>(value * (kLevelSteps - 1) + 0.5), std::memory_order_relaxed);
+        }
+        if (handler.forward_controls_to != nullptr && id >= kFirstControlParameter && id < kFirstControlParameter + kControls) {
+            handler.forward_controls_to[id - kFirstControlParameter].store(value, std::memory_order_relaxed);
+        }
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE EndEdit(void* face, Steinberg_Vst_ParamID id) {
+        Handler& handler = Of<Handler>(face);
+        handler.in_order = handler.in_order && handler.begun == handler.ended + 1 && id == handler.last_id;
+        ++handler.ended;
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Restart(void* face, Steinberg_int32 flags) {
+        ++Of<Handler>(face).restarts;
+        Of<Handler>(face).last_restart = flags;
+        return Steinberg_kResultOk;
+    }
+    static const Steinberg_Vst_IComponentHandlerVtbl kTable;
+    static const Steinberg_Vst_IComponentHandler2Vtbl kSecondTable;
+};
+
+const Steinberg_Vst_IComponentHandlerVtbl Handler::kTable = {
+    &Handler::Query, &Hold<Handler>, &LetGo<Handler>, &Handler::BeginEdit, &Handler::PerformEdit, &Handler::EndEdit, &Handler::Restart,
+};
+const Steinberg_Vst_IComponentHandler2Vtbl Handler::kSecondTable = {
+    &Handler::Query, &Hold<Handler>, &LetGo<Handler>, &Handler::SetDirty, &Handler::RequestOpenEditor, &Handler::GroupEdit, &Handler::GroupEdit,
+};
+
+/// A project's memory of the plug-in: bytes.
+struct Stream : Counted {
+    Face face;
+    std::vector<unsigned char> bytes;
+    std::int64_t at = 0;
+
+    Stream() { face = Face{&kTable, this}; }
+    Steinberg_IBStream* AsStream() { return reinterpret_cast<Steinberg_IBStream*>(&face); }
+
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Query(void* face, const Steinberg_TUID iid, void** object) {
+        const bool known = SameId(iid, Steinberg_FUnknown_iid) || SameId(iid, Steinberg_IBStream_iid);
+        *object = known ? face : nullptr;
+        if (known) {
+            ++Of<Stream>(face).holds;
+        }
+        return known ? Steinberg_kResultOk : Steinberg_kNoInterface;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Read(void* face, void* buffer, Steinberg_int32 count, Steinberg_int32* done) {
+        Stream& stream = Of<Stream>(face);
+        const std::int64_t left = static_cast<std::int64_t>(stream.bytes.size()) - stream.at;
+        const std::int64_t take = count < left ? count : (left > 0 ? left : 0);
+        std::memcpy(buffer, stream.bytes.data() + stream.at, static_cast<std::size_t>(take));
+        stream.at += take;
+        if (done != nullptr) {
+            *done = static_cast<Steinberg_int32>(take);
+        }
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Write(void* face, void* buffer, Steinberg_int32 count, Steinberg_int32* done) {
+        Stream& stream = Of<Stream>(face);
+        if (stream.bytes.size() < static_cast<std::size_t>(stream.at + count)) {
+            stream.bytes.resize(static_cast<std::size_t>(stream.at + count));
+        }
+        std::memcpy(stream.bytes.data() + stream.at, buffer, static_cast<std::size_t>(count));
+        stream.at += count;
+        if (done != nullptr) {
+            *done = count;
+        }
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Seek(void* face, Steinberg_int64 to, Steinberg_int32 mode, Steinberg_int64* result) {
+        Stream& stream = Of<Stream>(face);
+        const std::int64_t from = mode == Steinberg_IBStream_IStreamSeekMode_kIBSeekSet ? 0
+            : (mode == Steinberg_IBStream_IStreamSeekMode_kIBSeekCur ? stream.at : static_cast<std::int64_t>(stream.bytes.size()));
+        stream.at = from + to < 0 ? 0 : from + to;
+        if (result != nullptr) {
+            *result = stream.at;
+        }
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Tell(void* face, Steinberg_int64* at) {
+        *at = Of<Stream>(face).at;
+        return Steinberg_kResultOk;
+    }
+    static const Steinberg_IBStreamVtbl kTable;
+};
+
+const Steinberg_IBStreamVtbl Stream::kTable = {
+    &Stream::Query, &Hold<Stream>, &LetGo<Stream>, &Stream::Read, &Stream::Write, &Stream::Seek, &Stream::Tell,
+};
+
+/// The changes of parameters that come with a block: one value each of up to twelve parameters.
+struct Changes : Counted {
+    /// One parameter's values: its holds are counted on the Changes it belongs to.
+    struct Queue {
+        Face face;
+        Changes* owner = nullptr;
+        Steinberg_Vst_ParamID id = 0;
+        double value = 0.0;
+    };
+    Face face;
+    Queue queues[12];
+    int count = 0;
+
+    Changes() {
+        face = Face{&kTable, this};
+        for (Queue& queue : queues) {
+            queue.face = Face{&kQueueTable, &queue};
+            queue.owner = this;
+        }
+    }
+    Steinberg_Vst_IParameterChanges* AsChanges() { return reinterpret_cast<Steinberg_Vst_IParameterChanges*>(&face); }
+    void Add(Steinberg_Vst_ParamID id, double value) {
+        if (count < 12) {
+            queues[count].id = id;
+            queues[count].value = value;
+            ++count;
+        }
+    }
+    void Set(int place) { Add(kPatchParameter, NormalizedOf(place)); }
+    void Bypass(bool on) { Add(kBypassParameter, on ? 1.0 : 0.0); }
+    void Level(int step) { Add(kLevelParameter, NormalizedOfLevel(step)); }
+    void Control(int control, double position) { Add(kFirstControlParameter + static_cast<Steinberg_Vst_ParamID>(control), position); }
+
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Query(void* face, const Steinberg_TUID iid, void** object) {
+        const bool known = SameId(iid, Steinberg_FUnknown_iid) || SameId(iid, Steinberg_Vst_IParameterChanges_iid);
+        *object = known ? face : nullptr;
+        if (known) {
+            ++Of<Changes>(face).holds;
+        }
+        return known ? Steinberg_kResultOk : Steinberg_kNoInterface;
+    }
+    static Steinberg_int32 SMTG_STDMETHODCALLTYPE Count(void* face) { return Of<Changes>(face).count; }
+    static Steinberg_Vst_IParamValueQueue* SMTG_STDMETHODCALLTYPE Data(void* face, Steinberg_int32 index) {
+        Changes& changes = Of<Changes>(face);
+        return index >= 0 && index < changes.count ? reinterpret_cast<Steinberg_Vst_IParamValueQueue*>(&changes.queues[index].face) : nullptr;
+    }
+    static Steinberg_Vst_IParamValueQueue* SMTG_STDMETHODCALLTYPE AddData(void*, const Steinberg_Vst_ParamID*, Steinberg_int32*) { return nullptr; }
+
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE QueueQuery(void* face, const Steinberg_TUID iid, void** object) {
+        const bool known = SameId(iid, Steinberg_FUnknown_iid) || SameId(iid, Steinberg_Vst_IParamValueQueue_iid);
+        *object = known ? face : nullptr;
+        if (known) {
+            ++Of<Queue>(face).owner->holds;
+        }
+        return known ? Steinberg_kResultOk : Steinberg_kNoInterface;
+    }
+    static Steinberg_uint32 SMTG_STDMETHODCALLTYPE QueueHold(void* face) {
+        return static_cast<Steinberg_uint32>(++Of<Queue>(face).owner->holds);
+    }
+    static Steinberg_uint32 SMTG_STDMETHODCALLTYPE QueueLetGo(void* face) {
+        return static_cast<Steinberg_uint32>(--Of<Queue>(face).owner->holds);
+    }
+    static Steinberg_Vst_ParamID SMTG_STDMETHODCALLTYPE QueueId(void* face) { return Of<Queue>(face).id; }
+    static Steinberg_int32 SMTG_STDMETHODCALLTYPE QueuePoints(void*) { return 1; }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE QueuePoint(void* face, Steinberg_int32 index, Steinberg_int32* offset, Steinberg_Vst_ParamValue* value) {
+        if (index != 0) {
+            return Steinberg_kInvalidArgument;
+        }
+        *offset = 0;
+        *value = Of<Queue>(face).value;
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE QueueAdd(void*, Steinberg_int32, Steinberg_Vst_ParamValue, Steinberg_int32*) {
+        return Steinberg_kNotImplemented;
+    }
+    static const Steinberg_Vst_IParameterChangesVtbl kTable;
+    static const Steinberg_Vst_IParamValueQueueVtbl kQueueTable;
+};
+
+const Steinberg_Vst_IParameterChangesVtbl Changes::kTable = {
+    &Changes::Query, &Hold<Changes>, &LetGo<Changes>, &Changes::Count, &Changes::Data, &Changes::AddData,
+};
+const Steinberg_Vst_IParamValueQueueVtbl Changes::kQueueTable = {
+    &Changes::QueueQuery, &Changes::QueueHold, &Changes::QueueLetGo, &Changes::QueueId, &Changes::QueuePoints, &Changes::QueuePoint,
+    &Changes::QueueAdd,
+};
+
+/// The frame a window sits in: asked for another size, it gives the room and says so - as hosts do.
+struct Frame : Counted {
+    Face face;
+    HWND window = nullptr;
+    int asked = 0, width = 0, height = 0;
+    bool refuse = false;
+
+    Frame() { face = Face{&kTable, this}; }
+    Steinberg_IPlugFrame* AsFrame() { return reinterpret_cast<Steinberg_IPlugFrame*>(&face); }
+
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Query(void* face, const Steinberg_TUID iid, void** object) {
+        const bool known = SameId(iid, Steinberg_FUnknown_iid) || SameId(iid, Steinberg_IPlugFrame_iid);
+        *object = known ? face : nullptr;
+        if (known) {
+            ++Of<Frame>(face).holds;
+        }
+        return known ? Steinberg_kResultOk : Steinberg_kNoInterface;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Resize(void* face, Steinberg_IPlugView* view, Steinberg_ViewRect* size) {
+        Frame& frame = Of<Frame>(face);
+        ++frame.asked;
+        if (frame.refuse) {
+            return Steinberg_kResultFalse;
+        }
+        frame.width = size->right - size->left;
+        frame.height = size->bottom - size->top;
+        if (frame.window != nullptr) {
+            SetWindowPos(frame.window, nullptr, 0, 0, frame.width, frame.height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        return view->lpVtbl->onSize(view, size);
+    }
+    static const Steinberg_IPlugFrameVtbl kTable;
+};
+
+const Steinberg_IPlugFrameVtbl Frame::kTable = {
+    &Frame::Query, &Hold<Frame>, &LetGo<Frame>, &Frame::Resize,
+};
+
+// ---- the plug-in file ------------------------------------------------------------------------------------------------------
+
+struct Module {
+    HMODULE library = nullptr;
+    Steinberg_IPluginFactory* factory = nullptr;
+    int (*objects_alive)() = nullptr;
+    bool (*exit_dll)() = nullptr;
+
+    bool Load(const std::wstring& path) {
+        library = LoadLibraryW(path.c_str());
+        if (library == nullptr) {
+            return false;
+        }
+        using Start = bool (*)();
+        using GetFactory = Steinberg_IPluginFactory* (SMTG_STDMETHODCALLTYPE*)();
+        const Start init_dll = reinterpret_cast<Start>(reinterpret_cast<void*>(GetProcAddress(library, "InitDll")));
+        exit_dll = reinterpret_cast<Start>(reinterpret_cast<void*>(GetProcAddress(library, "ExitDll")));
+        const GetFactory get_factory = reinterpret_cast<GetFactory>(reinterpret_cast<void*>(GetProcAddress(library, "GetPluginFactory")));
+        objects_alive = reinterpret_cast<int (*)()>(reinterpret_cast<void*>(GetProcAddress(library, "MultiTapObjectsAlive")));
+        if (get_factory == nullptr || (init_dll != nullptr && !init_dll())) {
+            return false;
+        }
+        factory = get_factory();
+        return factory != nullptr;
+    }
+    bool Unload() {
+        if (factory != nullptr) {
+            factory->lpVtbl->release(factory);
+            factory = nullptr;
+        }
+        const bool left_well = exit_dll == nullptr || exit_dll();
+        return FreeLibrary(library) != 0 && left_well;
+    }
+};
+
+// ---- one plug-in, as a host holds it ----------------------------------------------------------------------------------------
+
+struct Instance {
+    Steinberg_Vst_IComponent* component = nullptr;
+    Steinberg_Vst_IAudioProcessor* processor = nullptr;
+    Steinberg_Vst_IEditController* controller = nullptr;
+
+    bool Make(Module& module, HostContext& host, Handler* handler) {
+        void* object = nullptr;
+        if (module.factory->lpVtbl->createInstance(module.factory, kClassId, Steinberg_Vst_IComponent_iid, &object) != Steinberg_kResultOk
+            || object == nullptr) {
+            return false;
+        }
+        component = static_cast<Steinberg_Vst_IComponent*>(object);
+        if (component->lpVtbl->initialize(component, host.AsUnknown()) != Steinberg_kResultOk) {
+            return false;
+        }
+        if (component->lpVtbl->queryInterface(component, Steinberg_Vst_IAudioProcessor_iid, &object) != Steinberg_kResultOk) {
+            return false;
+        }
+        processor = static_cast<Steinberg_Vst_IAudioProcessor*>(object);
+        if (component->lpVtbl->queryInterface(component, Steinberg_Vst_IEditController_iid, &object) != Steinberg_kResultOk) {
+            return false;
+        }
+        controller = static_cast<Steinberg_Vst_IEditController*>(object);
+        controller->lpVtbl->setComponentHandler(controller, handler != nullptr ? handler->AsHandler() : nullptr);
+        return true;
+    }
+
+    /// The patch, the bypass and LEVEL, as a project recalls them: the state goes to the component and is shown to
+    /// the controller. The bytes are put together here, from the description - not by the plug-in's own code: the
+    /// twenty-four of the third version, LEVEL in tenths of a decibel.
+    bool Recall(int place, bool bypassed = false, int level_step = kLevelZeroStep) {
+        Stream stream;
+        const std::int32_t tenths = static_cast<std::int32_t>(std::lround(DbOfLevel(level_step) * 10.0f));
+        const std::vector<std::uint32_t> numbers = {3u, static_cast<std::uint32_t>(NumberOf(place)), 0u, bypassed ? 1u : 0u,
+                                                    static_cast<std::uint32_t>(tenths)};
+        stream.bytes = {'U', 'D', 'M', 'T'};
+        for (const std::uint32_t number : numbers) {
+            for (int byte = 0; byte < 4; ++byte) {
+                stream.bytes.push_back(static_cast<unsigned char>(number >> (8 * byte)));
+            }
+        }
+        const bool taken = component->lpVtbl->setState(component, stream.AsStream()) == Steinberg_kResultOk;
+        stream.at = 0;
+        const bool shown = controller->lpVtbl->setComponentState(controller, stream.AsStream()) == Steinberg_kResultOk;
+        return taken && shown && stream.holds == 1;
+    }
+
+    /// A state put together elsewhere (StateBytes): to the component, and shown to the controller.
+    bool RecallState(const std::vector<unsigned char>& bytes) {
+        Stream stream;
+        stream.bytes = bytes;
+        const bool taken = component->lpVtbl->setState(component, stream.AsStream()) == Steinberg_kResultOk;
+        stream.at = 0;
+        const bool shown = controller->lpVtbl->setComponentState(controller, stream.AsStream()) == Steinberg_kResultOk;
+        return taken && shown && stream.holds == 1;
+    }
+
+    bool Start(double sample_rate, int largest_block = 1024) {
+        Steinberg_Vst_SpeakerArrangement in = Steinberg_Vst_SpeakerArr_kStereo, out = Steinberg_Vst_SpeakerArr_kStereo;
+        Steinberg_Vst_ProcessSetup setup = {};
+        setup.processMode = Steinberg_Vst_ProcessModes_kRealtime;
+        setup.symbolicSampleSize = Steinberg_Vst_SymbolicSampleSizes_kSample32;
+        setup.maxSamplesPerBlock = largest_block;
+        setup.sampleRate = sample_rate;
+        return processor->lpVtbl->setBusArrangements(processor, &in, 1, &out, 1) == Steinberg_kResultOk
+            && processor->lpVtbl->setupProcessing(processor, &setup) == Steinberg_kResultOk
+            && component->lpVtbl->setActive(component, 1) == Steinberg_kResultOk
+            && processor->lpVtbl->setProcessing(processor, 1) == Steinberg_kResultOk;
+    }
+
+    void Stop() {
+        processor->lpVtbl->setProcessing(processor, 0);
+        component->lpVtbl->setActive(component, 0);
+    }
+
+    /// Everything is let go of; returns how many holds the plug-in still had on itself after the last one (0).
+    std::uint32_t Free() {
+        controller->lpVtbl->setComponentHandler(controller, nullptr);
+        component->lpVtbl->terminate(component);
+        controller->lpVtbl->release(controller);
+        processor->lpVtbl->release(processor);
+        const std::uint32_t left = component->lpVtbl->release(component);
+        component = nullptr;
+        processor = nullptr;
+        controller = nullptr;
+        return left;
+    }
+
+    /// One block. A channel given as nullptr is not brought at all: the bus then has fewer channels.
+    Steinberg_tresult Play(const float* in_left, const float* in_right, float* out_left, float* out_right, int frames,
+                           Changes* changes = nullptr, std::uint64_t* silent_channels = nullptr,
+                           Steinberg_Vst_ProcessContext* context = nullptr, bool offline = false) {
+        float* in_channels[2] = {const_cast<float*>(in_left), const_cast<float*>(in_right)};
+        float* out_channels[2] = {out_left, out_right};
+        Steinberg_Vst_AudioBusBuffers in_bus = {}, out_bus = {};
+        in_bus.numChannels = in_left == nullptr ? 0 : (in_right == nullptr ? 1 : 2);
+        in_bus.Steinberg_Vst_AudioBusBuffers_channelBuffers32 = in_bus.numChannels > 0 ? in_channels : nullptr;
+        out_bus.numChannels = out_left == nullptr ? 0 : (out_right == nullptr ? 1 : 2);
+        out_bus.Steinberg_Vst_AudioBusBuffers_channelBuffers32 = out_bus.numChannels > 0 ? out_channels : nullptr;
+        Steinberg_Vst_ProcessData data = {};
+        data.processMode = offline ? Steinberg_Vst_ProcessModes_kOffline : Steinberg_Vst_ProcessModes_kRealtime;
+        data.symbolicSampleSize = Steinberg_Vst_SymbolicSampleSizes_kSample32;
+        data.numSamples = frames;
+        data.numInputs = 1;
+        data.numOutputs = 1;
+        data.inputs = &in_bus;
+        data.outputs = &out_bus;
+        data.inputParameterChanges = changes != nullptr ? changes->AsChanges() : nullptr;
+        data.processContext = context;
+        const Steinberg_tresult result = processor->lpVtbl->process(processor, &data);
+        if (silent_channels != nullptr) {
+            *silent_channels = out_bus.silenceFlags;
+        }
+        return result;
+    }
+
+    std::vector<unsigned char> State() {
+        Stream stream;
+        component->lpVtbl->getState(component, stream.AsStream());
+        return stream.bytes;
+    }
+};
+
+// ---- sound ----------------------------------------------------------------------------------------------------------------
+
+struct Stereo {
+    std::vector<float> left, right;
+    std::size_t size() const { return left.size(); }
+    void Resize(std::size_t frames) {
+        left.resize(frames, 0.0f);
+        right.resize(frames, 0.0f);
+    }
+};
+
+/// Something to play: notes that die away, two clicks and a burst of noise - and not the same left and right, so
+/// that a mixed-up channel shows.
+Stereo TestSound(double sample_rate, double seconds) {
+    Stereo sound;
+    sound.Resize(static_cast<std::size_t>(seconds * sample_rate));
+    struct Note {
+        double start, hertz, level, side;           // side: -1 left only .. +1 right only
+    };
+    const Note notes[] = {
+        {0.10, 196.00, 0.30, 0.0}, {0.45, 293.66, 0.25, -0.6}, {0.80, 392.00, 0.25, 0.6},
+        {1.40, 110.00, 0.35, 0.0}, {2.20, 659.26, 0.20, -1.0}, {2.60, 493.88, 0.20, 1.0},
+    };
+    for (std::size_t n = 0; n < sound.size(); ++n) {
+        const double time = static_cast<double>(n) / sample_rate;
+        for (const Note& note : notes) {
+            if (time >= note.start) {
+                const double since = time - note.start;
+                const double value = note.level * std::sin(6.283185307179586 * note.hertz * since) * std::exp(-6.0 * since);
+                sound.left[n] += static_cast<float>(value * (1.0 - (note.side > 0.0 ? note.side : 0.0)));
+                sound.right[n] += static_cast<float>(value * (1.0 + (note.side < 0.0 ? note.side : 0.0)));
+            }
+        }
+    }
+    const auto at = [&](double time) { return static_cast<std::size_t>(time * sample_rate); };
+    if (seconds > 3.6) {
+        sound.left[at(3.0)] += 0.8f;
+        sound.right[at(3.2)] -= 0.8f;
+        std::uint32_t seed = 2026;
+        for (std::size_t n = at(3.4); n < at(3.5); ++n) {
+            seed = seed * 1664525u + 1013904223u;
+            sound.left[n] += (static_cast<float>(seed >> 8) / 8388608.0f - 1.0f) * 0.2f;
+            seed = seed * 1664525u + 1013904223u;
+            sound.right[n] += (static_cast<float>(seed >> 8) / 8388608.0f - 1.0f) * 0.2f;
+        }
+    }
+    return sound;
+}
+
+/// The processor's way with numbers too small for a float's normal form: as the plug-in sets it while it plays
+/// (`flushed`), or as a program finds it.
+struct Arithmetic {
+    unsigned int before;
+    explicit Arithmetic(bool flushed) : before(_mm_getcsr()) { _mm_setcsr(flushed ? (before | 0x8040u) : (before & ~0x8040u)); }
+    ~Arithmetic() { _mm_setcsr(before); }
+};
+
+/// From `frame` on: another patch, the bypass on or off, LEVEL at another step.
+struct Event {
+    std::size_t frame;
+    int place;                                      ///< the patch's place in the list; -1: the patch stays
+    int bypass = -1;                                ///< 1 on, 0 off; -1: as it is
+    int level = -1;                                 ///< LEVEL's step; -1: as it is (the reference does not move it)
+    int control = -1;                               ///< a control (0..7) moved to `position` ...
+    double position = 0.0;
+    std::vector<ud::Request> asks = {};             ///< ... and what the reference's pedal is asked for it, in that order
+    double expression = -1.0;                       ///< Expression moved there; -1: as it is
+};
+
+/// The reference: the pedal as the plug-in has it, played directly - from the patch at `place`, its effect on or
+/// off - and its sound times the gain of LEVEL at `level_step`, a float times a float. Every change at its sample, in
+/// the order the plug-in asks for them: patch, effect. A LEVEL that moves glides in the plug-in; that is not modelled
+/// here: at a level other than 0 dB the reference holds while neither LEVEL nor the bypass moves.
+Stereo Reference(double sample_rate, int place, const Stereo& in, const std::vector<Event>& events, bool flushed,
+                 bool effect_on = true, int level_step = kLevelZeroStep, const ud::Patch* table = nullptr,
+                 const std::vector<ud::Request>& at_power_up = {}) {
+    auto pedal = std::make_unique<host::PedalOnBoard<ud::PlainCount>>();
+    pedal->PowerUp(static_cast<float>(sample_rate), place, PluginBoard(), effect_on, table);
+    if (!at_power_up.empty()) {                     // what the controls do, asked for and given a quarter of a second
+        for (const ud::Request& request : at_power_up) {
+            pedal->Ask(request);
+        }
+        pedal->Rest(0.25f);
+    }
+    Stereo out;
+    out.Resize(in.size());
+    Arithmetic arithmetic(flushed);
+    std::size_t at = 0;
+    for (const Event& event : events) {
+        pedal->Play(in.left.data() + at, in.right.data() + at, out.left.data() + at, out.right.data() + at, event.frame - at);
+        at = event.frame;
+        if (event.place >= 0) {
+            pedal->Select(event.place);
+        }
+        if (event.bypass >= 0) {
+            pedal->SetEffect(event.bypass == 0);
+        }
+        for (const ud::Request& request : event.asks) {
+            pedal->Ask(request);
+        }
+    }
+    pedal->Play(in.left.data() + at, in.right.data() + at, out.left.data() + at, out.right.data() + at, in.size() - at);
+    const float gain = GainOfLevel(level_step);
+    if (gain != 1.0f) {
+        for (std::size_t n = 0; n < out.size(); ++n) {
+            out.left[n] *= gain;
+            out.right[n] *= gain;
+        }
+    }
+    return out;
+}
+
+/// The same through the plug-in, in blocks of the sizes given, one after the other and round again. A change
+/// arrives with the block that starts at its sample (a block is cut short for that), and - as a host does - the
+/// controller is told as well.
+Stereo Through(Instance& plugin, const Stereo& in, const std::vector<int>& block_sizes, const std::vector<Event>& events,
+               bool in_place = false, bool all_ok_wanted = true) {
+    Stereo out;
+    out.Resize(in.size());
+    std::size_t at = 0, event_at = 0, turn = 0;
+    bool all_ok = true;
+    while (at < in.size()) {
+        std::size_t count = static_cast<std::size_t>(block_sizes[turn++ % block_sizes.size()]);
+        count = count < in.size() - at ? count : in.size() - at;
+        Changes changes;
+        if (event_at < events.size() && events[event_at].frame == at) {
+            const Event& event = events[event_at];
+            if (event.place >= 0) {
+                changes.Set(event.place);
+                plugin.controller->lpVtbl->setParamNormalized(plugin.controller, kPatchParameter, NormalizedOf(event.place));
+            }
+            if (event.bypass >= 0) {
+                changes.Bypass(event.bypass != 0);
+                plugin.controller->lpVtbl->setParamNormalized(plugin.controller, kBypassParameter, event.bypass != 0 ? 1.0 : 0.0);
+            }
+            if (event.level >= 0) {
+                changes.Level(event.level);
+                plugin.controller->lpVtbl->setParamNormalized(plugin.controller, kLevelParameter, NormalizedOfLevel(event.level));
+            }
+            if (event.expression >= 0.0) {
+                changes.Add(kExpressionParameter, event.expression);
+                plugin.controller->lpVtbl->setParamNormalized(plugin.controller, kExpressionParameter, event.expression);
+            }
+            if (event.control >= 0) {
+                changes.Control(event.control, event.position);
+                plugin.controller->lpVtbl->setParamNormalized(plugin.controller, kFirstControlParameter + static_cast<Steinberg_Vst_ParamID>(event.control),
+                                                              event.position);
+            }
+            ++event_at;
+        }
+        if (event_at < events.size() && events[event_at].frame < at + count) {
+            count = events[event_at].frame - at;
+        }
+        const float* in_left = in.left.data() + at;
+        const float* in_right = in.right.data() + at;
+        if (in_place) {                             // the host gives one buffer for in and out
+            std::memcpy(out.left.data() + at, in_left, count * sizeof(float));
+            std::memcpy(out.right.data() + at, in_right, count * sizeof(float));
+            in_left = out.left.data() + at;
+            in_right = out.right.data() + at;
+        }
+        all_ok = plugin.Play(in_left, in_right, out.left.data() + at, out.right.data() + at, static_cast<int>(count), &changes) == Steinberg_kResultOk
+            && all_ok && changes.holds == 1;
+        at += count;
+    }
+    if (all_ok_wanted && !all_ok) {
+        Report(false, "process() did not return kResultOk for every block, or kept a hold on the block's parameter changes");
+    }
+    return out;
+}
+
+struct Difference {
+    std::size_t samples = 0;                        // that are not the same bits
+    double largest = 0.0;
+};
+
+Difference Compare(const Stereo& one, const Stereo& other) {
+    Difference difference;
+    const auto side = [&](const std::vector<float>& a, const std::vector<float>& b) {
+        for (std::size_t n = 0; n < a.size() && n < b.size(); ++n) {
+            if (std::memcmp(&a[n], &b[n], sizeof(float)) != 0) {
+                ++difference.samples;
+                const double by = std::fabs(static_cast<double>(a[n]) - static_cast<double>(b[n]));
+                difference.largest = by > difference.largest ? by : difference.largest;
+            }
+        }
+    };
+    side(one.left, other.left);
+    side(one.right, other.right);
+    if (one.size() != other.size()) {
+        difference.samples += 1;
+    }
+    return difference;
+}
+
+bool AllNumbers(const Stereo& sound) {
+    for (std::size_t n = 0; n < sound.size(); ++n) {
+        if (!std::isfinite(sound.left[n]) || !std::isfinite(sound.right[n])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+double Peak(const Stereo& sound) {
+    double peak = 0.0;
+    for (std::size_t n = 0; n < sound.size(); ++n) {
+        peak = std::fabs(sound.left[n]) > peak ? std::fabs(sound.left[n]) : peak;
+        peak = std::fabs(sound.right[n]) > peak ? std::fabs(sound.right[n]) : peak;
+    }
+    return peak;
+}
+
+std::vector<unsigned char> FileBytes(const std::string& path) {
+    std::vector<unsigned char> bytes;
+    std::FILE* file = std::fopen(path.c_str(), "rb");
+    if (file == nullptr) {
+        return bytes;
+    }
+    unsigned char chunk[65536];
+    std::size_t got = 0;
+    while ((got = std::fread(chunk, 1, sizeof(chunk), file)) > 0) {
+        bytes.insert(bytes.end(), chunk, chunk + got);
+    }
+    std::fclose(file);
+    return bytes;
+}
+
+/// Runs a program and waits for it; what it prints is thrown away. Returns its exit code, -1 when it did not start.
+int RunProgram(const std::string& command_line) {
+    SECURITY_ATTRIBUTES inherit = {sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    HANDLE nowhere = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr);
+    STARTUPINFOA start = {};
+    start.cb = sizeof(start);
+    start.dwFlags = STARTF_USESTDHANDLES;
+    start.hStdOutput = nowhere;
+    start.hStdError = nowhere;
+    PROCESS_INFORMATION process = {};
+    std::vector<char> line(command_line.begin(), command_line.end());
+    line.push_back('\0');
+    const BOOL started = CreateProcessA(nullptr, line.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &start, &process);
+    DWORD code = static_cast<DWORD>(-1);
+    if (started) {
+        WaitForSingleObject(process.hProcess, INFINITE);
+        GetExitCodeProcess(process.hProcess, &code);
+        CloseHandle(process.hProcess);
+        CloseHandle(process.hThread);
+    }
+    CloseHandle(nowhere);
+    return static_cast<int>(code);
+}
+
+// ---- checks: the factory, the interfaces, the parameter ------------------------------------------------------------------
+
+void CheckFactory(Module& module) {
+    Steinberg_IPluginFactory* factory = module.factory;
+    void* object = nullptr;
+    const bool has_third = factory->lpVtbl->queryInterface(factory, Steinberg_IPluginFactory3_iid, &object) == Steinberg_kResultOk && object != nullptr;
+    Steinberg_IPluginFactory3* third = static_cast<Steinberg_IPluginFactory3*>(object);
+    void* nothing = &object;
+    const bool refuses = factory->lpVtbl->queryInterface(factory, Steinberg_Vst_IComponent_iid, &nothing) == Steinberg_kNoInterface && nothing == nullptr;
+    Steinberg_PFactoryInfo about = {};
+    Steinberg_PClassInfo plain = {};
+    Steinberg_PClassInfo2 second = {};
+    Steinberg_PClassInfoW wide = {};
+    const bool told = factory->lpVtbl->getFactoryInfo(factory, &about) == Steinberg_kResultOk
+        && factory->lpVtbl->countClasses(factory) == 1
+        && factory->lpVtbl->getClassInfo(factory, 0, &plain) == Steinberg_kResultOk
+        && has_third && third->lpVtbl->getClassInfo2(third, 0, &second) == Steinberg_kResultOk
+        && third->lpVtbl->getClassInfoUnicode(third, 0, &wide) == Steinberg_kResultOk;
+    const bool one_only = factory->lpVtbl->getClassInfo(factory, 1, &plain) != Steinberg_kResultOk;
+    factory->lpVtbl->getClassInfo(factory, 0, &plain);
+    const bool right = told && SameId(plain.cid, kClassId) && SameId(second.cid, kClassId) && SameId(wide.cid, kClassId)
+        && std::strcmp(plain.category, "Audio Module Class") == 0 && std::strcmp(second.category, "Audio Module Class") == 0
+        && std::strcmp(plain.name, "Atavachron") == 0 && std::strcmp(second.name, "Atavachron") == 0
+        && Narrow(wide.name) == "Atavachron" && std::strcmp(second.subCategories, "Fx|Delay") == 0
+        && std::strcmp(second.sdkVersion, "VST 3.8.1") == 0 && Narrow(wide.sdkVersion) == "VST 3.8.1"
+        && plain.cardinality == Steinberg_PClassInfo_ClassCardinality_kManyInstances
+        && (about.flags & Steinberg_PFactoryInfo_FactoryFlags_kUnicode) != 0
+        && std::strcmp(about.vendor, "Arcane Harmonics") == 0 && std::strcmp(second.vendor, about.vendor) == 0
+        && Narrow(wide.vendor) == about.vendor && Narrow(wide.version) == second.version;
+    char wrong_class[16] = {1, 2, 3};
+    void* made = &object;
+    const bool no_other = factory->lpVtbl->createInstance(factory, wrong_class, Steinberg_Vst_IComponent_iid, &made) != Steinberg_kResultOk && made == nullptr;
+    Report(has_third && refuses && right && one_only && no_other,
+           "the factory: one class, \"%s\" by \"%s\", %s, version %s, %s; it makes nothing else", second.name, about.vendor,
+           second.subCategories, second.version, second.sdkVersion);
+    if (third != nullptr) {
+        third->lpVtbl->release(third);
+    }
+}
+
+void CheckInterfaces(Module& module, HostContext& host) {
+    Handler handler;
+    Instance plugin;
+    if (!plugin.Make(module, host, &handler)) {
+        Report(false, "the plug-in is made, initialized and is component, processor and controller");
+        return;
+    }
+    Steinberg_Vst_IComponent* component = plugin.component;
+    Steinberg_Vst_IAudioProcessor* processor = plugin.processor;
+    Steinberg_Vst_IEditController* controller = plugin.controller;
+
+    // One object behind all of them: asked for "the object itself", every interface gives the same pointer.
+    void* from_component = nullptr;
+    void* from_processor = nullptr;
+    void* from_controller = nullptr;
+    void* requirements = nullptr;
+    void* unknown_kind = &from_component;
+    component->lpVtbl->queryInterface(component, Steinberg_FUnknown_iid, &from_component);
+    processor->lpVtbl->queryInterface(processor, Steinberg_FUnknown_iid, &from_processor);
+    controller->lpVtbl->queryInterface(controller, Steinberg_FUnknown_iid, &from_controller);
+    const bool one_object = from_component != nullptr && from_component == from_processor && from_component == from_controller;
+    for (int n = 0; n < 3; ++n) {
+        component->lpVtbl->release(component);
+    }
+    const bool has_requirements = component->lpVtbl->queryInterface(component, Steinberg_Vst_IProcessContextRequirements_iid, &requirements) == Steinberg_kResultOk;
+    // What it asks of the block's context (0.6.0): the tempo, where in the song, whether the transport runs - for notes.
+    const bool needs_nothing = has_requirements
+        && static_cast<Steinberg_Vst_IProcessContextRequirements*>(requirements)->lpVtbl->getProcessContextRequirements(requirements)
+               == (Steinberg_Vst_IProcessContextRequirements_Flags_kNeedTempo | Steinberg_Vst_IProcessContextRequirements_Flags_kNeedProjectTimeMusic
+                   | Steinberg_Vst_IProcessContextRequirements_Flags_kNeedTransportState);
+    if (has_requirements) {
+        component->lpVtbl->release(component);
+    }
+    const bool refuses = component->lpVtbl->queryInterface(component, Steinberg_Vst_IConnectionPoint_iid, &unknown_kind) == Steinberg_kNoInterface
+        && unknown_kind == nullptr;
+    // A host that does not know they are one initializes the controller as well: that must do no harm.
+    const bool second_door = controller->lpVtbl->initialize(controller, host.AsUnknown()) != Steinberg_kResultOk;
+    Steinberg_TUID controller_class = {};
+    const bool no_second_class = component->lpVtbl->getControllerClassId(component, controller_class) != Steinberg_kResultOk;
+    Report(one_object && needs_nothing && refuses && second_door && no_second_class,
+           "one object is component, processor and controller; it asks nothing of the host's transport and knows no other interface");
+
+    Steinberg_Vst_BusInfo in_bus = {}, out_bus = {};
+    const bool buses = component->lpVtbl->getBusCount(component, Steinberg_Vst_MediaTypes_kAudio, Steinberg_Vst_BusDirections_kInput) == 1
+        && component->lpVtbl->getBusCount(component, Steinberg_Vst_MediaTypes_kAudio, Steinberg_Vst_BusDirections_kOutput) == 1
+        && component->lpVtbl->getBusCount(component, Steinberg_Vst_MediaTypes_kEvent, Steinberg_Vst_BusDirections_kInput) == 0
+        && component->lpVtbl->getBusCount(component, Steinberg_Vst_MediaTypes_kEvent, Steinberg_Vst_BusDirections_kOutput) == 0
+        && component->lpVtbl->getBusInfo(component, Steinberg_Vst_MediaTypes_kAudio, Steinberg_Vst_BusDirections_kInput, 0, &in_bus) == Steinberg_kResultOk
+        && component->lpVtbl->getBusInfo(component, Steinberg_Vst_MediaTypes_kAudio, Steinberg_Vst_BusDirections_kOutput, 0, &out_bus) == Steinberg_kResultOk
+        && component->lpVtbl->getBusInfo(component, Steinberg_Vst_MediaTypes_kAudio, Steinberg_Vst_BusDirections_kOutput, 1, &out_bus) != Steinberg_kResultOk
+        && in_bus.channelCount == 2 && out_bus.channelCount == 2 && in_bus.busType == Steinberg_Vst_BusTypes_kMain
+        && (in_bus.flags & Steinberg_Vst_BusInfo_BusFlags_kDefaultActive) != 0 && (out_bus.flags & Steinberg_Vst_BusInfo_BusFlags_kDefaultActive) != 0
+        && in_bus.direction == Steinberg_Vst_BusDirections_kInput && out_bus.direction == Steinberg_Vst_BusDirections_kOutput
+        && component->lpVtbl->activateBus(component, Steinberg_Vst_MediaTypes_kAudio, Steinberg_Vst_BusDirections_kInput, 0, 1) == Steinberg_kResultOk;
+    Steinberg_Vst_SpeakerArrangement stereo = Steinberg_Vst_SpeakerArr_kStereo, mono = Steinberg_Vst_SpeakerArr_kMono, given = 0;
+    const bool arrangements = processor->lpVtbl->setBusArrangements(processor, &stereo, 1, &stereo, 1) == Steinberg_kResultTrue
+        && processor->lpVtbl->setBusArrangements(processor, &mono, 1, &stereo, 1) != Steinberg_kResultTrue
+        && processor->lpVtbl->setBusArrangements(processor, &mono, 1, &mono, 1) != Steinberg_kResultTrue
+        && processor->lpVtbl->setBusArrangements(processor, &stereo, 0, &stereo, 1) != Steinberg_kResultTrue
+        && processor->lpVtbl->getBusArrangement(processor, Steinberg_Vst_BusDirections_kInput, 0, &given) == Steinberg_kResultOk
+        && given == Steinberg_Vst_SpeakerArr_kStereo;
+    Steinberg_Vst_ProcessSetup doubles = {Steinberg_Vst_ProcessModes_kRealtime, Steinberg_Vst_SymbolicSampleSizes_kSample64, 512, 48000.0};
+    const bool sizes = processor->lpVtbl->canProcessSampleSize(processor, Steinberg_Vst_SymbolicSampleSizes_kSample32) == Steinberg_kResultTrue
+        && processor->lpVtbl->canProcessSampleSize(processor, Steinberg_Vst_SymbolicSampleSizes_kSample64) != Steinberg_kResultTrue
+        && processor->lpVtbl->setupProcessing(processor, &doubles) != Steinberg_kResultOk;
+    const bool timing = processor->lpVtbl->getLatencySamples(processor) == 0
+        && processor->lpVtbl->getTailSamples(processor) == Steinberg_Vst_kInfiniteTail;
+    Report(buses && arrangements && sizes && timing,
+           "buses: \"%s\" and \"%s\", stereo and nothing else, 32-bit floats only; no latency, a tail without end",
+           Narrow(in_bus.name).c_str(), Narrow(out_bus.name).c_str());
+
+    // Twelve parameters; a new plug-in stands at the first patch, the bypass off and LEVEL at 0 dB.
+    Steinberg_Vst_ParameterInfo about = {};
+    bool eleven_parameters = controller->lpVtbl->getParameterCount(controller) == kParameters
+        && controller->lpVtbl->getParameterInfo(controller, kParameters, &about) != Steinberg_kResultOk
+        && controller->lpVtbl->getParameterInfo(controller, -1, &about) != Steinberg_kResultOk;
+    for (int index = 0; index < kParameters; ++index) {
+        eleven_parameters = eleven_parameters && controller->lpVtbl->getParameterInfo(controller, index, &about) == Steinberg_kResultOk;
+    }
+    const bool fresh = controller->lpVtbl->getParamNormalized(controller, kPatchParameter) == 0.0
+        && controller->lpVtbl->getParamNormalized(controller, kBypassParameter) == 0.0
+        && controller->lpVtbl->getParamNormalized(controller, kLevelParameter) == NormalizedOfLevel(kLevelZeroStep);
+
+    // The first: a step for every place of the list, every one with its text, and the text leads back to the step.
+    controller->lpVtbl->getParameterInfo(controller, 0, &about);
+    const bool described = about.id == kPatchParameter && Narrow(about.title) == "Patch" && about.stepCount == kPlaces - 1
+        && about.defaultNormalizedValue == 0.0
+        && about.flags == (Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate | Steinberg_Vst_ParameterInfo_ParameterFlags_kIsList);
+    int steps_right = 0, texts_right = 0, texts_back = 0;
+    for (int place = 0; place < kPlaces; ++place) {
+        const double value = NormalizedOf(place);
+        const double in_the_middle = (place + 0.5) / kPlaces;
+        steps_right += controller->lpVtbl->normalizedParamToPlain(controller, kPatchParameter, value) == place
+            && controller->lpVtbl->normalizedParamToPlain(controller, kPatchParameter, in_the_middle) == place
+            && controller->lpVtbl->plainParamToNormalized(controller, kPatchParameter, place) == value ? 1 : 0;
+        Steinberg_Vst_String128 text = {};
+        controller->lpVtbl->getParamStringByValue(controller, kPatchParameter, value, text);
+        texts_right += Narrow(text) == LabelOf(place) ? 1 : 0;
+        double back = -1.0;
+        std::vector<char16_t> label = Wide(LabelOf(place));
+        texts_back += controller->lpVtbl->getParamValueByString(controller, kPatchParameter, label.data(), &back) == Steinberg_kResultOk && back == value ? 1 : 0;
+    }
+    double short_form = -1.0, no_such = -1.0;
+    // Typed: "45" is the 45th patch of the list; the original's numbers are read too - "533", and "011d", a name of the
+    // plug-in 0.2.0 (the patch's "second kind"), is the patch 011 now.
+    std::vector<char16_t> typed = Wide(" 533"), typed_kind = Wide("011D"), nonsense = Wide("777"), counted = Wide("45"), beyond = Wide("91");
+    const bool typed_right = controller->lpVtbl->getParamValueByString(controller, kPatchParameter, typed.data(), &short_form) == Steinberg_kResultOk
+        && short_form == NormalizedOf(PlaceOfName("533"))
+        && controller->lpVtbl->getParamValueByString(controller, kPatchParameter, counted.data(), &short_form) == Steinberg_kResultOk
+        && short_form == NormalizedOf(44)
+        && controller->lpVtbl->getParamValueByString(controller, kPatchParameter, beyond.data(), &no_such) != Steinberg_kResultOk
+        && controller->lpVtbl->getParamValueByString(controller, kPatchParameter, typed_kind.data(), &short_form) == Steinberg_kResultOk
+        && short_form == NormalizedOf(PlaceOfName("011"))
+        && controller->lpVtbl->getParamValueByString(controller, kPatchParameter, nonsense.data(), &no_such) != Steinberg_kResultOk;
+    int legacy_count = 0;
+    bool legacy_ok = true;
+    for (int place = 0; place < kFactoryPlaces; ++place) {
+        Steinberg_Vst_String128 text = {};
+        controller->lpVtbl->getParamStringByValue(controller, kPatchParameter, NormalizedOf(place), text);
+        const auto title = Narrow(text);
+        if (title.find(" Legacy ") != std::string::npos) ++legacy_count;
+        legacy_ok = legacy_ok && title == LabelOf(place) && title.find("Holdsworth") == std::string::npos;
+        std::string before = std::to_string(place + 1) + " " + ud::kFactoryPatchNames[ud::kPedalPatches.factory[place]].name;
+        auto original = Wide(before);
+        double restored = -1;
+        legacy_ok = legacy_ok && controller->lpVtbl->getParamValueByString(controller, kPatchParameter, original.data(), &restored)
+            == Steinberg_kResultOk && restored == NormalizedOf(place);
+    }
+    Report(legacy_count == 27 && legacy_ok, "Names: %d Legacy names, 90 original program labels still resolve", legacy_count);
+    const bool moves = controller->lpVtbl->setParamNormalized(controller, kPatchParameter, 0.5) == Steinberg_kResultOk
+        && controller->lpVtbl->getParamNormalized(controller, kPatchParameter) == NormalizedOf(kPlaces / 2)
+        && controller->lpVtbl->setParamNormalized(controller, kPatchParameter, 1.0) == Steinberg_kResultOk
+        && controller->lpVtbl->getParamNormalized(controller, kPatchParameter) == 1.0
+        && controller->lpVtbl->setParamNormalized(controller, kExpressionParameter + 1, 0.5) != Steinberg_kResultOk;
+    Report(eleven_parameters && fresh && described && steps_right == kPlaces && texts_right == kPlaces && texts_back == kPlaces && typed_right && moves,
+           "twelve parameters, a new plug-in at the first patch, the bypass off, LEVEL at 0 dB. The first, \"%s\": %d steps, a list, can be automated; %d of %d steps keep their place, %d have their text, %d texts lead back",
+           Narrow(about.title).c_str(), about.stepCount + 1, steps_right, kPlaces, texts_right, texts_back);
+
+    // The second: the host's bypass, as VST3 has it - one of its kind, a switch, "Off" and "On".
+    Steinberg_Vst_ParameterInfo bypass = {};
+    controller->lpVtbl->getParameterInfo(controller, 1, &bypass);
+    const bool bypass_described = bypass.id == kBypassParameter && Narrow(bypass.title) == "Bypass" && bypass.stepCount == 1
+        && bypass.defaultNormalizedValue == 0.0 && bypass.unitId == Steinberg_Vst_kRootUnitId
+        && bypass.flags == (Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate | Steinberg_Vst_ParameterInfo_ParameterFlags_kIsBypass);
+    const auto text_of = [&](double value) {
+        Steinberg_Vst_String128 text = {};
+        controller->lpVtbl->getParamStringByValue(controller, kBypassParameter, value, text);
+        return Narrow(text);
+    };
+    const auto value_of = [&](const char* text, double& value) {
+        std::vector<char16_t> wide = Wide(text);
+        return controller->lpVtbl->getParamValueByString(controller, kBypassParameter, wide.data(), &value) == Steinberg_kResultOk;
+    };
+    double on = -1.0, off = -1.0, one = -1.0, nought = -1.0, nothing = -1.0;
+    const bool bypass_texts = text_of(0.0) == "Off" && text_of(0.49) == "Off" && text_of(0.5) == "On" && text_of(1.0) == "On"
+        && value_of("On", on) && on == 1.0 && value_of(" OFF ", off) && off == 0.0 && value_of("1", one) && one == 1.0
+        && value_of("0", nought) && nought == 0.0 && !value_of("maybe", nothing) && !value_of("on air", nothing) && !value_of("", nothing);
+    const bool bypass_steps = controller->lpVtbl->normalizedParamToPlain(controller, kBypassParameter, 0.49) == 0.0
+        && controller->lpVtbl->normalizedParamToPlain(controller, kBypassParameter, 0.5) == 1.0
+        && controller->lpVtbl->plainParamToNormalized(controller, kBypassParameter, 1.0) == 1.0
+        && controller->lpVtbl->plainParamToNormalized(controller, kBypassParameter, 0.0) == 0.0;
+    const bool bypass_moves = controller->lpVtbl->setParamNormalized(controller, kBypassParameter, 1.0) == Steinberg_kResultOk
+        && controller->lpVtbl->getParamNormalized(controller, kBypassParameter) == 1.0
+        && controller->lpVtbl->setParamNormalized(controller, kBypassParameter, 0.2) == Steinberg_kResultOk
+        && controller->lpVtbl->getParamNormalized(controller, kBypassParameter) == 0.0;
+    Report(bypass_described && bypass_texts && bypass_steps && bypass_moves,
+           "the second parameter, \"%s\": the host's bypass (kIsBypass), a switch that can be automated; \"Off\" and \"On\", and back from the text",
+           Narrow(bypass.title).c_str());
+
+    // The third: LEVEL - 53 steps of 0.5 dB from -20 to +6, 0 dB for a new plug-in; in decibels, with texts such as
+    // "-3.5 dB", and back from what one types: a number of decibels goes to the nearest step within the range.
+    Steinberg_Vst_ParameterInfo level = {};
+    controller->lpVtbl->getParameterInfo(controller, 2, &level);
+    const bool level_described = level.id == kLevelParameter && Narrow(level.title) == "Level" && Narrow(level.shortTitle) == "Level"
+        && Narrow(level.units) == "dB" && level.stepCount == kLevelSteps - 1 && level.unitId == Steinberg_Vst_kRootUnitId
+        && level.defaultNormalizedValue == NormalizedOfLevel(kLevelZeroStep)
+        && level.flags == Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate;
+    int level_steps_right = 0, level_texts_right = 0, level_texts_back = 0;
+    for (int step = 0; step < kLevelSteps; ++step) {
+        const double value = NormalizedOfLevel(step);
+        const double in_the_middle = (step + 0.5) / kLevelSteps;
+        level_steps_right += controller->lpVtbl->normalizedParamToPlain(controller, kLevelParameter, value) == DbOfLevel(step)
+            && controller->lpVtbl->normalizedParamToPlain(controller, kLevelParameter, in_the_middle) == DbOfLevel(step)
+            && controller->lpVtbl->plainParamToNormalized(controller, kLevelParameter, DbOfLevel(step)) == value ? 1 : 0;
+        Steinberg_Vst_String128 text = {};
+        controller->lpVtbl->getParamStringByValue(controller, kLevelParameter, value, text);
+        level_texts_right += Narrow(text) == LevelText(step) ? 1 : 0;
+        double back = -1.0;
+        level_texts_back += controller->lpVtbl->getParamValueByString(controller, kLevelParameter, text, &back) == Steinberg_kResultOk && back == value ? 1 : 0;
+    }
+    const auto level_text_of = [&](double value) {
+        Steinberg_Vst_String128 text = {};
+        controller->lpVtbl->getParamStringByValue(controller, kLevelParameter, value, text);
+        return Narrow(text);
+    };
+    const auto level_step_of = [&](const char* text) {          // -1: not taken
+        std::vector<char16_t> wide = Wide(text);
+        double value = -1.0;
+        if (controller->lpVtbl->getParamValueByString(controller, kLevelParameter, wide.data(), &value) != Steinberg_kResultOk) {
+            return -1;
+        }
+        return static_cast<int>(value * (kLevelSteps - 1) + 0.5);
+    };
+    const bool level_texts = level_text_of(0.0) == "-20.0 dB" && level_text_of(NormalizedOfLevel(kLevelZeroStep)) == "0.0 dB"
+        && level_text_of(1.0) == "+6.0 dB" && level_text_of(NormalizedOfLevel(33)) == "-3.5 dB"
+        && level_step_of("-3.5") == 33 && level_step_of(" -3.5 dB ") == 33 && level_step_of("+2 dB") == 44 && level_step_of("6dB") == 52
+        && level_step_of("0") == kLevelZeroStep && level_step_of("-3.7") == 33 && level_step_of("100") == 52 && level_step_of("-40 dB") == 0
+        && level_step_of("loud") < 0 && level_step_of("") < 0 && level_step_of("dB") < 0 && level_step_of("3 dB more") < 0
+        && level_step_of("--3") < 0;
+    const bool level_plain = controller->lpVtbl->plainParamToNormalized(controller, kLevelParameter, -3.7) == NormalizedOfLevel(33)
+        && controller->lpVtbl->plainParamToNormalized(controller, kLevelParameter, 20.0) == 1.0
+        && controller->lpVtbl->plainParamToNormalized(controller, kLevelParameter, -99.0) == 0.0;
+    const bool level_moves = controller->lpVtbl->setParamNormalized(controller, kLevelParameter, 1.0) == Steinberg_kResultOk
+        && controller->lpVtbl->getParamNormalized(controller, kLevelParameter) == 1.0
+        && controller->lpVtbl->setParamNormalized(controller, kLevelParameter, 0.3) == Steinberg_kResultOk
+        && controller->lpVtbl->getParamNormalized(controller, kLevelParameter) == NormalizedOfLevel(15)
+        && controller->lpVtbl->setParamNormalized(controller, kLevelParameter, 0.0) == Steinberg_kResultOk
+        && controller->lpVtbl->getParamNormalized(controller, kLevelParameter) == 0.0;
+    Report(level_described && level_steps_right == kLevelSteps && level_texts_right == kLevelSteps && level_texts_back == kLevelSteps
+               && level_texts && level_plain && level_moves,
+           "the third parameter, \"%s\" in %s: %d steps from %s to %s, %s for a new plug-in, can be automated; %d of %d steps keep their decibels, %d have their text, %d texts lead back; a number typed goes to the nearest step within the range",
+           Narrow(level.title).c_str(), Narrow(level.units).c_str(), level.stepCount + 1, level_text_of(0.0).c_str(), level_text_of(1.0).c_str(),
+           level_text_of(level.defaultNormalizedValue).c_str(), level_steps_right, kLevelSteps, level_texts_right, level_texts_back);
+
+    // The eight controls: "Control 1" .. "Control 8", 0..1 without steps, can be automated, at 0 for a new plug-in.
+    // Assigned to nothing, a control's text is how far along it stands; a text with "%" or a number leads back.
+    bool controls_described = true;
+    int controls_texts = 0;
+    for (int control = 0; control < kControls; ++control) {
+        Steinberg_Vst_ParameterInfo info = {};
+        controller->lpVtbl->getParameterInfo(controller, 3 + control, &info);
+        controls_described = controls_described && info.id == kFirstControlParameter + static_cast<Steinberg_Vst_ParamID>(control)
+            && Narrow(info.title) == "Control " + std::to_string(control + 1) && info.stepCount == 0 && info.defaultNormalizedValue == 0.0
+            && info.flags == Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate
+            && controller->lpVtbl->getParamNormalized(controller, info.id) == 0.0;
+        Steinberg_Vst_String128 text = {};
+        controller->lpVtbl->getParamStringByValue(controller, info.id, 0.63, text);
+        double back = -1.0, plain_number = -1.0, nothing = -1.0;
+        const std::vector<char16_t> half = Wide("50"), words = Wide("half way");
+        controls_texts += Narrow(text) == "63.0%"
+            && controller->lpVtbl->getParamValueByString(controller, info.id, text, &back) == Steinberg_kResultOk && std::fabs(back - 0.63) < 1e-6
+            && controller->lpVtbl->getParamValueByString(controller, info.id, const_cast<char16_t*>(half.data()), &plain_number) == Steinberg_kResultOk
+            && plain_number == 0.5
+            && controller->lpVtbl->getParamValueByString(controller, info.id, const_cast<char16_t*>(words.data()), &nothing) != Steinberg_kResultOk
+            && controller->lpVtbl->normalizedParamToPlain(controller, info.id, 0.25) == 0.25
+            && controller->lpVtbl->plainParamToNormalized(controller, info.id, 0.25) == 0.25 ? 1 : 0;
+    }
+    const bool controls_move = controller->lpVtbl->setParamNormalized(controller, kFirstControlParameter + 2, 0.25) == Steinberg_kResultOk
+        && controller->lpVtbl->getParamNormalized(controller, kFirstControlParameter + 2) == 0.25
+        && controller->lpVtbl->setParamNormalized(controller, kFirstControlParameter + 2, 0.0) == Steinberg_kResultOk;
+    Report(controls_described && controls_texts == kControls && controls_move,
+           "the other eight, \"Control 1\" .. \"Control 8\": 0..1 without steps, can be automated, 0 for a new plug-in; assigned to nothing, each writes where it stands (\"63.0%%\") and reads that back, or a number; it moves when the host moves it");
+
+    void* other_view = controller->lpVtbl->createView(controller, "something else");
+    Report(other_view == nullptr && plugin.Free() == 0 && handler.holds == 1, "let go of, the plug-in is gone and holds nothing of the host's");
+}
+
+// ---- checks: the sound ------------------------------------------------------------------------------------------------------
+
+struct Paths {
+    std::string folder;
+    std::string ud_host;
+    std::string bank;                               // the user's patches, the check's own file
+};
+
+/// A few patches of different make, each through the plug-in in blocks of 512 and directly.
+void CheckSound(Module& module, HostContext& host, const Paths& paths) {
+    // The recording goes through a WAV file, so that ud_host gets exactly the samples the plug-in gets.
+    const double seconds = 7.0;
+    Stereo made = TestSound(48000.0, 4.0);
+    wav::Sound file;
+    file.left = made.left;
+    file.right = made.right;
+    const std::string in_path = paths.folder + "\\check_in.wav";
+    std::string error;
+    wav::Sound read;
+    if (!wav::Write(in_path, file) || !wav::Read(in_path, read, error)) {
+        Report(false, "cannot write and read %s", in_path.c_str());
+        return;
+    }
+    Stereo in;
+    in.left = read.left;
+    in.right = read.right;
+    in.Resize(static_cast<std::size_t>(seconds * 48000.0));
+
+    // Dry sound below full level (011), none (222), at full level with a tap nearer than an analogue path could play
+    // (313), and patches of every make.
+    const char* patches[] = {"011", "222", "231", "313", "431", "533", "611", "923"};
+    int same_bits = 0, same_as_unflushed = 0, same_files = 0, files_compared = 0, count = 0;
+    std::size_t differing = 0, differing_unflushed = 0;
+    double loudest = 0.0, largest_unflushed = 0.0;
+    std::string where_unflushed;
+    bool all_numbers = true;
+    for (const char* patch : patches) {
+        ++count;
+        const int place = PlaceOfName(patch);
+        Instance plugin;
+        if (!plugin.Make(module, host, nullptr) || !plugin.Recall(place) || !plugin.Start(48000.0)) {
+            Report(false, "patch %s: the plug-in starts", patch);
+            continue;
+        }
+        const Stereo out = Through(plugin, in, {512}, {});
+        plugin.Stop();
+        plugin.Free();
+        const Difference to_flushed = Compare(out, Reference(48000.0, place, in, {}, true));
+        const Difference to_plain = Compare(out, Reference(48000.0, place, in, {}, false));
+        same_bits += to_flushed.samples == 0 ? 1 : 0;
+        same_as_unflushed += to_plain.samples == 0 ? 1 : 0;
+        differing += to_flushed.samples;
+        differing_unflushed += to_plain.samples;
+        largest_unflushed = to_plain.largest > largest_unflushed ? to_plain.largest : largest_unflushed;
+        if (to_plain.samples != 0) {
+            where_unflushed += std::string(where_unflushed.empty() ? "" : ", ") + patch;
+        }
+        all_numbers = all_numbers && AllNumbers(out);
+        loudest = Peak(out) > loudest ? Peak(out) : loudest;
+
+        wav::Sound written;
+        written.left = out.left;
+        written.right = out.right;
+        const std::string plugin_path = paths.folder + "\\plugin_" + patch + ".wav";
+        wav::Write(plugin_path, written);
+        if (!paths.ud_host.empty()) {
+            const std::string host_path = paths.folder + "\\ud_host_" + patch + ".wav";
+            const std::string command = "\"" + paths.ud_host + "\" render " + patch + " --board none --in \"" + in_path + "\" --out \"" + host_path + "\" --seconds 7";
+            const int code = RunProgram(command);
+            const std::vector<unsigned char> mine = FileBytes(plugin_path), theirs = FileBytes(host_path);
+            ++files_compared;
+            same_files += code == 0 && !mine.empty() && mine == theirs ? 1 : 0;
+        }
+    }
+    Report(same_bits == count && all_numbers,
+           "%d patches, %.0f s each in blocks of 512: the plug-in gives the bits of the pedal played directly in %d (%zu samples differ)",
+           count, seconds, same_bits, differing);
+    // The plug-in takes numbers below a float's normal form for zero (see its process()); a program does not, and
+    // neither does the firmware. Where such numbers come up at all, the two ways part - by less than 1.2e-38 a step.
+    Note("played directly WITHOUT taking the smallest numbers for zero - as ud_host and the firmware compute - the bits are the same in %d of %d patches%s%s%s",
+         same_as_unflushed, count, where_unflushed.empty() ? "" : "; in ", where_unflushed.c_str(),
+         where_unflushed.empty() ? "" : (": " + std::to_string(differing_unflushed) + " samples differ, by " + [&] {
+             char text[32];
+             std::snprintf(text, sizeof(text), "%.1e", largest_unflushed);
+             return std::string(text);
+         }() + " of full scale at most").c_str());
+    Note("highest level out: %.2f of full scale (the dry sound and the wet one add up)", loudest);
+    if (!paths.ud_host.empty()) {
+        Report(same_files == files_compared, "the WAV files written from the plug-in are byte for byte those of \"ud_host render <patch> --board none\": %d of %d",
+               same_files, files_compared);
+    } else {
+        Note("no --ud-host given: not compared with the files of ud_host render");
+    }
+}
+
+/// What a host may do with its blocks: any size, also odd ones, also one buffer for in and out.
+void CheckBlocks(Module& module, HostContext& host) {
+    Stereo in = TestSound(48000.0, 4.0);
+    in.Resize(5 * 48000);
+    const int place = PlaceOfName("611");
+    const Stereo reference = Reference(48000.0, place, in, {}, true);
+    struct Way {
+        const char* name;
+        std::vector<int> sizes;
+        bool in_place;
+    };
+    const Way ways[] = {
+        {"blocks of 1", {1}, false},
+        {"blocks of 64", {64}, false},
+        {"odd blocks (1, 2, 3, 5, 7, 11, 64, 127, 255, 1, 1, 513, 1024, 31 ...)", {1, 2, 3, 5, 7, 11, 64, 127, 255, 1, 1, 513, 1024, 31}, false},
+        {"blocks of 4096, more than announced", {4096}, false},
+        {"one buffer for in and out, blocks of 480", {480}, true},
+    };
+    int same = 0, count = 0;
+    std::string differing;
+    for (const Way& way : ways) {
+        ++count;
+        Instance plugin;
+        if (!plugin.Make(module, host, nullptr) || !plugin.Recall(place) || !plugin.Start(48000.0)) {
+            continue;
+        }
+        const Difference difference = Compare(Through(plugin, in, way.sizes, {}, way.in_place), reference);
+        plugin.Stop();
+        plugin.Free();
+        same += difference.samples == 0 ? 1 : 0;
+        if (difference.samples != 0) {
+            differing += std::string(differing.empty() ? "" : "; ") + way.name + ": " + std::to_string(difference.samples) + " samples";
+        }
+    }
+    Report(same == count, "patch 611 in blocks of 1, of 64, of odd sizes, larger than announced, and in place: the same bits in %d of %d ways%s%s",
+           same, count, differing.empty() ? "" : " - ", differing.c_str());
+}
+
+/// A change of patch while the sound runs, by the parameter: at the very sample, the same as a pedal asked then.
+void CheckChange(Module& module, HostContext& host) {
+    Stereo in = TestSound(48000.0, 4.0);
+    in.Resize(6 * 48000);
+    const int first = PlaceOfName("011");
+    const std::vector<Event> events = {
+        {48000, PlaceOfName("533")}, {120000, PlaceOfName("222")}, {200001, PlaceOfName("611")},
+    };
+    Instance plugin;
+    if (!plugin.Make(module, host, nullptr) || !plugin.Recall(first) || !plugin.Start(48000.0)) {
+        Report(false, "a change of patch: the plug-in starts");
+        return;
+    }
+    const Stereo out = Through(plugin, in, {512}, events);
+    const std::vector<unsigned char> state = plugin.State();
+    const bool kept = StateSays(state, 611, false, 0) && TakeNumber(state.data() + 12) == 0 && EditedIn(state) == 0;
+    const bool shown = plugin.controller->lpVtbl->getParamNormalized(plugin.controller, kPatchParameter) == NormalizedOf(events.back().place);
+    plugin.Stop();
+    plugin.Free();
+    const Difference difference = Compare(out, Reference(48000.0, first, in, events, true));
+    Report(difference.samples == 0 && kept && shown && AllNumbers(out),
+           "the patch changed three times while playing (011 > 533 > 222 > 611, once at an odd sample): the bits of a pedal asked at the same samples (%zu differ); the state names 611",
+           difference.samples);
+}
+
+/// What a project keeps and gives back.
+void CheckState(Module& module, HostContext& host) {
+    Instance first, second;
+    if (!first.Make(module, host, nullptr) || !second.Make(module, host, nullptr)) {
+        Report(false, "the state: two plug-ins are made");
+        return;
+    }
+    const int place = PlaceOfName("221");
+    Changes changes;
+    changes.Set(place);
+    changes.Bypass(true);
+    changes.Level(33);                              // -3.5 dB
+    // Parameters handed over without sound (a host does that while it stands still) ...
+    const bool flushed = first.Play(nullptr, nullptr, nullptr, nullptr, 0, &changes) == Steinberg_kResultOk;
+    Stream kept;
+    const bool written = first.component->lpVtbl->getState(first.component, kept.AsStream()) == Steinberg_kResultOk;
+    // The fourth version: the third's twenty-four bytes (LEVEL: -35 tenths of a decibel), eight controls assigned to
+    // nothing, no patch edited.
+    const bool as_described = kept.bytes == StateBytes(221, true, -35);
+    // ... and the other plug-in takes them.
+    kept.at = 0;
+    const bool taken = second.component->lpVtbl->setState(second.component, kept.AsStream()) == Steinberg_kResultOk;
+    kept.at = 0;
+    const bool shown = second.controller->lpVtbl->setComponentState(second.controller, kept.AsStream()) == Steinberg_kResultOk
+        && second.controller->lpVtbl->getParamNormalized(second.controller, kPatchParameter) == NormalizedOf(place)
+        && second.controller->lpVtbl->getParamNormalized(second.controller, kBypassParameter) == 1.0
+        && second.controller->lpVtbl->getParamNormalized(second.controller, kLevelParameter) == NormalizedOfLevel(33);
+    const bool same_back = second.State() == kept.bytes;
+
+    // What is not a state leaves everything as it is.
+    Stream wrong, cut, unknown_patch, short_second, short_third, unknown_fourth;
+    wrong.bytes = {'N', 'O', 'P', 'E', 1, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0};
+    cut.bytes = {'U', 'D', 'M', 'T', 1, 0, 0};
+    unknown_patch.bytes = {'U', 'D', 'M', 'T', 1, 0, 0, 0, 77, 0, 0, 0, 0, 0, 0, 0};
+    short_second.bytes = {'U', 'D', 'M', 'T', 2, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0};                 // the second version without its bypass
+    short_third.bytes = {'U', 'D', 'M', 'T', 3, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0};      // the third without LEVEL
+    unknown_fourth.bytes = StateBytes(77, false, 0);
+    const bool refused = second.component->lpVtbl->setState(second.component, wrong.AsStream()) != Steinberg_kResultOk
+        && second.component->lpVtbl->setState(second.component, cut.AsStream()) != Steinberg_kResultOk
+        && second.component->lpVtbl->setState(second.component, unknown_patch.AsStream()) != Steinberg_kResultOk
+        && second.component->lpVtbl->setState(second.component, short_second.AsStream()) != Steinberg_kResultOk
+        && second.component->lpVtbl->setState(second.component, short_third.AsStream()) != Steinberg_kResultOk
+        && second.component->lpVtbl->setState(second.component, unknown_fourth.AsStream()) != Steinberg_kResultOk
+        && second.component->lpVtbl->setState(second.component, nullptr) != Steinberg_kResultOk
+        && second.State() == kept.bytes;
+
+    // Taken in - and what the plug-in then keeps of it itself.
+    const auto read_as = [&](Stream& stream) {
+        stream.at = 0;
+        const bool read = second.component->lpVtbl->setState(second.component, stream.AsStream()) == Steinberg_kResultOk;
+        return read ? second.State() : std::vector<unsigned char>();
+    };
+    // The first version's sixteen bytes - what the plug-in 0.1.0 kept in a project: the patch; no bypass, 0 dB.
+    Stream first_version;
+    first_version.bytes = {'U', 'D', 'M', 'T', 1, 0, 0, 0, 0xAF, 1, 0, 0, 0, 0, 0, 0};                         // 0x1AF is 431
+    const bool first_read = read_as(first_version) == StateBytes(431, false, 0);
+    first_version.at = 0;
+    const bool first_shown = second.controller->lpVtbl->setComponentState(second.controller, first_version.AsStream()) == Steinberg_kResultOk
+        && second.controller->lpVtbl->getParamNormalized(second.controller, kBypassParameter) == 0.0
+        && second.controller->lpVtbl->getParamNormalized(second.controller, kPatchParameter) == NormalizedOf(PlaceOfName("431"))
+        && second.controller->lpVtbl->getParamNormalized(second.controller, kLevelParameter) == NormalizedOfLevel(kLevelZeroStep);
+    // The second version's twenty - 0.2.0's: with the bypass, and the patch's "second kind", which is the patch now.
+    Stream second_version;
+    second_version.bytes = {'U', 'D', 'M', 'T', 2, 0, 0, 0, 0x65, 2, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};             // 613, second kind, bypass on
+    const bool second_read = read_as(second_version) == StateBytes(613, true, 0);
+    // The third version's twenty-four - 0.3.0's: with LEVEL.
+    Stream third_version;
+    third_version.bytes = {'U', 'D', 'M', 'T', 3, 0, 0, 0, 0x2D, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x9C, 0xFF, 0xFF, 0xFF};    // 813, -10 dB
+    const bool third_read = read_as(third_version) == StateBytes(813, false, -100);
+    // A fourth whose tail makes no sense (151 million controls) or is cut short: its first twenty-four bytes count, none
+    // of the rest.
+    Stream nonsense, cut_tail;
+    nonsense.bytes = third_version.bytes;
+    nonsense.bytes[4] = 4;
+    nonsense.bytes.insert(nonsense.bytes.end(), {9, 9, 9, 9});
+    std::vector<ControlBytes> one_control(8);
+    one_control[2] = {0.5f, ud::ControlTarget::Speed, 4, 1.0f, 3.0f};
+    cut_tail.bytes = StateBytes(813, false, -100, one_control, {{11, ud::kPedalPatches.patch[PlaceOfName("011")]}});
+    cut_tail.bytes.resize(cut_tail.bytes.size() - 20);     // into the record of the edited patch
+    const bool tails_dropped = read_as(nonsense) == StateBytes(813, false, -100) && read_as(cut_tail) == StateBytes(813, false, -100);
+    // A later version's: nine controls, records of 380 bytes. What this version knows of them counts - eight controls,
+    // 376 bytes of a record.
+    ud::Patch edited = ud::kPedalPatches.patch[PlaceOfName("011")];
+    edited.band[0].time_ms = 100.0f;
+    edited.band[5].feedback = 6.0f;
+    std::vector<ControlBytes> nine(9);
+    nine[0] = {0.25f, ud::ControlTarget::Feedback, 6, 0.0f, 10.0f};
+    nine[8] = {0.75f, ud::ControlTarget::Level, 2, 0.0f, 10.0f};
+    Stream later;
+    later.bytes = StateBytes(11, false, 0, nine, {{11, edited}}, 7, 410);
+    const std::vector<ControlBytes> eight(nine.begin(), nine.begin() + 8);
+    const bool later_read = read_as(later) == StateBytes(11, false, 0, eight, {{11, edited}});
+    // A damaged file: every value comes in within its range, a patch the list does not have (77) is passed over.
+    const float nothing = std::nanf("");
+    std::vector<ControlBytes> wild_controls(8), tame_controls(8);
+    wild_controls[0] = {7.0f, ud::ControlTarget::Feedback, 6, -5.0f, 30.0f};
+    tame_controls[0] = {1.0f, ud::ControlTarget::Feedback, 6, 0.0f, 10.0f};
+    wild_controls[1] = {0.5f, static_cast<ud::ControlTarget>(99), 0, nothing, nothing};
+    tame_controls[1] = {0.5f, ud::ControlTarget::Off, 1, 0.0f, 10.0f};
+    wild_controls[2] = {nothing, ud::ControlTarget::Pan, 12, -20.0f, 20.0f};
+    tame_controls[2] = {0.0f, ud::ControlTarget::Pan, 8, -10.0f, 10.0f};
+    ud::Patch wild = ud::kPedalPatches.patch[PlaceOfName("011")];
+    ud::Patch tame = wild;
+    wild.band[2].feedback = 25.0f;
+    tame.band[2].feedback = 10.0f;
+    wild.band[3].pan = -30.0f;
+    tame.band[3].pan = -10.0f;
+    wild.band[0].level = nothing;
+    tame.band[0].level = 10.0f;
+    wild.band[5].connect = 20;
+    tame.band[5].connect = 8;
+    wild.band[4].wave = static_cast<ud::Wave>(7);
+    tame.band[4].wave = ud::Wave::Sine;
+    wild.effect_level = 11.0f;
+    tame.effect_level = 10.0f;
+    wild.level_db = 12.0f;
+    tame.level_db = 6.0f;
+    Stream damaged;
+    damaged.bytes = StateBytes(11, false, 0, wild_controls, {{11, wild}, {77, wild}});
+    const bool tamed = read_as(damaged) == StateBytes(11, false, 0, tame_controls, {{11, tame}});
+    // LEVEL between two steps, or beyond the range: the nearest step within it.
+    Stream between, beyond;
+    between.bytes = {'U', 'D', 'M', 'T', 3, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xDF, 0xFF, 0xFF, 0xFF};      // -3.3 dB
+    beyond.bytes = {'U', 'D', 'M', 'T', 3, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 200, 0, 0, 0};                  // +20 dB
+    const bool level_in_range = read_as(between) == StateBytes(11, false, -35) && read_as(beyond) == StateBytes(11, false, 60);
+    const bool no_holds = kept.holds == 1 && wrong.holds == 1 && changes.holds == 1 && first_version.holds == 1 && later.holds == 1
+        && between.holds == 1 && nonsense.holds == 1 && damaged.holds == 1;
+    first.Free();
+    second.Free();
+    Report(flushed && written && as_described && taken && shown && same_back && refused && first_read && first_shown && second_read
+               && third_read && tails_dropped && later_read && tamed && level_in_range && no_holds,
+           "the state, version 6: the twenty-four bytes (patch 221, bypass on, LEVEL -3.5 dB), eight controls, the edited patches - none; given to another plug-in they come back the same. Read as well: the first version's sixteen bytes, the second's twenty, the third's twenty-four; of a fourth whose tail is nonsense or cut short its first twenty-four; of a later one with nine controls and longer records what this one knows; of a damaged one every value within its range and the patches the list has; LEVEL off its steps to the nearest within the range; what is not a state changes nothing");
+}
+
+/// Patches edited and controls set, as a project brings them: the sound is that of the pedal given the same patches
+/// and asked the same at the same samples - the edited patch, not the factory's.
+void CheckEdits(Module& module, HostContext& host) {
+    Stereo in = TestSound(48000.0, 4.0);
+    in.Resize(5 * 48000);
+    const int place = PlaceOfName("011");
+    std::vector<ud::Patch> table(ud::kPedalPatches.patch, ud::kPedalPatches.patch + kFactoryPlaces);
+    ud::Patch& edited = table[place];
+    edited.band[0].time_ms = 100.0f;                // band 1: 100 ms, FEEDBACK 5.0, listening to band 2
+    edited.band[0].feedback = 5.0f;
+    edited.band[0].connect = 2;
+    edited.band[7].on = false;                      // band 8 off
+    edited.direct_level = 8.0f;
+    const std::vector<std::pair<int, ud::Patch>> edits = {{11, edited}};
+
+    // The edits alone.
+    Instance plugin;
+    if (!plugin.Make(module, host, nullptr) || !plugin.RecallState(StateBytes(11, false, 0, std::vector<ControlBytes>(8), edits))
+        || !plugin.Start(48000.0)) {
+        Report(false, "an edited patch: the plug-in starts");
+        return;
+    }
+    const Stereo out = Through(plugin, in, {512}, {});
+    const bool kept = plugin.State() == StateBytes(11, false, 0, std::vector<ControlBytes>(8), edits);
+    plugin.Stop();
+    plugin.Free();
+    const Difference to_edited = Compare(out, Reference(48000.0, place, in, {}, true, true, kLevelZeroStep, table.data()));
+    const Difference to_factory = Compare(out, Reference(48000.0, place, in, {}, true));
+    Report(to_edited.samples == 0 && to_factory.samples > 0 && kept && AllNumbers(out),
+           "an edited patch from the project (011: band 1 at 100 ms with FB 5.0, listening to band 2; band 8 off; DIRECT LEVEL 8.0): the bits of the pedal given the same patch (%zu samples differ), not the factory's (%zu differ, by up to %.2f); the state keeps it",
+           to_edited.samples, to_factory.samples, to_factory.largest);
+
+    // ... with three controls: FEEDBACK of band 6 at a quarter, DELAY TIME of band 1 at half, DIRECT LEVEL at 0.3 -
+    // and each moved by the host while the sound plays.
+    std::vector<ControlBytes> controls(8);
+    controls[0] = {0.25f, ud::ControlTarget::Feedback, 6, 0.0f, 10.0f};
+    controls[1] = {0.5f, ud::ControlTarget::Time, 1, 0.0f, 100.0f};
+    controls[2] = {0.3f, ud::ControlTarget::DirectLevel, 1, 0.0f, 10.0f};
+    ud::ControlSetting settings[3];
+    for (int control = 0; control < 3; ++control) {
+        settings[control].source = ud::ControlSource::AssignableControl;
+        settings[control].target = controls[control].target;
+        settings[control].band = static_cast<std::uint8_t>(controls[control].band);
+        settings[control].minimum = controls[control].minimum;
+        settings[control].maximum = controls[control].maximum;
+    }
+    // What the pedal is to be asked, by the firmware's own rule (ud::MoveControl) and in the order the plug-in asks: a
+    // band, the levels of the patch, DELAY TIME's scale.
+    ud::Patch playing = edited;
+    const auto band_request = [&](int band) {
+        ud::Request request;
+        request.kind = ud::Request::Kind::Change;
+        request.command.kind = ud::Command::Kind::SetBand;
+        request.command.band = static_cast<std::uint8_t>(band);
+        request.command.params = playing.band[band];
+        return request;
+    };
+    const auto direct_request = [&]() {
+        ud::Request request;
+        request.kind = ud::Request::Kind::SetDirectLevel;
+        request.value = playing.direct_level;
+        return request;
+    };
+    const auto scale_request = [](int band, float scale) {
+        ud::Request request;
+        request.kind = ud::Request::Kind::Change;
+        request.command.kind = ud::Command::Kind::SetTimeScale;
+        request.command.band = static_cast<std::uint8_t>(band);
+        request.command.value = scale;
+        return request;
+    };
+    ud::MoveControl(settings[0], 0.25f, playing);
+    const ud::ControlResult half_time = ud::MoveControl(settings[1], 0.5f, playing);
+    ud::MoveControl(settings[2], 0.3f, playing);
+    const std::vector<ud::Request> at_power_up = {band_request(5), direct_request(), scale_request(0, half_time.command.value)};
+    std::vector<Event> events;
+    ud::MoveControl(settings[0], 0.75f, playing);
+    events.push_back(Event{48000, -1, -1, -1, 0, 0.75, {band_request(5)}});
+    const ud::ControlResult whole_time = ud::MoveControl(settings[1], 1.0f, playing);
+    events.push_back(Event{96001, -1, -1, -1, 1, 1.0, {scale_request(0, whole_time.command.value)}});
+    ud::MoveControl(settings[2], 0.9f, playing);
+    events.push_back(Event{150000, -1, -1, -1, 2, 0.9, {direct_request()}});
+
+    Instance moved;
+    if (!moved.Make(module, host, nullptr) || !moved.RecallState(StateBytes(11, false, 0, controls, edits)) || !moved.Start(48000.0)) {
+        Report(false, "controls: the plug-in starts");
+        return;
+    }
+    const Stereo out_moved = Through(moved, in, {512}, events);
+    const std::vector<unsigned char> state = moved.State();
+    moved.Stop();
+    moved.Free();
+    const Difference to_pedal = Compare(out_moved, Reference(48000.0, place, in, events, true, true, kLevelZeroStep, table.data(), at_power_up));
+    const Difference to_unmoved = Compare(out_moved, out);
+    // The state: the controls where the host left them, the patch as it was edited - a control does not write into it.
+    std::vector<ControlBytes> left = controls;
+    left[0].position = 0.75f;
+    left[1].position = 1.0f;
+    left[2].position = 0.9f;
+    const bool kept_moved = state == StateBytes(11, false, 0, left, edits);
+    Report(to_pedal.samples == 0 && to_unmoved.samples > 0 && kept_moved && AllNumbers(out_moved),
+           "three controls from the project (FB of band 6, TIME of band 1, DIRECT LEVEL), then moved by the host at three samples, one of them odd: the bits of the pedal asked the same at the same samples, by the firmware's own MoveControl (%zu samples differ); the state keeps where they were left, the patch as it was edited",
+           to_pedal.samples);
+}
+
+// ---- checks: the bypass ------------------------------------------------------------------------------------------------
+
+bool SameBits(float one, float other) { return std::memcmp(&one, &other, sizeof(float)) == 0; }
+
+/// Samples from `from` to `to`, both channels, where what came out is not what went in, bit for bit.
+std::size_t NotTheInput(const Stereo& out, const Stereo& in, std::size_t from, std::size_t to) {
+    std::size_t count = 0;
+    for (std::size_t n = from; n < to && n < out.size() && n < in.size(); ++n) {
+        count += SameBits(out.left[n], in.left[n]) ? 0 : 1;
+        count += SameBits(out.right[n], in.right[n]) ? 0 : 1;
+    }
+    return count;
+}
+
+/// The first place of the list whose patch has no dry sound at all (DIRECT LEVEL 0), -1 when there is none.
+int FirstPlaceWithoutDry() {
+    for (int place = 0; place < kPlaces; ++place) {
+        if (ud::kPedalPatches.patch[place].direct_level <= 0.0f) {
+            return place;
+        }
+    }
+    return -1;
+}
+
+/// Samples from `from` to `to`, both channels, that are not the same bits in the two sounds.
+std::size_t Differing(const Stereo& one, const Stereo& other, std::size_t from, std::size_t to) {
+    return NotTheInput(one, other, from, to);
+}
+
+/// Where two sounds part first, from `from` to `to`: "at 1.234 s, left: 0.1234567 against 0.1234568"; "" when they do not.
+std::string FirstDifference(const Stereo& one, const Stereo& other, std::size_t from, std::size_t to, double rate) {
+    for (std::size_t n = from; n < to && n < one.size() && n < other.size(); ++n) {
+        for (int side = 0; side < 2; ++side) {
+            const float a = side == 0 ? one.left[n] : one.right[n];
+            const float b = side == 0 ? other.left[n] : other.right[n];
+            if (!SameBits(a, b)) {
+                char text[128];
+                std::snprintf(text, sizeof(text), "at %.4f s (sample %zu), %s: %.9g against %.9g", static_cast<double>(n) / rate, n,
+                              side == 0 ? "left" : "right", static_cast<double>(a), static_cast<double>(b));
+                return text;
+            }
+        }
+    }
+    return "";
+}
+
+/// From which sample on, up to `to`, two sounds - what comes out and what went in, say - are the same bits; `to` when
+/// they never are.
+std::size_t SameFrom(const Stereo& out, const Stereo& in, std::size_t from, std::size_t to) {
+    std::size_t clean_from = to;
+    for (std::size_t n = to; n-- > from;) {
+        if (!SameBits(out.left[n], in.left[n]) || !SameBits(out.right[n], in.right[n])) {
+            break;
+        }
+        clean_from = n;
+    }
+    return clean_from;
+}
+
+/// The loudest sample of both channels from `from` to `to`.
+double Loudest(const Stereo& sound, std::size_t from, std::size_t to) {
+    double loudest = 0.0;
+    for (std::size_t n = from; n < to && n < sound.size(); ++n) {
+        loudest = std::fmax(loudest, std::fmax(std::fabs(sound.left[n]), std::fabs(sound.right[n])));
+    }
+    return loudest;
+}
+
+/// The host's bypass: the pedal's effect off, in the mode a DAW's bypass wants - the wet sound fades out in 5 ms and
+/// the dry sound, which the engine carries in the Live mode, goes to full level: from then on what goes out is what
+/// came in, to the bit. There is no board in the plug-in: no relay moves, nothing is muted.
+void CheckBypass(Module& module, HostContext& host) {
+    const double rate = 48000.0;
+    Stereo in = TestSound(rate, 4.0);
+    in.Resize(6 * 48000);
+
+    // Switched in and out while the sound plays: the bits of a pedal switched off and on at those samples. 011 has its
+    // dry sound at DIRECT LEVEL 5: with the bypass it rises to full level - and nothing goes quiet on the way.
+    const int place = PlaceOfName("011");
+    const std::size_t on_at = 72001, off_at = 192000;          // on at 1.5 s, while the low note of 1.4 s rings
+    const std::vector<Event> events = {{on_at, -1, 1}, {off_at, -1, 0}};
+    Instance plugin;
+    const bool started = plugin.Make(module, host, nullptr) && plugin.Recall(place) && plugin.Start(rate);
+    Stereo out;
+    if (started) {
+        out = Through(plugin, in, {512}, events);
+        plugin.Stop();
+        plugin.Free();
+    }
+    const Difference to_pedal = Compare(out, Reference(rate, place, in, events, true));
+    const double input_after_ms = started ? static_cast<double>(SameFrom(out, in, on_at, off_at) - on_at) / 48.0 : 999.0;
+    const double dip_db = started ? 20.0 * std::log10((Loudest(out, on_at, on_at + 480) + 1.0e-30) / (Loudest(in, on_at, on_at + 480) + 1.0e-30))
+                                  : -999.0;
+    const bool effect_heard = started && NotTheInput(out, in, 48000, on_at) > 0 && NotTheInput(out, in, off_at + 4800, in.size()) > 0;
+    Report(started && to_pedal.samples == 0 && input_after_ms <= 5.1 && dip_db > -6.0 && effect_heard,
+           "bypass on and off while the sound plays (011, DIRECT LEVEL %.1f; on at an odd sample): the bits of the pedal switched off and on at those samples (%zu differ); from %.1f ms after the switch the input itself, to the bit; nothing goes quiet in between (the loudest sample of those 10 ms %+.1f dB against the input's)",
+           static_cast<double>(ud::kPedalPatches.patch[place].direct_level), to_pedal.samples, input_after_ms, dip_db);
+
+    // Bypassed before the sound starts, whatever the patch's dry sound: what comes out is what goes in.
+    const int places[] = {PlaceOfName("011"), PlaceOfName("313"), PlaceOfName("611"), FirstPlaceWithoutDry()};
+    int clean = 0;
+    std::string names;
+    for (const int each : places) {
+        Instance quiet;
+        if (each < 0 || !quiet.Make(module, host, nullptr) || !quiet.Recall(each, true) || !quiet.Start(rate)) {
+            continue;
+        }
+        const Stereo through = Through(quiet, in, {512}, {});
+        const std::vector<unsigned char> kept = quiet.State();
+        quiet.Stop();
+        quiet.Free();
+        clean += NotTheInput(through, in, 0, in.size()) == 0 && kept.size() >= 24 && kept[16] == 1 ? 1 : 0;
+        char name[48];
+        std::snprintf(name, sizeof(name), "%03d (DIRECT LEVEL %.1f)", NumberOf(each), static_cast<double>(ud::kPedalPatches.patch[each].direct_level));
+        names += std::string(names.empty() ? "" : ", ") + name;
+    }
+    Report(clean == 4, "bypassed from the start - %s: the input itself comes out, to the bit, whatever the patch's dry sound; the project keeps the bypass",
+           names.c_str());
+}
+
+// ---- checks: LEVEL -----------------------------------------------------------------------------------------------------
+
+/// LEVEL: the pedal's sound times its gain and nothing else - at 0 dB the bits themselves (CheckSound). Moved while the
+/// sound plays it glides there (5 ms) and then stands exactly on its gain; with the bypass on it does not act: the
+/// input passes as it came.
+void CheckLevel(Module& module, HostContext& host) {
+    const double rate = 48000.0;
+    Stereo in = TestSound(rate, 4.0);
+    in.Resize(6 * 48000);
+
+    // Standing from the start, as a project recalls it.
+    struct Standing {
+        const char* patch;
+        int step;
+    };
+    const Standing standing[] = {{"431", 28}, {"011", 52}, {"923", 0}};      // -6 dB, +6 dB, -20 dB
+    int same = 0;
+    std::string differing;
+    for (const Standing& each : standing) {
+        const int place = PlaceOfName(each.patch);
+        Instance plugin;
+        if (!plugin.Make(module, host, nullptr) || !plugin.Recall(place, false, each.step) || !plugin.Start(rate)) {
+            continue;
+        }
+        const Stereo out = Through(plugin, in, {512}, {});
+        const std::vector<unsigned char> kept = plugin.State();
+        plugin.Stop();
+        plugin.Free();
+        const std::size_t samples = Compare(out, Reference(rate, place, in, {}, true, true, each.step)).samples;
+        const long tenths = kept.size() >= 24 ? static_cast<long>(static_cast<std::int32_t>(TakeNumber(kept.data() + 20))) : 9999;
+        const bool right = samples == 0 && tenths == std::lround(DbOfLevel(each.step) * 10.0f);
+        same += right ? 1 : 0;
+        if (!right) {
+            differing += std::string(differing.empty() ? "" : "; ") + each.patch + ": " + std::to_string(samples) + " samples differ";
+        }
+    }
+    Report(same == 3,
+           "LEVEL standing from the start, as a project recalls it - 431 at -6 dB, 011 at +6 dB, 923 at -20 dB: the pedal's bits times the gain of LEVEL, and the project keeps it, in %d of 3%s%s",
+           same, differing.empty() ? "" : " - ", differing.c_str());
+
+    // Moved while the sound plays - 231, from 0 dB to -12 dB at an odd sample, as automation moves it: up to there the
+    // pedal's bits; from the very sample on, the gain glides as the description has it - each sample the share
+    // 1 - e^(-1 / (5 ms x rate)) of the way left, never less than 1e-6 -, and it ARRIVES: from then on the pedal's
+    // bits times the gain of -12 dB.
+    const int place = PlaceOfName("231");
+    const std::size_t moved_at = 96001;
+    const int lowered_step = 16;
+    Instance moving;
+    bool started = moving.Make(module, host, nullptr) && moving.Recall(place) && moving.Start(rate);
+    Stereo moved;
+    if (started) {
+        moved = Through(moving, in, {512}, {{moved_at, -1, -1, lowered_step}});
+        moving.Stop();
+        moving.Free();
+    }
+    const Stereo plain = Reference(rate, place, in, {}, true);
+    const Stereo lowered = Reference(rate, place, in, {}, true, true, lowered_step);
+    const bool before = started && Differing(moved, plain, 0, moved_at) == 0;
+    const std::size_t arrived_at = started ? SameFrom(moved, lowered, moved_at, in.size()) : in.size();
+    const double arrived_ms = static_cast<double>(arrived_at - moved_at) / 48.0;
+    const double share = 1.0 - std::exp(-1.0 / (0.005 * rate)), least = 1.0e-6, target = GainOfLevel(lowered_step);
+    double wanted = 1.0, farthest = 0.0;        // the description's glide, and how far the plug-in's is from it
+    int readings = 0;
+    for (std::size_t n = moved_at; started && n < arrived_at; ++n) {
+        const double to_go = target - wanted;
+        const double move = share * to_go;
+        wanted = std::fabs(move) >= least ? wanted + move : (std::fabs(to_go) > least ? wanted + (to_go > 0.0 ? least : -least) : target);
+        for (int side = 0; side < 2; ++side) {
+            const double pedal = side == 0 ? plain.left[n] : plain.right[n];
+            const double heard = side == 0 ? moved.left[n] : moved.right[n];
+            if (std::fabs(pedal) > 1.0e-3) {        // where the pedal gives enough to read the gain off
+                farthest = std::fmax(farthest, std::fabs(heard / pedal - wanted));
+                ++readings;
+            }
+        }
+    }
+    if (!before) {
+        Note("before: %s", FirstDifference(moved, plain, 0, moved_at, rate).c_str());
+    }
+    Report(before && arrived_ms > 30.0 && arrived_ms < 55.0 && readings > 1000 && farthest < 3.0e-5,
+           "LEVEL moved while the sound plays (231, 0 dB to -12 dB at an odd sample): before, the pedal's bits; from the very sample on the gain glides as described (5 ms, never slower than 1e-6 a sample; %d readings, %.1e from it at most) and arrives after %.1f ms: from then on, the pedal's bits times -12 dB",
+           readings, farthest, arrived_ms);
+
+    // The bypass with LEVEL at -6 dB (611): LEVEL leaves alone what the bypass lets through - the input itself once
+    // the gain has glided to 1; switched off again, it glides back: from 100 ms on, the pedal's bits times -6 dB.
+    const int bypassed_place = PlaceOfName("611");
+    const std::size_t on_at = 96000, off_at = 192001;
+    const std::vector<Event> switched = {{on_at, -1, 1}, {off_at, -1, 0}};
+    Instance bypassing;
+    started = bypassing.Make(module, host, nullptr) && bypassing.Recall(bypassed_place, false, 28) && bypassing.Start(rate);
+    Stereo through;
+    if (started) {
+        through = Through(bypassing, in, {512}, switched);
+        bypassing.Stop();
+        bypassing.Free();
+    }
+    const Stereo pedal_at_level = Reference(rate, bypassed_place, in, switched, true, true, 28);
+    const bool level_before = started && Differing(through, pedal_at_level, 0, on_at) == 0;
+    const double input_after_ms = started ? static_cast<double>(SameFrom(through, in, on_at, off_at) - on_at) / 48.0 : 999.0;
+    const double back_after_ms = started ? static_cast<double>(SameFrom(through, pedal_at_level, off_at, in.size()) - off_at) / 48.0 : 999.0;
+    if (!level_before) {
+        Note("before: %s", FirstDifference(through, pedal_at_level, 0, on_at, rate).c_str());
+    }
+    Report(level_before && input_after_ms < 55.0 && back_after_ms < 55.0,
+           "the bypass with LEVEL at -6 dB (611): LEVEL leaves the bypass alone - %.1f ms after the switch, LEVEL having glided to 0 dB, the input itself, to the bit; switched off, it glides back: %.1f ms after, the pedal's bits times -6 dB",
+           input_after_ms, back_after_ms);
+}
+
+/// The engine runs at the host's rate, whatever it is.
+void CheckRates(Module& module, HostContext& host) {
+    const double rates[] = {44100.0, 88200.0, 96000.0, 192000.0};
+    const char* patches[] = {"431", "011"};
+    int same = 0, count = 0;
+    bool all_numbers = true;
+    for (const double rate : rates) {
+        for (const char* patch : patches) {
+            ++count;
+            Stereo in = TestSound(rate, 2.0);
+            in.Resize(static_cast<std::size_t>(3.0 * rate));
+            const int place = PlaceOfName(patch);
+            Instance plugin;
+            if (!plugin.Make(module, host, nullptr) || !plugin.Recall(place) || !plugin.Start(rate)) {
+                continue;
+            }
+            const Stereo out = Through(plugin, in, {441}, {});
+            plugin.Stop();
+            plugin.Free();
+            same += Compare(out, Reference(rate, place, in, {}, true)).samples == 0 ? 1 : 0;
+            all_numbers = all_numbers && AllNumbers(out);
+        }
+    }
+    Report(same == count && all_numbers, "at 44.1, 88.2, 96 and 192 kHz, patches 431 and 011: the bits of the pedal run at that rate in %d of %d",
+           same, count);
+}
+
+/// Calls a host may make that are not the usual block.
+void CheckOddCalls(Module& module, HostContext& host) {
+    const int place = PlaceOfName("231");
+    Stereo in = TestSound(48000.0, 1.0);
+    const int frames = static_cast<int>(in.size());
+    Stereo silence;
+    silence.Resize(in.size());
+    Stereo mono;
+    mono.left = in.left;
+    mono.right = in.left;
+
+    // Before it is switched on: jack to jack.
+    Instance cold;
+    cold.Make(module, host, nullptr);
+    Stereo passed;
+    passed.Resize(in.size());
+    const bool cold_ok = cold.Play(in.left.data(), in.right.data(), passed.left.data(), passed.right.data(), frames) == Steinberg_kResultOk
+        && Compare(passed, in).samples == 0;
+    cold.Free();
+
+    const auto played = [&](const float* left, const float* right, bool out_right) {
+        Instance plugin;
+        Stereo out;
+        out.Resize(in.size());
+        if (plugin.Make(module, host, nullptr) && plugin.Recall(place) && plugin.Start(48000.0)) {
+            plugin.Play(left, right, out.left.data(), out_right ? out.right.data() : nullptr, frames);
+            plugin.Stop();
+            plugin.Free();
+        }
+        return out;
+    };
+    // No input bus (the host has switched it off): the pedal with nothing plugged in.
+    const bool no_input = Compare(played(nullptr, nullptr, true), Reference(48000.0, place, silence, {}, true)).samples == 0;
+    // One channel in: one cable, the jacks put it on both inputs.
+    const bool one_in = Compare(played(in.left.data(), nullptr, true), Reference(48000.0, place, mono, {}, true)).samples == 0;
+    // One channel out: the left one, as it is.
+    const Stereo left_only = played(in.left.data(), in.right.data(), false);
+    const Stereo both = Reference(48000.0, place, in, {}, true);
+    const bool one_out = std::memcmp(left_only.left.data(), both.left.data(), in.size() * sizeof(float)) == 0;
+    // Nothing to write to, and nothing at all.
+    Instance plugin;
+    plugin.Make(module, host, nullptr);
+    plugin.Start(48000.0);
+    Steinberg_Vst_ProcessData bare = {};
+    bare.symbolicSampleSize = Steinberg_Vst_SymbolicSampleSizes_kSample32;
+    bare.numSamples = 256;
+    const bool nowhere = plugin.Play(in.left.data(), in.right.data(), nullptr, nullptr, 256) == Steinberg_kResultOk
+        && plugin.processor->lpVtbl->process(plugin.processor, &bare) == Steinberg_kResultOk
+        && plugin.processor->lpVtbl->process(plugin.processor, nullptr) != Steinberg_kResultOk;
+    plugin.Stop();
+    plugin.Free();
+    Report(cold_ok && no_input && one_in && one_out && nowhere,
+           "not switched on it passes the sound through; no input bus, one channel in, one channel out, no buffers at all: played as the pedal would, nothing breaks");
+
+    // What the host is told about silence: both channels while nothing has come in, none once there is sound.
+    Instance quiet;
+    std::uint64_t while_silent = 99, with_sound = 99, one_channel = 99;
+    Stereo out;
+    out.Resize(in.size());
+    if (quiet.Make(module, host, nullptr) && quiet.Recall(place) && quiet.Start(48000.0)) {
+        quiet.Play(silence.left.data(), silence.right.data(), out.left.data(), out.right.data(), 512, nullptr, &while_silent);
+        quiet.Play(silence.left.data(), nullptr, out.left.data(), nullptr, 512, nullptr, &one_channel);
+        quiet.Play(in.left.data() + 9600, in.right.data() + 9600, out.left.data(), out.right.data(), 512, nullptr, &with_sound);
+        quiet.Stop();
+        quiet.Free();
+    }
+    Report(while_silent == 3 && one_channel == 1 && with_sound == 0 && Peak(out) > 0.0,
+           "silence in, silence out, and the host is told so for the channels it brought; with sound it is told there is some");
+}
+
+// ---- checks: the window ----------------------------------------------------------------------------------------------------
+
+struct Picture {
+    int width = 0, height = 0;
+    std::vector<std::uint8_t> rgb;
+    bool Same(const Picture& other) const { return width == other.width && height == other.height && rgb == other.rgb; }
+};
+
+/// Lets the messages of this thread's windows through for a while: timers tick, windows paint.
+void Pump(int milliseconds) {
+    const DWORD until = GetTickCount() + static_cast<DWORD>(milliseconds);
+    while (static_cast<int>(until - GetTickCount()) > 0) {
+        MSG message;
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        Sleep(5);
+    }
+}
+
+/// What a window shows. `as_painted`: what it has really painted on its surface (the way to the screen); otherwise
+/// what it draws when asked to print itself.
+Picture PictureOf(HWND window, bool as_painted, bool pedal_tiles = false) {
+    Picture picture;
+    RECT client;
+    GetClientRect(window, &client);
+    picture.width = client.right;
+    picture.height = client.bottom;
+    BITMAPINFO format = {};
+    format.bmiHeader.biSize = sizeof(format.bmiHeader);
+    format.bmiHeader.biWidth = picture.width;
+    format.bmiHeader.biHeight = -picture.height;
+    format.bmiHeader.biPlanes = 1;
+    format.bmiHeader.biBitCount = 32;
+    format.bmiHeader.biCompression = BI_RGB;
+    HDC screen = GetDC(nullptr);
+    HDC canvas = CreateCompatibleDC(screen);
+    void* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(canvas, &format, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ before = SelectObject(canvas, bitmap);
+    bool done = false;
+    if (pedal_tiles) {
+        HRGN scope = CreateRectRgn(451, 129, 613, 190);
+        HRGN lamp = CreateRectRgn(866, 548, 894, 576);
+        HRGN meters = CreateRectRgn(792, 103, 1068, 194);
+        CombineRgn(scope, scope, lamp, RGN_OR);
+        CombineRgn(scope, scope, meters, RGN_OR);
+        SelectClipRgn(canvas, scope);
+        SendMessageW(window, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(canvas), PRF_CLIENT);
+        SelectClipRgn(canvas, nullptr);
+        DeleteObject(scope);
+        DeleteObject(lamp);
+        DeleteObject(meters);
+        done = true;
+    } else if (as_painted) {
+        done = PrintWindow(window, canvas, 2 /* the content as the desktop's compositor has it */) != 0;
+    } else {
+        SendMessageW(window, WM_PRINT, reinterpret_cast<WPARAM>(canvas), PRF_CLIENT | PRF_CHILDREN | PRF_NONCLIENT | PRF_ERASEBKGND);
+        done = true;
+    }
+    GdiFlush();
+    if (done && bits != nullptr) {
+        const unsigned char* pixels = static_cast<const unsigned char*>(bits);
+        picture.rgb.resize(static_cast<std::size_t>(picture.width) * picture.height * 3);
+        for (std::size_t at = 0; at < static_cast<std::size_t>(picture.width) * picture.height; ++at) {
+            picture.rgb[3 * at] = pixels[4 * at + 2];
+            picture.rgb[3 * at + 1] = pixels[4 * at + 1];
+            picture.rgb[3 * at + 2] = pixels[4 * at];
+        }
+    }
+    SelectObject(canvas, before);
+    DeleteObject(bitmap);
+    DeleteDC(canvas);
+    ReleaseDC(nullptr, screen);
+    return picture;
+}
+
+/// The host's audio thread: plays silence through the plug-in in real time, block after block, and hands on a
+/// patch, LEVEL or a control the window (through the Handler) or this program has asked for, and the bypass.
+struct Audio {
+    Instance* plugin = nullptr;
+    std::atomic<bool> running{false}, paused{false};
+    std::atomic<int> wanted{-1};
+    std::atomic<int> wanted_bypass{-1};
+    std::atomic<int> wanted_level{-1};
+    std::atomic<double> wanted_control[kControls];  // a control's position; -1: as it is
+    std::atomic<std::uint32_t> blocks{0};
+    std::atomic<bool> all_numbers{true};
+    HANDLE thread = nullptr;
+
+    Audio() {
+        for (std::atomic<double>& control : wanted_control) {
+            control.store(-1.0);
+        }
+    }
+
+    static DWORD WINAPI Run(void* self) {
+        Audio& audio = *static_cast<Audio*>(self);
+        const int frames = 256;
+        std::vector<float> in(frames, 0.0f), left(frames), right(frames);
+        while (audio.running.load()) {
+            if (!audio.paused.load()) {
+                Changes changes;
+                const int place = audio.wanted.exchange(-1);
+                if (place >= 0) {
+                    changes.Set(place);
+                }
+                const int bypass = audio.wanted_bypass.exchange(-1);
+                if (bypass >= 0) {
+                    changes.Bypass(bypass != 0);
+                }
+                const int level = audio.wanted_level.exchange(-1);
+                if (level >= 0) {
+                    changes.Level(level);
+                }
+                for (int control = 0; control < kControls; ++control) {
+                    const double position = audio.wanted_control[control].exchange(-1.0);
+                    if (position >= 0.0) {
+                        changes.Control(control, position);
+                    }
+                }
+                audio.plugin->Play(in.data(), in.data(), left.data(), right.data(), frames, &changes);
+                for (int n = 0; n < frames; ++n) {
+                    if (!std::isfinite(left[n]) || !std::isfinite(right[n])) {
+                        audio.all_numbers.store(false);
+                    }
+                }
+                audio.blocks.fetch_add(1);
+            }
+            Sleep(5);                               // 256 samples take 5.3 ms at 48 kHz
+        }
+        return 0;
+    }
+    void Start(Instance& instance) {
+        plugin = &instance;
+        running.store(true);
+        thread = CreateThread(nullptr, 0, &Audio::Run, this, 0, nullptr);
+    }
+    void Stop() {
+        running.store(false);
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+    }
+};
+
+LRESULT CALLBACK HostWindowMessages(HWND window, UINT message, WPARAM wide, LPARAM value) {
+    return DefWindowProcW(window, message, wide, value);
+}
+
+/// A window of the host's for the plug-in's to sit in: on the screen, so that Windows has it painted, but wholly
+/// transparent, without a button in the task bar, and it neither takes the focus nor a click.
+HWND MakeHostWindow(int width, int height) {
+    WNDCLASSEXW kind = {};
+    kind.cbSize = sizeof(kind);
+    kind.lpfnWndProc = &HostWindowMessages;
+    kind.hInstance = GetModuleHandleW(nullptr);
+    kind.lpszClassName = L"MultiTapCheckHost";
+    RegisterClassExW(&kind);
+    HWND window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, kind.lpszClassName, L"",
+                                  WS_POPUP | WS_CLIPCHILDREN, 60, 60, width, height, nullptr, nullptr, kind.hInstance, nullptr);
+    SetLayeredWindowAttributes(window, 0, 0, LWA_ALPHA);
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    return window;
+}
+
+// Where things are in the window at a scale of 1 (the plug-in's own layout, multitap_vst3.cpp): 628 x 608. Along the
+// top, 26 high from y = 12: the arrows to the patch before and after (20 wide, from x = 12 and 34), the patch's name
+// and the Edit button (from x = 60 to 294), LEVEL's bar (from 298 to 466), the controls' button (from 474 to 562) and
+// View at the right edge (from 570 to 616, from 0.4.3; its menu hangs from its right edge). The list drops down
+// under the name: twenty-one rows of 19 pixels from (60, 131), 476 wide, the last 9 of them the scroll bar, framed in
+// grey just outside. The checks below work them the way the mouse and the host's keys do, and read the result off the
+// picture, off the window's own text - the patch it shows - and off what the host is told.
+constexpr int kViewWidth = 628, kViewHeight = 608;
+constexpr int kTopTop = 12, kTopBottom = 38, kTopMiddle = 25;
+constexpr int kPreviousX = 22, kNextX = 44, kNameX = 200, kControlsButtonX = 518, kViewButtonX = 593;
+constexpr int kNameLeft = 60, kNameRight = 294;
+// Same compact layout: 26 units of actions and 65 of filters before the list.
+constexpr int kListLeft = 60, kListTop = 131, kListWidth = 476, kRowHeight = 19, kRowsShown = 21, kBarWidth = 9;
+constexpr int kActionsTop = 40, kActionsHeight = 26;
+constexpr int kLevelLeft = 298, kLevelTop = 12, kLevelWidth = 168, kLevelHeight = 26;
+constexpr int kLevelMiddle = kLevelTop + kLevelHeight / 2;
+constexpr COLORREF kLevelBlue = RGB(60, 150, 255), kHeldGrey = RGB(120, 120, 134), kBypassedGrey = RGB(84, 84, 96);
+constexpr int kKeyReturn = 4, kKeyEscape = 6, kKeySpace = 7, kKeyEnd = 9, kKeyHome = 10, kKeyDown = 14, kKeyPageDown = 16;     // VST3's numbers for keys
+
+constexpr int kMenuItemHeight = 20;                  // a menu's items, from 3 below its top
+
+/// The middle of item `item` of a menu of `count` items opened at (x, y), a little in from its left edge: higher where
+/// the menu would not fit under y.
+POINT MenuItemOf(int x, int y, int item, int count) {
+    const int height = count * kMenuItemHeight + 6;
+    const int top = y + height > kViewHeight ? kViewHeight - height : y;
+    return POINT{x + 40 < kViewWidth - 10 ? x + 40 : kViewWidth - 20, top + 3 + item * kMenuItemHeight + kMenuItemHeight / 2};
+}
+
+void ClickAt(HWND window, int x, int y) {
+    SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+    SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
+}
+
+/// A row of the list - dropped down.
+void ClickRow(HWND window, int row) { ClickAt(window, kListLeft + 120, kListTop + row * kRowHeight + kRowHeight / 2); }
+
+/// The left button pressed at one point, moved to another in eight steps as a mouse moves, and let go; `keys`: held
+/// all the while (MK_SHIFT).
+void DragFrom(HWND window, int from_x, int from_y, int to_x, int to_y, WPARAM keys = 0) {
+    SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON | keys, MAKELPARAM(from_x, from_y));
+    for (int step = 1; step <= 8; ++step) {
+        const int x = from_x + (to_x - from_x) * step / 8, y = from_y + (to_y - from_y) * step / 8;
+        SendMessageW(window, WM_MOUSEMOVE, MK_LBUTTON | keys, MAKELPARAM(x, y));
+    }
+    SendMessageW(window, WM_LBUTTONUP, keys, MAKELPARAM(to_x, to_y));
+}
+
+void RightClickAt(HWND window, int x, int y) {
+    SendMessageW(window, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(x, y));
+    SendMessageW(window, WM_RBUTTONUP, 0, MAKELPARAM(x, y));
+}
+
+/// As Windows sends a double click: press, release, double click, release.
+void DoubleClickAt(HWND window, int x, int y) {
+    SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+    SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
+    SendMessageW(window, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(x, y));
+    SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
+}
+
+/// The wheel at a point of the window: notches away from the user are counted up.
+void TurnWheelAt(HWND window, int x, int y, int notches) {
+    POINT over = {x, y};
+    ClientToScreen(window, &over);
+    SendMessageW(window, WM_MOUSEWHEEL, MAKEWPARAM(0, notches * WHEEL_DELTA), MAKELPARAM(over.x, over.y));
+}
+
+/// The wheel over the list - dropped down.
+void TurnWheel(HWND window, int notches) { TurnWheelAt(window, kListLeft + 120, kListTop + 40, notches); }
+
+/// The point of LEVEL's bar that stands for a step: the middle of its part of the bar, cut into 53.
+int LevelX(int step) { return kLevelLeft + (step * kLevelWidth + kLevelWidth / 2) / kLevelSteps; }
+
+/// The window's own text: the patch it shows, as LabelOf writes it.
+std::string ShownName(HWND window) {
+    wchar_t text[200] = {};
+    GetWindowTextW(window, text, 200);
+    std::string narrow;
+    for (const wchar_t* at = text; *at != 0; ++at) {
+        narrow.push_back(*at < 128 ? static_cast<char>(*at) : '?');
+    }
+    return narrow;
+}
+
+/// Is the pixel at (x, y) of a picture exactly `colour`?
+bool PixelIs(const Picture& picture, int x, int y, COLORREF colour) {
+    if (x < 0 || y < 0 || x >= picture.width || y >= picture.height || picture.rgb.empty()) {
+        return false;
+    }
+    const std::uint8_t* pixel = picture.rgb.data() + (static_cast<std::size_t>(y) * picture.width + x) * 3;
+    return pixel[0] == GetRValue(colour) && pixel[1] == GetGValue(colour) && pixel[2] == GetBValue(colour);
+}
+
+/// Is the About card shown? Its accent band along the top of a 540 x 412 card in the middle of the window: one
+/// colour all along, unlike the card's paper just below it.
+bool AboutShown(const Picture& picture) {
+    const int left = (picture.width - 540) / 2, top = (picture.height - 412) / 2 + 2;
+    const auto at = [&](int x, int y) {
+        const std::uint8_t* pixel = picture.rgb.data() + (static_cast<std::size_t>(y) * picture.width + x) * 3;
+        return RGB(pixel[0], pixel[1], pixel[2]);
+    };
+    if (picture.rgb.empty() || left < 0 || top < 0) {
+        return false;
+    }
+    const COLORREF band = at(left + 20, top);
+    for (int x = left + 20; x < left + 520; x += 50) {
+        if (at(x, top) != band) {
+            return false;
+        }
+    }
+    return at(left + 270, top + 30) != band && at(left + 270, top - 6) != band;
+}
+
+/// Is the list dropped down? Its grey frame, just outside its left edge, from its top to its bottom - in a window drawn
+/// at `zoom`.
+bool ListShown(const Picture& picture, float zoom = 1.0f) {
+    const auto at = [zoom](int at_100) { return static_cast<int>(static_cast<float>(at_100) * zoom + 0.5f); };
+    for (int y = at(kListTop); y < at(kListTop) + kRowsShown * at(kRowHeight); ++y) {
+        if (!PixelIs(picture, at(kListLeft) - 1, y, kHeldGrey)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The row of the open list that is marked - the one with the bar at its left edge, in the blue of the patches'
+/// numbers - or -1 when there is none or more than one.
+int MarkedRow(const Picture& picture) {
+    int marked = -1, count = 0;
+    for (int row = 0; row < kRowsShown; ++row) {
+        if (PixelIs(picture, kListLeft + 1, kListTop + row * kRowHeight + kRowHeight / 2, kLevelBlue)) {
+            marked = row;
+            ++count;
+        }
+    }
+    return count == 1 ? marked : -1;
+}
+
+/// A part of a picture, from (left, top) up to (right, bottom).
+Picture PartOf(const Picture& picture, int left, int top, int right, int bottom) {
+    Picture part;
+    if (picture.rgb.empty() || right > picture.width || bottom > picture.height) {
+        return part;
+    }
+    part.width = right - left;
+    part.height = bottom - top;
+    for (int y = top; y < bottom; ++y) {
+        const std::uint8_t* row = picture.rgb.data() + (static_cast<std::size_t>(y) * picture.width + left) * 3;
+        part.rgb.insert(part.rgb.end(), row, row + static_cast<std::size_t>(part.width) * 3);
+    }
+    return part;
+}
+
+/// Does LEVEL's bar show `step`? Read off its lowest row but one, below the text written on it: `ink` as far as the
+/// step reaches (the bar cut into 53 parts, the step's own included) - the level's blue; a grey while the bar is
+/// held, another while the effect is bypassed -, the white mark of 0 dB, and the list's paper beyond.
+bool LevelBarShows(const Picture& picture, int step, COLORREF ink = kLevelBlue) {
+    const int y = kLevelTop + kLevelHeight - 2;
+    if (picture.width < kLevelLeft + kLevelWidth || picture.height <= y || picture.rgb.empty()) {
+        return false;
+    }
+    const int reach = kLevelLeft + (step + 1) * kLevelWidth / kLevelSteps;
+    const int zero = kLevelLeft + (kLevelZeroStep + 1) * kLevelWidth / kLevelSteps;
+    for (int x = kLevelLeft + 1; x < kLevelLeft + kLevelWidth - 1; ++x) {
+        const COLORREF wanted = x == zero - 1 || x == zero ? RGB(216, 216, 216) : (x < reach ? ink : RGB(28, 28, 34));
+        if (!PixelIs(picture, x, y, wanted)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The largest difference between two pictures in any colour of any pixel; 256 when they are not of one size.
+int Apart(const Picture& one, const Picture& other) {
+    if (one.width != other.width || one.height != other.height || one.rgb.size() != other.rgb.size()) {
+        return 256;
+    }
+    int apart = 0;
+    for (std::size_t at = 0; at < one.rgb.size(); ++at) {
+        const int by = one.rgb[at] > other.rgb[at] ? one.rgb[at] - other.rgb[at] : other.rgb[at] - one.rgb[at];
+        apart = by > apart ? by : apart;
+    }
+    return apart;
+}
+
+// Exercise the persisted v1 layout with all of the existing pixel/gesture tests below.
+bool LoadCompact(Steinberg_Vst_IEditController* controller) {
+    Stream old;
+    old.bytes = {'U','D','M','V',1,0,0,0,0,0,128,63};
+    return controller->lpVtbl->setState(controller, old.AsStream()) == Steinberg_kResultOk;
+}
+
+// The processor and the editor see the same real samples, including when a host recycles input buffers.
+// A 10 ms tap feeds a 20 ms tap. The latter must keep both its own arrival and the 30 ms echo
+// sent by the first, even when neither the dry signal nor the first tap is audible on the mix bus.
+void CheckSolo(Module& module, HostContext& host, const Paths& paths) {
+    Instance plugin;
+    Handler handler;
+    auto patch = ud::BlankPatch();
+    patch.band[0].on = patch.band[1].on = true;
+    patch.band[0].time_ms = 10.0f;
+    patch.band[1].time_ms = 20.0f;
+    patch.band[0].pan = -10.0f;
+    patch.band[1].pan = 10.0f;
+    patch.band[1].connect = 1;
+    const auto bytes = StateBytes(11, false, 0, std::vector<ControlBytes>(8), {{11, patch}});
+    if (!plugin.Make(module, host, &handler) || !plugin.RecallState(bytes) || !plugin.Start(48000)) {
+        Report(false, "Solo: start");
+        return;
+    }
+    Frame frame;
+    frame.window = MakeHostWindow(1120, 700);
+    auto* controller = plugin.controller;
+    auto* view = controller->lpVtbl->createView(controller, "editor");
+    HWND child = nullptr;
+    if (view && frame.window) {
+        void* object = nullptr;
+        if (view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &object) == Steinberg_kResultOk) {
+            auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(object);
+            dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
+            dpi->lpVtbl->release(dpi);
+        }
+        view->lpVtbl->setFrame(view, frame.AsFrame());
+        view->lpVtbl->attached(view, frame.window, "HWND");
+        child = GetWindow(frame.window, GW_CHILD);
+    }
+    const auto close = [&]() {
+        if (view) {
+            if (child) {
+                view->lpVtbl->removed(view);
+            }
+            view->lpVtbl->setFrame(view, nullptr);
+            view->lpVtbl->release(view);
+        }
+        DestroyWindow(frame.window);
+        plugin.Stop();
+        plugin.Free();
+    };
+    if (!child) {
+        Report(false, "Solo: create view");
+        close();
+        return;
+    }
+    Pump(80);
+    const auto original = plugin.State();
+    const int calls = handler.performed;
+    bool played = true;
+    const auto response = [&](bool offline = false) {
+        Stereo out;
+        out.Resize(3072);
+        float signal[512] = {};
+        for (int block = 0; block < 6; ++block) {
+            signal[0] = block == 1 ? 0.125f : 0.0f;
+            played = played && plugin.Play(signal, signal, out.left.data() + block * 512, out.right.data() + block * 512,
+                                            512, nullptr, nullptr, nullptr, offline) == Steinberg_kResultOk;
+        }
+        return out;
+    };
+    const auto impulse = [](const Stereo& signal, int delay_ms) {
+        const int index = 512 + delay_ms * 48;
+        return std::fabs(signal.left[index]) + std::fabs(signal.right[index]);
+    };
+    const auto full = response();
+    ClickAt(child, 366, 301);                        // second solo button
+    const auto second = response();
+    Report(played && impulse(full, 0) > 0 && impulse(full, 10) > 0 && impulse(second, 0) == 0 && impulse(second, 10) == 0
+           && impulse(second, 20) == impulse(full, 20) && impulse(second, 20) > 0 && impulse(second, 30) > 0
+           && impulse(second, 30) == impulse(full, 30) && original == plugin.State() && calls == handler.performed,
+           "Solo: dry and tap 1 muted, tap 2 and its CONNECT echo preserved (20,30 ms), no preset or automation edits");
+    const bool offline_ok = Compare(full, response(true)).samples == 0;
+    const bool resumed = Compare(second, response()).samples == 0;
+    Report(offline_ok && resumed, "Solo: offline render keeps normal mix, audition resumes in real time");
+    const auto shift = [&](int x) {
+        SendMessageW(child, WM_LBUTTONDOWN, MK_SHIFT | MK_LBUTTON, MAKELPARAM(x,301));
+        SendMessageW(child, WM_LBUTTONUP, MK_SHIFT, MAKELPARAM(x,301));
+    };
+    shift(246);
+    const auto both = response();
+    shift(366);
+    const auto first = response();
+    ClickAt(child, 486, 301);                         // tap 3 is off
+    const bool disabled = Compare(first, response()).samples == 0;
+    ClickAt(child, 246, 301);
+    Report(impulse(both, 0) == 0 && impulse(both, 10) > 0 && impulse(both, 20) > 0 && impulse(both, 30) > 0
+           && impulse(first, 10) > 0 && impulse(first, 20) == 0 && disabled && Compare(full, response()).samples == 0,
+           "Solo: Shift adds/removes taps, disabled tap ignored, repeated click restores the original mix");
+    ClickAt(child, 246, 301);
+    ClickAt(child, 366, 301);
+    const bool exclusive = Compare(second, response()).samples == 0;
+    const auto hover_clear = [&](int y, bool wait) {
+        SendMessageW(child, WM_MOUSEMOVE, 0, MAKELPARAM(60, y));
+        if (wait) {
+            Sleep(400);
+            SendMessageW(child, WM_TIMER, 1, 0);
+        }
+        return PictureOf(child, false);
+    };
+    const auto has_tip = [](const Picture& picture) {
+        const bool wide = picture.width == 1120;
+        return PixelIs(picture, wide ? 21 : 17, wide ? 260 : 250, RGB(255,196,99));
+    };
+    const auto leave_clear = [&]() {
+        SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+    };
+    const bool delayed = !has_tip(hover_clear(300, false));
+    const Picture tip = hover_clear(300, true);
+    png::WriteRgb(paths.folder + "\\clear_solo_tip.png", tip.rgb.data(), tip.width, tip.height);
+    leave_clear();
+    const bool hidden = !has_tip(PictureOf(child, false));
+    ClickAt(child, 1040, 30);
+    const Picture menu = PictureOf(child, false);
+    png::WriteRgb(paths.folder + "\\tip_menu.png", menu.rgb.data(), menu.width, menu.height);
+    ClickAt(child, 1040, 195);                       // View > Show tooltips, off (under a rule from 0.4.2)
+    Stream off;
+    controller->lpVtbl->getState(controller, off.AsStream());
+    const bool disabled_tips = off.bytes.size() == 60 && TakeNumber(off.bytes.data() + 20) == 0
+        && !has_tip(hover_clear(300, true));
+    leave_clear();
+    Report(delayed && has_tip(tip) && hidden && disabled_tips, "Tooltip: Clear Solo delay, leave and View toggle in Wide");
+    DoubleClickAt(child, 1040, 30);
+    const bool compact_off = !has_tip(hover_clear(285, true));
+    leave_clear();
+    ClickAt(child, kViewButtonX, kTopMiddle);
+    ClickAt(child, 560, 161);                         // View > Show tooltips, on
+    const bool compact_on = has_tip(hover_clear(285, true));
+    leave_clear();
+    DoubleClickAt(child, kViewButtonX, kTopMiddle);
+    off.at = 0;
+    const bool read_off = controller->lpVtbl->setState(controller, off.AsStream()) == Steinberg_kResultOk;
+    const bool reload_off = !has_tip(hover_clear(300, true));
+    leave_clear();
+    Stream legacy;
+    legacy.bytes = off.bytes;
+    legacy.bytes.resize(20);
+    legacy.bytes[4] = 2;
+    const bool old_ok = controller->lpVtbl->setState(controller, legacy.AsStream()) == Steinberg_kResultOk;
+    const bool old_tips = has_tip(hover_clear(300, true));
+    leave_clear();
+    Report(compact_off && compact_on && read_off && reload_off && old_ok && old_tips && plugin.State() == original,
+           "Tooltip: Compact toggle, disabled state restored, v2 defaults to enabled, patch untouched");
+    DoubleClickAt(child, 1040, 30);
+    const bool compact = Compare(second, response()).samples == 0;
+    ClickAt(child, 275, 285);                        // disabled tap in Compact
+    ClickAt(child, 142, 285);                        // first tap in Compact
+    const bool switched = Compare(first, response()).samples == 0;
+    const bool escaped = view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0) == Steinberg_kResultTrue;
+    const bool restored = Compare(full, response()).samples == 0;
+    DoubleClickAt(child, kViewButtonX, kTopMiddle);
+    ClickAt(child, 366, 301);
+    ClickAt(child, 60, 300);                         // Clear Solo
+    Report(exclusive && compact && switched && escaped && restored && Compare(full, response()).samples == 0,
+           "Solo: normal click replaces selection, switching layouts retains it, Esc and Clear Solo restore mix");
+    ClickAt(child, 366, 301);
+    ClickAt(child, 310, 301);                        // select without turning off or ending Solo
+    const bool selection_keeps_solo = PixelIs(PictureOf(child, false), 358, 300, RGB(255,196,99));
+    DoubleClickAt(child, 310, 301);
+    DoubleClickAt(child, 310, 301);
+    const bool off_resets = Compare(full, response()).samples == 0;
+    ClickAt(child, 366, 301);
+    const bool reload = plugin.RecallState(bytes);
+    const auto after_reload = PictureOf(child, false);
+    const bool cleared = !PixelIs(after_reload, 358, 300, RGB(255,196,99));
+    Report(selection_keeps_solo && off_resets && reload && cleared, "Solo: switching off last monitored tap or recalling state clears selection");
+    plugin.Stop();
+    const bool started = plugin.Recall(PlaceOfName("611")) && plugin.Start(48000);
+    if (started) {
+        Pump(100);
+        ClickAt(child, 486, 301);
+        float in[512], l[512], r[512];
+        for (int b = 0; b < 22; ++b) {
+            for (int n = 0; n < 512; ++n) {
+                in[n] = 0.37f * static_cast<float>(std::sin((b * 512 + n) * 0.031));
+            }
+            plugin.Play(in, in, l, r, 512);
+        }
+        SendMessageW(child, WM_TIMER, 1, 0);
+        const Picture shot = PictureOf(child, false);
+        png::WriteRgb(paths.folder + "\\solo.png", shot.rgb.data(), shot.width, shot.height);
+        const bool gold = PixelIs(shot, 478, 300, RGB(255,196,99));
+        view->lpVtbl->removed(view);
+        child = nullptr;
+        view->lpVtbl->attached(view, frame.window, "HWND");
+        child = GetWindow(frame.window, GW_CHILD);
+        Report(gold && child && !PixelIs(PictureOf(child, false), 478, 300, RGB(255,196,99)),
+               "Solo: active S is visible in Wide and is cleared on closing the editor");
+    } else {
+        Report(false, "Solo: restart on 611");
+    }
+    close();
+}
+
+void CheckMeters(Module& module, HostContext& host, const Paths& paths) {
+    Handler handler;
+    Instance plugin;
+    const int patch = PlaceOfName("611");
+    if (!plugin.Make(module, host, &handler) || !plugin.Recall(patch, false, kLevelZeroStep - 12) || !plugin.Start(48000)) {
+        Report(false, "Meters: start");
+        return;
+    }
+    Frame frame;
+    frame.window = MakeHostWindow(1120, 700);
+    auto* controller = plugin.controller;
+    auto* view = controller->lpVtbl->createView(controller, "editor");
+    const auto close = [&]() {
+        if (view) {
+            view->lpVtbl->removed(view);
+            view->lpVtbl->setFrame(view, nullptr);
+            view->lpVtbl->release(view);
+        }
+        DestroyWindow(frame.window);
+        plugin.Stop();
+        plugin.Free();
+    };
+    void* object = nullptr;
+    if (!view || !frame.window || view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &object) != Steinberg_kResultOk) {
+        Report(false, "Meters: attach");
+        close();
+        return;
+    }
+    auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(object);
+    dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
+    dpi->lpVtbl->release(dpi);
+    view->lpVtbl->setFrame(view, frame.AsFrame());
+    view->lpVtbl->attached(view, frame.window, "HWND");
+    HWND child = GetWindow(frame.window, GW_CHILD);
+    if (!child) {
+        Report(false, "Meters: no child window");
+        close();
+        return;
+    }
+    Pump(80);
+    ClickAt(child, 392, 326);
+    const auto snap = [&](const char* name) {
+        SendMessageW(child, WM_TIMER, 1, 0);
+        const Picture pic = PictureOf(child, false);
+        png::WriteRgb(paths.folder + "\\" + name, pic.rgb.data(), pic.width, pic.height);
+        return pic;
+    };
+    const auto marker = [](const Picture& pic, int y, float peak) {
+        const float db = 20.0f * std::log10(peak);
+        const float ratio = db < -24.0f ? (db + 60.0f) / 108.0f : (db + 39.0f) / 45.0f;
+        const int x = 879 + static_cast<int>(std::lround(156.0f * ratio));
+        return PixelIs(pic, x, y, RGB(227, 236, 244));
+    };
+    const auto initial = plugin.State();
+    float left[512], right[512];
+    float peak_left = 0.0f, peak_right = 0.0f;
+    bool played = true;
+    for (int block = 0; block < 8; ++block) {
+        for (int i = 0; i < 512; ++i) {
+            const double phase = static_cast<double>(block * 512 + i) * 0.041;
+            left[i] = 0.72f * static_cast<float>(std::sin(phase));
+            right[i] = 0.27f * static_cast<float>(std::sin(phase * 1.37));
+        }
+        played = played && plugin.Play(left, right, left, right, 512) == Steinberg_kResultOk;
+        for (int i = 0; i < 512; ++i) {
+            peak_left = std::fmax(peak_left, std::fabs(left[i]));
+            peak_right = std::fmax(peak_right, std::fabs(right[i]));
+        }
+    }
+    const Picture active = snap("meters.png");
+    Report(played && marker(active, 211, 0.72f) && marker(active, 220, 0.27f)
+           && marker(active, 245, peak_left) && marker(active, 254, peak_right)
+           && plugin.State() == initial, "Meters: real input L/R before in-place writes; output L/R after -6 dB gain, no patch changes");
+    DoubleClickAt(child, 1040, 30);
+    const Picture small = snap("meters_compact.png");
+    const COLORREF mint = RGB(106, 241, 207);
+    Report(small.width == 628 && PixelIs(small, 414, 240, mint) && PixelIs(small, 414, 259, mint),
+           "Meters: active input and output retained in Compact");
+    DoubleClickAt(child, kViewButtonX, kTopMiddle);
+    plugin.Stop();
+    played = plugin.Recall(patch, true) && plugin.Start(48000);
+    for (int i = 0; i < 512; ++i) {
+        left[i] = right[i] = 0.0f;
+    }
+    left[4] = -1.1f;
+    right[410] = 0.5f;
+    played = played && plugin.Play(left, right, left, right, 512) == Steinberg_kResultOk;
+    left[4] = right[410] = 0.0f;
+    played = played && plugin.Play(left, right, left, right, 512) == Steinberg_kResultOk;
+    const Picture bypassed = snap("meters_over.png");
+    const COLORREF red = RGB(255, 103, 99);
+    Report(played && PixelIs(bypassed, 1040, 211, red) && PixelIs(bypassed, 1040, 245, red)
+           && !PixelIs(bypassed, 1040, 220, red) && !PixelIs(bypassed, 1040, 254, red)
+           && marker(bypassed, 220, 0.5f) && marker(bypassed, 254, 0.5f),
+           "Meters: bypass, one negative overload and a later quiet block between paints; independent channels");
+    Pump(220);
+    const Picture held = PictureOf(child, true);
+    Report(PixelIs(held, 1040, 211, red) && marker(held, 254, 0.5f), "Meters: peak hold and screen repaint");
+    Pump(3450);
+    const Picture quiet = snap("meters_idle.png");
+    const COLORREF empty = RGB(52,68,81);
+    Report(PixelIs(quiet, 884, 211, empty) && PixelIs(quiet, 884, 220, empty) && PixelIs(quiet, 884, 245, empty)
+           && PixelIs(quiet, 884, 254, empty) && !PixelIs(quiet, 1040, 211, red),
+           "Meters: decay to silence and reset overload even when the host stops callbacks");
+    close();
+}
+
+void CheckFlow(Module& module, HostContext& host, const Paths& paths) {
+    Handler handler;
+    Instance plugin;
+    if (!plugin.Make(module, host, &handler) || !plugin.Recall(PlaceOfName("611")) || !plugin.Start(48000.0)) {
+        Report(false, "Flow: create processor");
+        return;
+    }
+    auto* controller = plugin.controller;
+    auto* view = controller->lpVtbl->createView(controller, "editor");
+    Frame frame;
+    frame.window = MakeHostWindow(1120, 700);
+    const auto close = [&]() {
+        if (view) {
+            view->lpVtbl->removed(view);
+            view->lpVtbl->setFrame(view, nullptr);
+            view->lpVtbl->release(view);
+        }
+        DestroyWindow(frame.window);
+        plugin.Stop();
+        plugin.Free();
+    };
+    if (!view || !frame.window) {
+        Report(false, "Flow: create window");
+        close();
+        return;
+    }
+    void* scale_face = nullptr;
+    if (view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &scale_face) == Steinberg_kResultOk) {
+        auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(scale_face);
+        dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
+        dpi->lpVtbl->release(dpi);
+    }
+    view->lpVtbl->setFrame(view, frame.AsFrame());
+    view->lpVtbl->attached(view, frame.window, "HWND");
+    HWND child = GetWindow(frame.window, GW_CHILD);
+    const auto sized = [&](int width, int height) {
+        Steinberg_ViewRect size = {};
+        RECT rect = {};
+        return GetClientRect(child, &rect) && rect.right == width && rect.bottom == height
+            && view->lpVtbl->getSize(view, &size) == Steinberg_kResultOk && size.right == width && size.bottom == height;
+    };
+    if (!child || !sized(1120, 700)) {
+        Report(false, "Flow: default view size 1120 x 700");
+        close();
+        return;
+    }
+    const auto save = [&](const char* name) {
+        const Picture pic = PictureOf(child, false);
+        png::WriteRgb(paths.folder + "\\" + name, pic.rgb.data(), pic.width, pic.height);
+        return pic;
+    };
+    Pump(100);
+    const auto initial = plugin.State();
+    ClickAt(child, 392, 326);                        // TIME of tap 3
+    ClickAt(child, 1040, 30);
+    ClickAt(child, 1040, 141);                        // fourth item: Modern
+    Instance reference;
+    if (!reference.Make(module, host, nullptr) || !reference.Recall(PlaceOfName("611")) || !reference.Start(48000.0)) {
+        Report(false, "Flow: reference instance");
+        reference.Free();
+        close();
+        return;
+    }
+    const auto plot = [&]() { return PartOf(PictureOf(child, false), 73, 137, 712, 458); };
+    const auto toggle = [&]() {
+        ClickAt(child, 1040, 30);
+        ClickAt(child, 1040, 323);                    // Animate signal flow, above its sliders
+        SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+    };
+    const auto tick = [&]() { SendMessageW(child, WM_TIMER, 1, 0); };
+    const auto idle = plot();
+    bool identical = true;
+    int sample = 0;
+    const auto feed = [&](bool tone) {
+        float input[480] = {}, l[480], r[480], expected_l[480], expected_r[480];
+        for (int block = 0; block < 4; ++block) {
+            for (auto& value : input) {
+                value = tone ? static_cast<float>(0.38 * std::sin(sample * 0.031)) : 0.0f;
+                ++sample;
+            }
+            const auto a = plugin.Play(input, input, l, r, 480);
+            const auto b = reference.Play(input, input, expected_l, expected_r, 480);
+            identical = identical && a == Steinberg_kResultOk && a == b && !std::memcmp(l, expected_l, sizeof(l))
+                        && !std::memcmp(r, expected_r, sizeof(r));
+        }
+        tick();
+    };
+    feed(false);
+    const bool quiet = idle.Same(plot());
+    ClickAt(child, 1040, 30);
+    save("flow_menu.png");
+    ClickAt(child, 735, 30);
+    const bool capture = GetEnvironmentVariableW(L"MULTITAP_CAPTURE_FLOW", nullptr, 0) > 0;
+    const ULONGLONG start = GetTickCount64();
+    Picture first, second;
+    for (int frame_id = 0; frame_id < (capture ? 65 : 12); ++frame_id) {
+        const ULONGLONG due = start + 40 * frame_id, now = GetTickCount64();
+        if (now < due) {
+            Sleep(static_cast<DWORD>(due - now));
+        }
+        feed(true);
+        if (frame_id == 4) {
+            first = plot();
+        }
+        if (frame_id == 10) {
+            save("flow_live.png");
+            second = plot();
+        }
+        if (capture) {
+            char name[40];
+            std::snprintf(name, sizeof(name), "flow_%03d.png", frame_id);
+            save(name);
+        }
+    }
+    Report(quiet && !first.Same(idle) && !first.Same(second), "Flow: still in silence, moving on a live signal");
+    Report(identical && plugin.State() == initial, "Flow: wet and dry output bit-identical to a headless instance, patch untouched");
+    // Work in the real Modern menu with live pulses. The plot ends to the left of the controls.
+    const auto settings_are = [&](unsigned speed, unsigned brightness) {
+        Stream saved;
+        controller->lpVtbl->getState(controller, saved.AsStream());
+        return saved.bytes.size() == 60 && TakeNumber(saved.bytes.data() + 4) == 9
+            && TakeNumber(saved.bytes.data() + 44) == speed && TakeNumber(saved.bytes.data() + 48) == brightness;
+    };
+    ClickAt(child, 1040, 30);
+    const bool defaults = settings_are(100, 100);
+    DragFrom(child, 986, 372, 1036, 372);
+    ClickAt(child, 1036, 426);
+    const bool controls = settings_are(150, 150) && GetCapture() != child;
+    SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+    save("motion_settings.png");
+    TurnWheelAt(child, 974, 372, -1);
+    DragFrom(child, 1036, 426, 1086, 426, MK_SHIFT);
+    const bool fine = settings_are(145, 160);
+    DragFrom(child, 1031, 372, 800, 372);
+    DragFrom(child, 1046, 426, 1190, 426);
+    const bool limits = settings_are(25, 200);
+    feed(true);
+    Sleep(100);
+    feed(true);
+    const auto energy = [&](const Picture& pic) {
+        unsigned long long sum = 0;
+        if (pic.rgb.size() == idle.rgb.size()) {
+            for (std::size_t i = 0; i < pic.rgb.size(); ++i) {
+                sum += std::abs(static_cast<int>(pic.rgb[i]) - static_cast<int>(idle.rgb[i]));
+            }
+        }
+        return sum;
+    };
+    const auto bright = energy(plot());
+    ClickAt(child, 886, 426);
+    const auto dim = energy(plot());
+    const bool brightness = settings_are(25, 10) && bright > dim && dim > 0;
+    ClickAt(child, 1086, 372);
+    const bool high = settings_are(200, 10);
+    DoubleClickAt(child, 944, 372);
+    DoubleClickAt(child, 1036, 426);
+    const bool reset = settings_are(100, 100);
+    Report(defaults && controls && fine && limits && high && reset && brightness && identical && initial == plugin.State(),
+           "Motion: defaults %d, click/drag %d, wheel/Shift %d, limits %d/%d, reset %d, live brightness %d (%llu > %llu)",
+           defaults, controls, fine, limits, high, reset, brightness, bright, dim);
+    ClickAt(child, 1011, 372);
+    ClickAt(child, 1026, 426);
+    Stream custom;
+    controller->lpVtbl->getState(controller, custom.AsStream());
+    auto* prefs_controller = reference.controller;
+    custom.at = 0;
+    bool round_trip = settings_are(125,140) && prefs_controller->lpVtbl->setState(prefs_controller, custom.AsStream()) == Steinberg_kResultOk;
+    Stream roundtrip, invalid, unchanged, old, upgraded_motion;
+    prefs_controller->lpVtbl->getState(prefs_controller, roundtrip.AsStream());
+    invalid.bytes = old.bytes = custom.bytes;
+    invalid.bytes[48] = 201;
+    round_trip = round_trip && custom.bytes == roundtrip.bytes
+        && prefs_controller->lpVtbl->setState(prefs_controller, invalid.AsStream()) != Steinberg_kResultOk;
+    prefs_controller->lpVtbl->getState(prefs_controller, unchanged.AsStream());
+    old.bytes.resize(44);
+    old.bytes[4] = 6;
+    old.bytes[40] = 0;
+    const bool old_loaded = prefs_controller->lpVtbl->setState(prefs_controller, old.AsStream()) == Steinberg_kResultOk;
+    prefs_controller->lpVtbl->getState(prefs_controller, upgraded_motion.AsStream());
+    Report(round_trip && unchanged.bytes == custom.bytes && old_loaded && upgraded_motion.bytes.size() == 60
+           && TakeNumber(upgraded_motion.bytes.data() + 40) == 0 && TakeNumber(upgraded_motion.bytes.data() + 44) == 100
+           && TakeNumber(upgraded_motion.bytes.data() + 48) == 100, "Motion: v9 preferences, reject bad brightness, v6 off and defaults");
+    ClickAt(child, 735, 30);
+    toggle();
+    feed(true);
+    const bool stopped = idle.Same(plot());
+    ClickAt(child, 1040, 30);
+    ClickAt(child, 886, 372);
+    TurnWheelAt(child, 1040, 426, -2);
+    save("motion_off.png");
+    Report(settings_are(125,140) && initial == plugin.State(), "Motion: disabled controls leave preferences and audio alone");
+    ClickAt(child, 735, 30);
+    Stream disabled;
+    controller->lpVtbl->getState(controller, disabled.AsStream());
+    bool prefs = disabled.bytes.size() == 60 && TakeNumber(disabled.bytes.data() + 40) == 0;
+    auto* other = reference.controller;
+    disabled.at = 0;
+    prefs = prefs && other->lpVtbl->setState(other, disabled.AsStream()) == Steinberg_kResultOk;
+    Stream restored, legacy, upgraded;
+    other->lpVtbl->getState(other, restored.AsStream());
+    legacy.bytes = disabled.bytes;
+    legacy.bytes.resize(40);
+    legacy.bytes[4] = 5;
+    prefs = prefs && restored.bytes == disabled.bytes && other->lpVtbl->setState(other, legacy.AsStream()) == Steinberg_kResultOk;
+    other->lpVtbl->getState(other, upgraded.AsStream());
+    prefs = prefs && upgraded.bytes.size() == 60 && TakeNumber(upgraded.bytes.data() + 40) == 1;
+    toggle();
+    feed(true);
+    Sleep(120);
+    feed(true);
+    Report(stopped && prefs && !idle.Same(plot()) && settings_are(125,140) && initial == plugin.State(), "Flow: menu off %d, persisted setting %d, v5 default, resume", stopped, prefs);
+    Sleep(1150);
+    tick();
+    const bool settled = idle.Same(plot());
+    plugin.Stop();
+    bool bypass = plugin.Recall(PlaceOfName("611"), true) && plugin.Start(48000.0);
+    float tone[480], left[480], right[480];
+    for (auto& value : tone) {
+        value = 0.32f;
+    }
+    for (int i = 0; i < 12; ++i) {
+        plugin.Play(tone, tone, left, right, 480);
+        tick();
+    }
+    bypass = bypass && idle.Same(plot());
+    Report(settled && bypass, "Flow: no retained motion after host stop %d or during bypass %d", settled, bypass);
+    reference.Stop();
+    reference.Free();
+    close();
+}
+
+void CheckModern(Module& module, HostContext& host, const Paths& paths) {
+    Handler handler;
+    Instance plugin;
+    if (!plugin.Make(module, host, &handler) || !plugin.Recall(PlaceOfName("611")) || !plugin.Start(48000.0)) {
+        Report(false, "Modern: create processor");
+        return;
+    }
+    auto* controller = plugin.controller;
+    auto* view = controller->lpVtbl->createView(controller, "editor");
+    Frame frame;
+    frame.window = MakeHostWindow(1120, 700);
+    const auto close = [&]() {
+        if (view) {
+            view->lpVtbl->removed(view);
+            view->lpVtbl->setFrame(view, nullptr);
+            view->lpVtbl->release(view);
+        }
+        DestroyWindow(frame.window);
+        plugin.Stop();
+        plugin.Free();
+    };
+    if (!view || !frame.window) {
+        Report(false, "Modern: create window");
+        close();
+        return;
+    }
+    void* scale_face = nullptr;
+    if (view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &scale_face) == Steinberg_kResultOk) {
+        auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(scale_face);
+        dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
+        dpi->lpVtbl->release(dpi);
+    }
+    view->lpVtbl->setFrame(view, frame.AsFrame());
+    view->lpVtbl->attached(view, frame.window, "HWND");
+    HWND child = GetWindow(frame.window, GW_CHILD);
+    const auto sized = [&](int width, int height) {
+        Steinberg_ViewRect size = {};
+        RECT rect = {};
+        return GetClientRect(child, &rect) && rect.right == width && rect.bottom == height
+            && view->lpVtbl->getSize(view, &size) == Steinberg_kResultOk && size.right == width && size.bottom == height;
+    };
+    if (!child || !sized(1120, 700)) {
+        Report(false, "Modern: default view size 1120 x 700");
+        close();
+        return;
+    }
+    const auto save = [&](const char* name) {
+        const Picture pic = PictureOf(child, false);
+        png::WriteRgb(paths.folder + "\\" + name, pic.rgb.data(), pic.width, pic.height);
+        return pic;
+    };
+    Pump(100);
+    const auto initial = plugin.State();
+    ClickAt(child, 392, 326);                        // TIME of tap 3
+    ClickAt(child, 1040, 30);
+    ClickAt(child, 1040, 141);                        // fourth item: Modern
+    const COLORREF coral = RGB(255,147,107), gold = RGB(255,196,99);
+    const auto picked = [&](int band) { return PixelIs(PictureOf(child, false), 762 + 42 * band, 126, coral); };
+    const bool modern = picked(2);
+    Report(modern && initial == plugin.State(), "Modern: Wide -> Modern retains tap 3 and audio state");
+    if (!modern) {
+        save("modern_error.png");
+        close();
+        return;
+    }
+    const auto play = [&]() {
+        float in[512], left[512], right[512];
+        for (int b = 0; b < 26; ++b) {
+            for (int n = 0; n < 512; ++n) {
+                in[n] = 0.37f * static_cast<float>(std::sin((b * 512 + n) * 0.031));
+            }
+            plugin.Play(in, in, left, right, 512);
+        }
+        SendMessageW(child, WM_TIMER, 1, 0);
+    };
+    play();
+    const auto live = save("modern.png");
+    {
+        const auto before_about = plugin.State();
+        ClickAt(child, 80, 30);                   // the wordmark
+        const bool shown = AboutShown(save("about_modern.png"));
+        const bool escaped = view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0) == Steinberg_kResultTrue
+            && !AboutShown(PictureOf(child, false));
+        Report(shown && escaped && plugin.State() == before_about, "Modern: About opens from the wordmark %d, Escape closes it %d", shown, escaped);
+    }
+    // View lists the three palettes under PALETTE, each chosen directly (0.4.2): Mint, Sunset, Atavachron at 245, 269, 293.
+    const auto pick_palette = [&](int theme) {
+        ClickAt(child, 1040, 30);
+        ClickAt(child, 1010, 245 + 24 * theme);
+        SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+    };
+    const auto same_colour = [](const Picture& pic, int x, int y, int other_x, int other_y) {
+        const std::uint8_t* a = pic.rgb.data() + (static_cast<std::size_t>(y) * pic.width + x) * 3;
+        const std::uint8_t* b = pic.rgb.data() + (static_cast<std::size_t>(other_y) * pic.width + other_x) * 3;
+        return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+    };
+    pick_palette(2);
+    Stream cover;
+    controller->lpVtbl->getState(controller, cover.AsStream());
+    play();
+    const Picture cover_look = save("modern_atavachron.png");
+    const bool album_palette = cover.bytes.size() == 60 && TakeNumber(cover.bytes.data() + 56) == 2
+        && PixelIs(cover_look, 846, 126, RGB(226,74,59));
+    // The palette in use is marked like the layout in use (Modern, 141); the other two are not.
+    ClickAt(child, 1040, 30);
+    const Picture menu_look = save("view_menu_modern.png");
+    const bool marked = same_colour(menu_look, 1090, 293, 1090, 141) && !same_colour(menu_look, 1090, 293, 1090, 245)
+        && same_colour(menu_look, 1090, 245, 1090, 269);
+    ClickAt(child, 1040, 461);                     // About Atavachron..., the last item, under the sliders
+    const bool about_last = AboutShown(PictureOf(child, false));
+    view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0);
+    pick_palette(0);
+    Stream classic;
+    controller->lpVtbl->getState(controller, classic.AsStream());
+    const bool old_palette = classic.bytes.size() == 60 && TakeNumber(classic.bytes.data() + 56) == 0 &&
+        PixelIs(PictureOf(child, false), 846, 126, RGB(106,241,207));
+    pick_palette(0);                               // choosing the palette in use changes nothing
+    Stream again;
+    controller->lpVtbl->getState(controller, again.AsStream());
+    pick_palette(1);
+    Stream sunset;
+    controller->lpVtbl->getState(controller, sunset.AsStream());
+    Report(album_palette && marked && about_last && old_palette && again.bytes == classic.bytes && picked(2) &&
+           sunset.bytes.size() == 60 && TakeNumber(sunset.bytes.data() + 56) == 1 && plugin.State() == initial,
+           "View menu: palettes chosen directly - Atavachron %d marked %d, About last %d, mint %d, sunset; selection and processor state preserved",
+           album_palette, marked, about_last, old_palette);
+    Report(PixelIs(live, 900, 624, coral) && PixelIs(live, 900, 633, coral) && PixelIs(live, 900, 658, coral)
+           && PixelIs(live, 900, 667, coral), "Modern: stereo input and output");
+    int count = 0;
+    for (int i = 0; i < 8; ++i) {
+        ClickAt(child, 774 + 42 * i, 132);
+        count += picked(i) ? 1 : 0;
+    }
+    ClickAt(child, 157, 279);                        // tap 3 on the map
+    Report(count == 8 && picked(2) && initial == plugin.State(), "Modern: %d/8 selectors and node pick, patch untouched", count);
+    ClickAt(child, 963, 90);
+    ClickAt(child, 928, 435);
+    play();
+    const auto listening = save("modern_solo.png");
+    const bool solo = PixelIs(listening, 942, 85, gold);
+    ClickAt(child, 897, 132);
+    SendMessageW(child, WM_LBUTTONDOWN, MK_SHIFT | MK_LBUTTON, MAKELPARAM(963,90));
+    SendMessageW(child, WM_LBUTTONUP, MK_SHIFT, MAKELPARAM(963,90));
+    const auto two = PictureOf(child, false);
+    const bool pair = PixelIs(two, 855, 147, gold) && PixelIs(two, 897, 147, gold);
+    DoubleClickAt(child, 1040, 30);
+    const bool wide = PixelIs(PictureOf(child, false), 478, 300, gold);
+    DoubleClickAt(child, 1040, 30);
+    const bool back = picked(3);
+    ClickAt(child, 453, 93);
+    const bool cleared = !PixelIs(PictureOf(child, false), 942, 85, gold);
+    Report(solo && pair && wide && back && cleared && plugin.State() == initial,
+           "Modern: Solo %d, Shift %d, Wide %d, return %d, Clear %d", solo,pair,wide,back,cleared);
+    ClickAt(child, 858, 132);
+    const auto tips = [&]() {
+        SendMessageW(child, WM_MOUSEMOVE, 0, MAKELPARAM(574,90));
+        Sleep(400);
+        SendMessageW(child, WM_TIMER, 1, 0);
+        const bool shown = PixelIs(PictureOf(child, false), 525, 48, gold);
+        SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+        return shown;
+    };
+    const bool has_tip = tips();
+    ClickAt(child, 1040, 30);
+    ClickAt(child, 1040, 195);
+    const bool hidden = !tips();
+    ClickAt(child, 1040, 30);
+    ClickAt(child, 1040, 195);
+    Report(has_tip && hidden, "Modern: delayed tooltip %d and global suppression %d", has_tip, hidden);
+    int hot = 0;
+    const auto hover = [&](int x, int y) {
+        SendMessageW(child, WM_MOUSEMOVE, 0, MAKELPARAM(x, y));
+        hot += PixelIs(PictureOf(child, false), x, y, RGB(68,52,71)) ? 1 : 0;
+    };
+    for (int y : {172,248,304,360}) {
+        hover(762, y);
+    }
+    hover(932,172);
+    for (int page = 0; page < 3; ++page) {
+        ClickAt(child, 806 + 112 * page, 435);
+        for (int i = 0; i < (page ? 4 : 2); ++i) {
+            hover(762 + 170 * (i % 2), 467 + 54 * (i / 2));
+        }
+    }
+    SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+    save("modern_routing.png");
+    Report(hot == 15 && initial == plugin.State(), "Modern: %d/15 fields on inspector pages without patch changes", hot);
+    DoubleClickAt(child, 828, 194);
+    const bool notes = PixelIs(PictureOf(child, false), 600, 70, RGB(37,34,53));
+    ClickAt(child, 420, 580);
+    ClickAt(child, 671, 93);
+    const bool fit = PixelIs(PictureOf(child, false), 641, 84, RGB(99,51,59));
+    ClickAt(child, 671, 93);
+    Report(notes && fit && plugin.State() == initial, "Modern: note picker %d, Fit %d, state unchanged", notes, fit);
+    Steinberg_ViewRect larger = {0,0,1400,875}, normal = {0,0,1120,700};
+    view->lpVtbl->onSize(view, &larger);
+    Stream kept;
+    controller->lpVtbl->getState(controller, kept.AsStream());
+    const bool prefs = kept.bytes.size() == 60 && TakeNumber(kept.bytes.data() + 24) == 3
+        && TakeFloat(kept.bytes.data() + 36) == 1.25f && TakeFloat(kept.bytes.data() + 32) == 1.0f;
+    DoubleClickAt(child, 1300, 38);
+    const bool old_size = sized(1120, 700);
+    DoubleClickAt(child, 1040, 30);
+    const bool own_size = sized(1400, 875);
+    view->lpVtbl->onSize(view, &normal);
+    Instance fresh;
+    bool recalled = fresh.Make(module, host, nullptr) && prefs;
+    if (recalled) {
+        kept.at = 0;
+        auto* other = fresh.controller;
+        recalled = other->lpVtbl->setState(other, kept.AsStream()) == Steinberg_kResultOk;
+        Stream saved, legacy, truncated;
+        other->lpVtbl->getState(other, saved.AsStream());
+        Stream v8, invalid_theme, after;
+        v8.bytes = kept.bytes;
+        v8.bytes.resize(56);
+        v8.bytes[4] = 8;
+        invalid_theme.bytes = kept.bytes;
+        invalid_theme.bytes[56] = 3;                // 2 is Atavachron's palette from 0.4.0
+        bool old_theme = other->lpVtbl->setState(other, v8.AsStream()) == Steinberg_kResultOk &&
+            other->lpVtbl->setState(other, invalid_theme.AsStream()) != Steinberg_kResultOk;
+        other->lpVtbl->getState(other, after.AsStream());
+        auto expected = kept.bytes;
+        expected[56] = 0;
+        Report(old_theme && after.bytes == expected, "Palette: v8 retains mint colours and all zoom settings, bad theme rejected");
+        truncated.bytes = legacy.bytes = kept.bytes;
+        truncated.bytes.resize(59);
+        legacy.bytes.resize(36);
+        legacy.bytes[4] = 4;
+        legacy.bytes[24] = 2;
+        recalled = recalled && saved.bytes == kept.bytes && other->lpVtbl->setState(other, truncated.AsStream()) != Steinberg_kResultOk
+            && other->lpVtbl->setState(other, legacy.AsStream()) == Steinberg_kResultOk;
+        Stream upgraded;
+        other->lpVtbl->getState(other, upgraded.AsStream());
+        recalled = recalled && upgraded.bytes.size() == 60 && TakeNumber(upgraded.bytes.data() + 24) == 2
+            && TakeFloat(upgraded.bytes.data() + 36) == 1.0f;
+    }
+    fresh.Free();
+    Report(prefs && old_size && own_size && recalled, "Modern: independent 125%% scale, v9 recall and v4 Matrix upgrade");
+    const auto tap3 = [&]() {
+        std::vector<std::pair<int, ud::Patch>> edits;
+        EditedIn(plugin.State(), &edits);
+        for (const auto& edit : edits) {
+            if (edit.first == 611) {
+                return edit.second.band[2];
+            }
+        }
+        return ud::kPedalPatches.patch[PlaceOfName("611")].band[2];
+    };
+    const auto before = tap3();
+    DragFrom(child, 800, 279, 862, 279);
+    const auto moved = tap3();
+    DragFrom(child, 157, 279, 217, 279);
+    const auto panned = tap3();
+    Report(moved.feedback > before.feedback && panned.pan > moved.pan && panned.time_ms == before.time_ms,
+           "Modern: horizontal fader and graph pan, time preserved");
+    ClickAt(child, 921, 335);
+    const bool level = tap3().level == 5.0f;
+    DragFrom(child, 217, 279, 393, 472, MK_SHIFT);
+    const bool shifted = tap3().connect == 0;
+    DragFrom(child, 216, 307, 688, 336, MK_SHIFT);
+    const bool restored = tap3().connect == 2;
+    Report(level && shifted && restored, "Modern: click to set Level %d, Shift-drag to IN %d, reconnect %d", level,shifted,restored);
+    ClickAt(child, 570, 90);
+    ClickAt(child, 393, 472);                         // IN
+    const bool direct = tap3().connect == 0;
+    SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+    ClickAt(child, 570, 90);
+    ClickAt(child, 817, 132);                         // from tap 2
+    const bool wired = tap3().connect == 2;
+    ClickAt(child, 808, 543);
+    const bool input = tap3().input_on != before.input_on;
+    ClickAt(child, 921, 434);
+    DragFrom(child, 995, 486, 995, 462);
+    const bool depth = tap3().depth > before.depth;
+    ClickAt(child, 810, 434);
+    DragFrom(child, 800, 503, 800, 483);
+    const bool filter = tap3().low_cut > before.low_cut;
+    ClickAt(child, 1066, 91);
+    const bool off = !tap3().on;
+    ClickAt(child, 1066, 91);
+    Report(direct && wired && input && depth && filter && off && tap3().on,
+           "Modern: IN %d, source %d, input %d, depth %d, low cut %d, power %d", direct,wired,input,depth,filter,off);
+    {
+        const auto tap = [&](int band) {
+            std::vector<std::pair<int, ud::Patch>> edits;
+            EditedIn(plugin.State(), &edits);
+            for (const auto& edit : edits) {
+                if (edit.first == 611) {
+                    return edit.second.band[band];
+                }
+            }
+            return ud::kPedalPatches.patch[PlaceOfName("611")].band[band];
+        };
+        DoubleClickAt(child, 858, 132);                // selector 3
+        const bool key_off = !tap(2).on && picked(2);
+        DoubleClickAt(child, 858, 132);
+        const bool key_on = tap(2).on;
+        const bool tap2_was = tap(1).on;
+        ClickAt(child, 570, 90);                       // Connect
+        DoubleClickAt(child, 817, 132);                // source tap 2, double-clicked
+        const bool source_kept = tap(2).connect == 2 && tap(1).on == tap2_was && picked(2);
+        Report(key_off && key_on && source_kept,
+               "Modern: selector double click off %d, on %d, Connect double click keeps source on %d",
+               key_off, key_on, source_kept);
+    }
+    close();
+}
+
+void CheckMatrix(Module& module, HostContext& host, const Paths& paths) {
+    Handler handler;
+    Instance plugin;
+    if (!plugin.Make(module, host, &handler) || !plugin.Recall(PlaceOfName("611")) || !plugin.Start(48000.0)) {
+        Report(false, "Matrix: create processor");
+        return;
+    }
+    auto* controller = plugin.controller;
+    auto* view = controller->lpVtbl->createView(controller, "editor");
+    Frame frame;
+    frame.window = MakeHostWindow(1120, 700);
+    const auto close = [&]() {
+        if (view) {
+            view->lpVtbl->removed(view);
+            view->lpVtbl->setFrame(view, nullptr);
+            view->lpVtbl->release(view);
+        }
+        DestroyWindow(frame.window);
+        plugin.Stop();
+        plugin.Free();
+    };
+    if (!view || !frame.window) {
+        Report(false, "Matrix: create window");
+        close();
+        return;
+    }
+    void* scale_face = nullptr;
+    if (view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &scale_face) == Steinberg_kResultOk) {
+        auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(scale_face);
+        dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
+        dpi->lpVtbl->release(dpi);
+    }
+    view->lpVtbl->setFrame(view, frame.AsFrame());
+    view->lpVtbl->attached(view, frame.window, "HWND");
+    HWND child = GetWindow(frame.window, GW_CHILD);
+    const auto sized = [&](int width, int height) {
+        Steinberg_ViewRect size = {};
+        RECT rect = {};
+        return GetClientRect(child, &rect) && rect.right == width && rect.bottom == height
+            && view->lpVtbl->getSize(view, &size) == Steinberg_kResultOk && size.right == width && size.bottom == height;
+    };
+    if (!child || !sized(1120, 700)) {
+        Report(false, "Matrix: default view size 1120 x 700");
+        close();
+        return;
+    }
+    const auto save = [&](const char* name) {
+        const Picture pic = PictureOf(child, false);
+        png::WriteRgb(paths.folder + "\\" + name, pic.rgb.data(), pic.width, pic.height);
+        return pic;
+    };
+    Pump(100);
+    const auto initial = plugin.State();
+    ClickAt(child, 392, 326);                        // TIME of tap 3
+    ClickAt(child, 1040, 30);
+    ClickAt(child, 1040, 117);                       // third item: Matrix
+    const auto shot = PictureOf(child, false);
+    const bool matrix = PixelIs(shot, 432, 88, RGB(205,67,25));
+    Report(matrix && initial == plugin.State(), "Matrix: Wide -> Matrix retains tap 3 and audio state");
+    if (!matrix) {
+        save("matrix_error.png");
+        close();
+        return;
+    }
+    int count = 0;
+    for (int row = 0; row < 15; ++row) {
+        const int y = 125 + 30 * row + 6 * ((row >= 5) + (row >= 7) + (row >= 12));
+        for (int col = 0; col < 8; ++col) {
+            const int x = 192 + 114 * col;
+            SendMessageW(child, WM_MOUSEMOVE, 0, MAKELPARAM(x + 57, y));
+            if (PixelIs(PictureOf(child, false), x + 9, y, RGB(219,236,230))) {
+                ++count;
+            }
+        }
+    }
+    SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+    Report(count == 120 && plugin.State() == initial, "Matrix: %d / 120 cell hover targets match the visible rows", count);
+    const auto play = [&]() {
+        float in[512], left[512], right[512];
+        for (int b = 0; b < 26; ++b) {
+            for (int n = 0; n < 512; ++n) {
+                in[n] = 0.37f * static_cast<float>(std::sin((b * 512 + n) * 0.031));
+            }
+            plugin.Play(in, in, left, right, 512);
+        }
+        SendMessageW(child, WM_TIMER, 1, 0);
+    };
+    play();
+    const auto live = save("matrix.png");
+    {
+        const auto before_about = plugin.State();
+        ClickAt(child, 80, 30);                   // the wordmark
+        const bool shown = AboutShown(save("about_matrix.png"));
+        const bool escaped = view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0) == Steinberg_kResultTrue
+            && !AboutShown(PictureOf(child, false));
+        Report(shown && escaped && plugin.State() == before_about, "Matrix: About opens from the wordmark %d, Escape closes it %d", shown, escaped);
+    }
+    const auto teal = RGB(31,130,114);
+    Report(PixelIs(live, 900, 624, teal) && PixelIs(live, 900, 633, teal) && PixelIs(live, 900, 658, teal)
+           && PixelIs(live, 900, 667, teal), "Matrix: live stereo IN and OUT in the footer");
+    ClickAt(child, 516, 88);
+    play();
+    const auto audition = save("matrix_solo.png");
+    const bool gold = PixelIs(audition, 508, 87, RGB(246,183,70));
+    SendMessageW(child, WM_MOUSEMOVE, 0, MAKELPARAM(60, 88));
+    Sleep(400);
+    SendMessageW(child, WM_TIMER, 1, 0);
+    const auto tip = save("matrix_tip.png");
+    const bool clear_tip = PixelIs(tip, 21, 48, RGB(255,196,99));
+    SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+    DoubleClickAt(child, 1040, 30);
+    const bool wide_solo = PixelIs(PictureOf(child, false), 478, 300, RGB(255,196,99));
+    DoubleClickAt(child, 1040, 30);
+    ClickAt(child, 60, 88);
+    const bool cleared = !PixelIs(PictureOf(child, false), 508, 87, RGB(246,183,70));
+    Report(gold && clear_tip && wide_solo && cleared && initial == plugin.State(),
+           "Matrix: Solo %d, tooltip %d, Solo retained on last-view toggle %d, Clear Solo %d", gold,clear_tip,wide_solo,cleared);
+    ClickAt(child, 1040, 31);
+    save("view_menu_matrix.png");
+    ClickAt(child, 1040, 195);                       // tips off
+    SendMessageW(child, WM_MOUSEMOVE, 0, MAKELPARAM(1040, 31));
+    Sleep(400);
+    SendMessageW(child, WM_TIMER, 1, 0);
+    const Picture no_tip = PictureOf(child, false);
+    SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+    ClickAt(child, 1040, 31);
+    ClickAt(child, 1040, 195);
+    SendMessageW(child, WM_MOUSEMOVE, 0, MAKELPARAM(1040, 31));
+    Sleep(400);
+    SendMessageW(child, WM_TIMER, 1, 0);
+    const Picture yes_tip = PictureOf(child, false);
+    SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+    Report(!PartOf(no_tip, 700, 57, 1110, 89).Same(PartOf(yes_tip, 700, 57, 1110, 89)), "Matrix: View toggles tooltips");
+    Steinberg_ViewRect larger = {0, 0, 1400, 875};
+    view->lpVtbl->onSize(view, &larger);
+    Stream kept;
+    controller->lpVtbl->getState(controller, kept.AsStream());
+    const bool prefs = kept.bytes.size() == 60 && TakeNumber(kept.bytes.data() + 24) == 2
+        && TakeNumber(kept.bytes.data() + 28) == 1 && TakeFloat(kept.bytes.data() + 32) == 1.25f;
+    DoubleClickAt(child, 1300, 38);
+    const bool old_size = sized(1120, 700);
+    DoubleClickAt(child, 1040, 30);
+    const bool own_size = sized(1400, 875);
+    Instance fresh;
+    bool recalled = fresh.Make(module,host,nullptr);
+    if (recalled) {
+        kept.at = 0;
+        auto* other = fresh.controller;
+        recalled = other->lpVtbl->setState(other, kept.AsStream()) == Steinberg_kResultOk;
+        Stream returned;
+        other->lpVtbl->getState(other, returned.AsStream());
+        recalled = recalled && kept.bytes == returned.bytes;
+        Stream legacy;
+        legacy.bytes = kept.bytes;
+        legacy.bytes.resize(24);
+        legacy.bytes[4] = 3;
+        recalled = recalled && other->lpVtbl->setState(other, legacy.AsStream()) == Steinberg_kResultOk;
+        Stream upgraded;
+        other->lpVtbl->getState(other, upgraded.AsStream());
+        recalled = recalled && upgraded.bytes.size() == 60 && TakeNumber(upgraded.bytes.data()+24) == 1;
+        fresh.Free();
+    }
+    Report(prefs && old_size && own_size && recalled, "Matrix: separate 125%% zoom, history and v3 project compatibility");
+    Steinberg_ViewRect normal = {0, 0, 1120, 700};
+    view->lpVtbl->onSize(view, &normal);
+    DoubleClickAt(child, 477, 125);
+    save("matrix_notes.png");
+    ClickAt(child, 1000, 480);
+    ClickAt(child, 915, 31);
+    save("matrix_controls.png");
+    ClickAt(child, 915, 31);
+    ClickAt(child, 400, 31);
+    save("matrix_presets.png");
+    ClickAt(child, 400, 31);
+    const auto tap3 = [&]() {
+        std::vector<std::pair<int, ud::Patch>> edits;
+        EditedIn(plugin.State(), &edits);
+        for (const auto& edit : edits) {
+            if (edit.first == 611) {
+                return edit.second.band[2];
+            }
+        }
+        return ud::kPedalPatches.patch[PlaceOfName("611")].band[2];
+    };
+    const auto before = tap3();
+    DragFrom(child, 477, 245, 477, 231);             // Feedback, not the old Tap row
+    const auto after = tap3();
+    ClickAt(child, 477, 563);                       // input toggle, last row
+    const auto switched = tap3();
+    Report(before.feedback != after.feedback && before.tap == after.tap && before.time_ms == after.time_ms
+           && before.input_on != switched.input_on, "Matrix: reordered Feedback drag and bottom Input switch edit the correct fields");
+    close();
+}
+
+void CheckWide(Module& module, HostContext& host, const Paths& paths) {
+    Handler handler;
+    Instance plugin;
+    if (!plugin.Make(module, host, &handler) || !plugin.Recall(PlaceOfName("611")) || !plugin.Start(48000.0)) {
+        Report(false, "Wide: create processor");
+        return;
+    }
+    auto* controller = plugin.controller;
+    auto* view = controller->lpVtbl->createView(controller, "editor");
+    Frame frame;
+    frame.window = MakeHostWindow(1120, 700);
+    const auto close = [&]() {
+        if (view) {
+            view->lpVtbl->removed(view);
+            view->lpVtbl->setFrame(view, nullptr);
+            view->lpVtbl->release(view);
+        }
+        DestroyWindow(frame.window);
+        plugin.Stop();
+        plugin.Free();
+    };
+    if (!view || !frame.window) {
+        Report(false, "Wide: create window");
+        close();
+        return;
+    }
+    void* scale_face = nullptr;
+    if (view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &scale_face) == Steinberg_kResultOk) {
+        auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(scale_face);
+        dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
+        dpi->lpVtbl->release(dpi);
+    }
+    view->lpVtbl->setFrame(view, frame.AsFrame());
+    view->lpVtbl->attached(view, frame.window, "HWND");
+    HWND child = GetWindow(frame.window, GW_CHILD);
+    const auto sized = [&](int width, int height) {
+        Steinberg_ViewRect size = {};
+        RECT rect = {};
+        return GetClientRect(child, &rect) && rect.right == width && rect.bottom == height
+            && view->lpVtbl->getSize(view, &size) == Steinberg_kResultOk && size.right == width && size.bottom == height;
+    };
+    if (!child || !sized(1120, 700)) {
+        Report(false, "Wide: default view size 1120 x 700");
+        close();
+        return;
+    }
+    const auto save = [&](const char* name) {
+        const Picture pic = PictureOf(child, false);
+        png::WriteRgb(paths.folder + "\\" + name, pic.rgb.data(), pic.width, pic.height);
+        return pic;
+    };
+    Pump(100);
+    const auto initial = plugin.State();
+    ClickAt(child, 392, 326);                        // TIME of tap 3
+    const Picture wide = save("wide.png");
+    const bool selected = PixelIs(wide, 393, 300, RGB(40,85,79));
+    Report(selected && initial == plugin.State(), "Wide: real 1120 x 700 vector editor, choosing tap 3 does not change the audio state");
+    {
+        const bool hidden = !AboutShown(PictureOf(child, false));
+        ClickAt(child, 80, 30);                       // the wordmark
+        const bool by_logo = AboutShown(save("about_wide.png"));
+        ClickAt(child, 392, 326);                     // a click on a value only closes the card
+        const bool away = !AboutShown(PictureOf(child, false)) && plugin.State() == initial;
+        ClickAt(child, 1040, 30);
+        ClickAt(child, 1040, 225);                    // View > About Atavachron..., the last item
+        const bool by_menu = AboutShown(PictureOf(child, false));
+        const bool escaped = view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0) == Steinberg_kResultTrue
+            && !AboutShown(PictureOf(child, false));
+        ClickAt(child, 80, 30);
+        DoubleClickAt(child, 392, 326);               // its closing double click restores no value
+        const bool twice = !AboutShown(PictureOf(child, false)) && plugin.State() == initial;
+        Report(hidden && by_logo && away && by_menu && escaped && twice,
+               "About: wordmark %d, click away edits nothing %d, View menu %d, Escape %d, closing double click %d",
+               by_logo, away, by_menu, escaped, twice);
+    }
+    // Sample both margins of all rows, including the strip below S. The other
+    // seven taps must remain unselected as focus moves across the matrix.
+    const auto full_column = [](const Picture& pic, int selected_tap) {
+        for (int tap = 0; tap < ud::kBands; ++tap) {
+            const int left = 144 + 120 * tap;
+            for (int row = 0; row < 15; ++row) {
+                const int y = 326 + 21 * row;
+                for (int x : {left + 8, left + 104, left + 115}) {
+                    if (PixelIs(pic, x, y, RGB(30, 53, 57)) != (tap == selected_tap)) return false;
+                }
+            }
+        }
+        return true;
+    };
+    int full_columns = 0;
+    for (int tap = 0; tap < ud::kBands; ++tap) {
+        ClickAt(child, 194 + 120 * tap, 301);
+        if (full_column(PictureOf(child, false), tap)) ++full_columns;
+    }
+    ClickAt(child, 606, 301); // Tap 04 Solo also selects the entire column.
+    const auto solo_four = PictureOf(child, false);
+    ClickAt(child, 606, 301);
+    const auto normal_four = save("wide-tap04.png");
+    const bool solo_column = full_column(solo_four, 3) && PixelIs(solo_four, 598, 300, RGB(255,196,99));
+    const bool normal_column = full_column(normal_four, 3) && !PixelIs(normal_four, 598, 300, RGB(255,196,99));
+    Report(full_columns == ud::kBands && solo_column && normal_column && initial == plugin.State(),
+           "Wide: full tap selection under Solo %d/8, solo on/off %d/%d, unchanged sound", full_columns, solo_column, normal_column);
+    ClickAt(child, 434, 301); // Restore tap 3 for the following tests.
+    // Check the gold accent stripe at the edge of the actual in-window tooltip. Test both the
+    // top and the bottom of the window, where a popup anchored on the wrong side would be clipped.
+    const auto tip_at = [&](int x, int y, const char* picture) {
+        SendMessageW(child, WM_MOUSEMOVE, 0, MAKELPARAM(x, y));
+        Sleep(395);
+        SendMessageW(child, WM_TIMER, 1, 0);
+        const Picture result = picture ? save(picture) : PictureOf(child, false);
+        SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+        const COLORREF gold = RGB(255,196,99);
+        for (int row = 5; row + 29 < result.height; ++row) {
+            for (int col = 5; col < result.width - 4; ++col) {
+                if (PixelIs(result, col, row, gold) && PixelIs(result, col + 2, row + 29, gold)
+                    && PixelIs(result, col + 4, row + 10, RGB(25,33,42))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    const bool navigation_tips = tip_at(165, 31, nullptr) && tip_at(195, 31, nullptr) && tip_at(350, 31, nullptr)
+        && tip_at(830, 31, nullptr) && tip_at(915, 31, nullptr) && tip_at(1040, 31, "tips_view.png");
+    const bool matrix_tips = tip_at(430, 300, nullptr) && tip_at(484, 300, "tips_solo.png")
+        && tip_at(1086, 300, nullptr) && tip_at(444, 326, nullptr) && tip_at(1040, 662, "tips_sync.png");
+    ClickAt(child, 350, 31);
+    bool preset_tips = true;
+    for (int x : {275, 395, 515, 635, 755}) {
+        preset_tips = tip_at(x, 66, x == 395 ? "tips_presets.png" : nullptr) && preset_tips;
+    }
+    ClickAt(child, 350, 31);
+    ClickAt(child, 915, 31);
+    const bool control_tips = tip_at(1089, 69, nullptr) && tip_at(865, 159, "tips_controls.png");
+    ClickAt(child, 915, 31);
+    Report(navigation_tips && matrix_tips && preset_tips && control_tips && plugin.State() == initial,
+           "Expert tooltips: toolbar %d, matrix and sync %d, preset actions %d, controls %d; patch unchanged",
+           navigation_tips, matrix_tips, preset_tips, control_tips);
+    int responsive = 0;
+    for (int row = 0; row < 15; ++row) {
+        for (int column = 0; column < 8; ++column) {
+            const int x = 144 + column * 120, y = 326 + row * 21;
+            SendMessageW(child, WM_MOUSEMOVE, 0, MAKELPARAM(x + 60, y));
+            const Picture highlighted = PictureOf(child, false);
+            if (PixelIs(highlighted, x + 8, y, RGB(42,60,72))) {
+                ++responsive;
+            }
+        }
+    }
+    SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+    Report(responsive == 120 && plugin.State() == initial, "Wide: %d / 120 matrix cells react at their own coordinates without editing a patch", responsive);
+    ClickAt(child, 1040, 30);
+    ClickAt(child, 1040, 93);                        // second item, Expert Compact
+    const bool compact = sized(628, 608);
+    save("compact.png");
+    {
+        // The selected column: warm tint over its whole height, an amber rule under its header.
+        const auto column_lit = [&](const Picture& shot, int band) {
+            const int left = 88 + 66 * band;
+            int tinted = 0, plain = 0;
+            for (int y = 300; y < 560; ++y) {
+                tinted += PixelIs(shot, left + 4, y, RGB(50,43,31)) ? 1 : 0;
+                plain += PixelIs(shot, left + 70, y, RGB(50,43,31)) ? 1 : 0;
+            }
+            return tinted > 200 && plain == 0 && PixelIs(shot, left + 30, 295, RGB(255,170,0));
+        };
+        const bool third = column_lit(PictureOf(child, false), 2);
+        ClickAt(child, 88 + 66 * 4 + 20, 285);         // band 5 header: selects it
+        const bool fifth = column_lit(PictureOf(child, false), 4);
+        ClickAt(child, 88 + 66 * 2 + 20, 285);
+        const bool back = column_lit(PictureOf(child, false), 2);
+        Report(third && fifth && back && plugin.State() == initial,
+               "Compact: selected column tint and amber rule on tap 3 %d, follows tap 5 %d, back %d", third, fifth, back);
+    }
+    const bool compact_tips = tip_at(kViewButtonX, kTopMiddle, "tips_compact.png") && tip_at(143, 285, nullptr) && tip_at(580, 583, nullptr);
+    ClickAt(child, kViewButtonX, kTopMiddle);
+    save("view_menu_compact.png");
+    ClickAt(child, 560, 161);
+    const bool all_off = !tip_at(kViewButtonX, kTopMiddle, nullptr) && !tip_at(143, 285, nullptr);
+    ClickAt(child, kViewButtonX, kTopMiddle);
+    ClickAt(child, 560, 161);
+    Report(compact_tips && all_off && initial == plugin.State(), "Expert tooltips: Compact, Show tooltips off and patch unchanged");
+    {
+        ClickAt(child, kViewButtonX, kTopMiddle);
+        ClickAt(child, 560, 187);                     // View > About Atavachron..., the last item
+        const bool shown = AboutShown(save("about_compact.png"));
+        ClickAt(child, 500, 590);
+        Report(shown && !AboutShown(PictureOf(child, false)) && initial == plugin.State(),
+               "Compact: About from the View menu %d, a click closes it", shown);
+    }
+    DoubleClickAt(child, kViewButtonX, kTopMiddle);
+    const bool restored = sized(1120, 700) && PixelIs(PictureOf(child, false), 393, 300, RGB(40,85,79));
+    frame.refuse = true;
+    DoubleClickAt(child, 1040, 30);
+    const bool rejected = sized(1120, 700);
+    frame.refuse = false;
+    Report(compact && restored && rejected && plugin.State() == initial,
+           "Wide: View menu, double-click return, tap preserved, rejected resize leaves view and sound intact");
+    Steinberg_ViewRect larger = {0, 0, 1400, 875};
+    view->lpVtbl->onSize(view, &larger);
+    const bool wide_zoom = sized(1400, 875);
+    DoubleClickAt(child, 1300, 38);
+    const bool compact_zoom = sized(628, 608);
+    Steinberg_ViewRect small = {0, 0, 942, 912};
+    view->lpVtbl->onSize(view, &small);
+    DoubleClickAt(child, 889, 37);                 // View at 1.5 x: 855 to 924
+    Stream kept;
+    controller->lpVtbl->getState(controller, kept.AsStream());
+    const bool prefs = kept.bytes.size() == 60 && TakeNumber(kept.bytes.data() + 4) == 9
+        && TakeNumber(kept.bytes.data() + 20) == 1 && TakeNumber(kept.bytes.data() + 12) == 1
+        && TakeFloat(kept.bytes.data() + 8) == 1.5f && TakeFloat(kept.bytes.data() + 16) == 1.25f;
+    Report(wide_zoom && compact_zoom && prefs && sized(1400, 875), "Wide: separate 125%% Wide and 150%% Compact sizes in controller state");
+    Instance reopened;
+    bool recall_ok = reopened.Make(module, host, nullptr);
+    if (recall_ok) {
+        Stream stored;
+        stored.bytes = kept.bytes;
+        auto* other = reopened.controller;
+        recall_ok = other->lpVtbl->setState(other, stored.AsStream()) == Steinberg_kResultOk;
+        Stream truncated;
+        truncated.bytes = kept.bytes;
+        truncated.bytes.resize(16);
+        recall_ok = recall_ok && other->lpVtbl->setState(other, truncated.AsStream()) != Steinberg_kResultOk;
+        Stream returned;
+        other->lpVtbl->getState(other, returned.AsStream());
+        recall_ok = recall_ok && returned.bytes == kept.bytes;
+        reopened.Free();
+    }
+    Report(recall_ok, "Wide: controller state recalled with both zoom values; truncated extension rejected atomically");
+    Steinberg_ViewRect normal = {0,0,1120,700};
+    view->lpVtbl->onSize(view, &normal);
+    const auto tap3 = [&]() {
+        std::vector<std::pair<int, ud::Patch>> edits;
+        EditedIn(plugin.State(), &edits);
+        for (const auto& e : edits) {
+            if (e.first == 611) {
+                return e.second.band[2];
+            }
+        }
+        return ud::kPedalPatches.patch[PlaceOfName("611")].band[2];
+    };
+    const auto original = tap3();
+    DragFrom(child, 444, 388, 444, 374);              // FEEDBACK of tap 3
+    const auto edited = tap3();
+    DragFrom(child, 158, 161, 222, 161);              // tap 3 on the map, horizontal only
+    const auto moved = tap3();
+    Report(original.feedback != edited.feedback && moved.feedback == edited.feedback && moved.pan > original.pan
+           && moved.time_ms == original.time_ms, "Wide: drag feedback in matrix and pan in directed graph; time preserved");
+    DoubleClickAt(child, 444, 326);
+    save("wide_notes.png");
+    ClickAt(child, 1100, 500);
+    ClickAt(child, 905, 30);
+    save("wide_controls.png");
+    ClickAt(child, 905, 30);
+    ClickAt(child, 390, 30);
+    save("wide_presets.png");
+    close();
+}
+
+void CheckWindow(Module& module, HostContext& host, const Paths& paths) {
+    Handler handler;
+    Instance plugin;
+    const int first = PlaceOfName("533");
+    if (!plugin.Make(module, host, &handler) || !plugin.Recall(first) || !plugin.Start(48000.0)) {
+        Report(false, "the window: the plug-in starts");
+        return;
+    }
+    Audio audio;
+    handler.forward_to = &audio.wanted;
+    handler.forward_level_to = &audio.wanted_level;
+    handler.forward_controls_to = audio.wanted_control;
+    audio.Start(plugin);
+    Steinberg_Vst_IEditController* controller = plugin.controller;
+    const auto shown_value = [&]() { return controller->lpVtbl->getParamNormalized(controller, kPatchParameter); };
+    const auto shown_level = [&]() { return controller->lpVtbl->getParamNormalized(controller, kLevelParameter); };
+    const auto playing = [&](int place) {            // what the processor would write into a project now: the patch ...
+        const std::vector<unsigned char> state = plugin.State();
+        return state.size() >= 24 && static_cast<int>(TakeNumber(state.data() + 8)) == NumberOf(place);
+    };
+    const auto level_played = [&](int step) {        // ... and LEVEL
+        const std::vector<unsigned char> state = plugin.State();
+        return state.size() >= 24 && static_cast<long>(static_cast<std::int32_t>(TakeNumber(state.data() + 20))) == std::lround(DbOfLevel(step) * 10.0f);
+    };
+
+    LoadCompact(controller);
+    Steinberg_IPlugView* view = controller->lpVtbl->createView(controller, "editor");
+    if (view == nullptr) {
+        Report(false, "the window: createView(\"editor\") gives a view");
+        audio.Stop();
+        plugin.Stop();
+        plugin.Free();
+        return;
+    }
+    void* object = nullptr;
+    const bool scales = view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &object) == Steinberg_kResultOk;
+    Steinberg_IPlugViewContentScaleSupport* scaling = static_cast<Steinberg_IPlugViewContentScaleSupport*>(object);
+    Steinberg_ViewRect size = {};
+    const bool sized = view->lpVtbl->getSize(view, &size) == Steinberg_kResultOk && size.left == 0 && size.top == 0;
+    const double scale = size.right / static_cast<double>(kViewWidth);
+    const bool kinds = view->lpVtbl->isPlatformTypeSupported(view, "HWND") == Steinberg_kResultTrue
+        && view->lpVtbl->isPlatformTypeSupported(view, "NSView") != Steinberg_kResultTrue
+        && view->lpVtbl->canResize(view) == Steinberg_kResultTrue;
+    // A size the host would give becomes one of the window's own - its proportions, 75 .. 200 % in steps of 5 %, by
+    // the side that has moved further -, wherever the host puts it.
+    Steinberg_ViewRect asked_size = {10, 20, 900, 700}, tiny = {0, 0, 10, 10}, huge = {0, 0, 5000, 5000}, taller = {0, 0, 628, 760};
+    const auto same = [](const Steinberg_ViewRect& one, Steinberg_ViewRect other) {
+        return one.left == other.left && one.top == other.top && one.right == other.right && one.bottom == other.bottom;
+    };
+    const bool own_sizes = view->lpVtbl->checkSizeConstraint(view, &asked_size) == Steinberg_kResultTrue
+        && view->lpVtbl->checkSizeConstraint(view, &tiny) == Steinberg_kResultTrue
+        && view->lpVtbl->checkSizeConstraint(view, &huge) == Steinberg_kResultTrue
+        && view->lpVtbl->checkSizeConstraint(view, &taller) == Steinberg_kResultTrue
+        && (size.right != kViewWidth || (same(asked_size, {10, 20, 889, 871}) && same(tiny, {0, 0, 471, 456}) && same(huge, {0, 0, 1256, 1216})
+                                         && same(taller, {0, 0, 785, 760})));
+    Frame frame;
+    frame.window = MakeHostWindow(size.right, size.bottom);
+    view->lpVtbl->setFrame(view, frame.AsFrame());
+    const bool attached = view->lpVtbl->attached(view, frame.window, "HWND") == Steinberg_kResultOk;
+    HWND child = GetWindow(frame.window, GW_CHILD);
+    RECT child_size = {};
+    if (child != nullptr) {
+        GetClientRect(child, &child_size);
+    }
+    const bool built = attached && child != nullptr && child_size.right == size.right && child_size.bottom == size.bottom
+        && GetWindow(child, GW_CHILD) == nullptr && GetFocus() != child;
+    Report(scales && sized && kinds && own_sizes && built && (scale != 1.0 || size.bottom == kViewHeight),
+           "the window: %d x %d at a scale of %.2f, one child of the host's window, and it does not take the keyboard; it can be resized, and a size asked for becomes one of its own (890 x 680: 140 %%, 879 x 851; 10 x 10: 75 %%; 5000 x 5000: 200 %%; only taller, 760: 125 %%)",
+           size.right, size.bottom, scale);
+    if (!built) {
+        audio.Stop();
+        plugin.Stop();
+        plugin.Free();
+        return;
+    }
+    if (scale != 1.0) {
+        Note("the screen is at a scale of %.2f: the window's pixels are not looked at, only what the host is told", scale);
+    }
+    const bool look = scale == 1.0;
+
+    const auto named = [&](int place) { return ShownName(child) == LabelOf(place); };
+    const auto name_part = [&](const Picture& picture) { return PartOf(picture, kNameLeft, kTopTop, kNameRight, kTopBottom); };
+    const auto painted_after = [&](int milliseconds) {      // what is on the screen once the window has had time to paint
+        Pump(milliseconds);
+        return PictureOf(frame.window, true);
+    };
+
+    // What it paints: the patch along the top - its name the window's own text -, its list closed, LEVEL at 0 dB.
+    const Picture painted = painted_after(300);
+    const Picture printed = PictureOf(child, false);
+    png::WriteRgb(paths.folder + "\\window.png", painted.rgb.data(), painted.width, painted.height);
+    Report(named(first) && (!look || (!ListShown(painted) && LevelBarShows(painted, kLevelZeroStep))) && Apart(painted, printed) <= 8,
+           "painted on the screen's surface it shows 533 along the top, its list closed, LEVEL's bar at 0 dB; printed, it is the same picture but for the smoothing of letters (%d of 255 apart)",
+           Apart(painted, printed));
+
+    // The list. A click on the name drops it down, 533 marked in its middle. The wheel turned far up brings the first
+    // row to the top; a click on the seventh row then is the seventh patch: the host is told (and hands the value to
+    // process()), the pedal plays it, the list closes, the name is the seventh patch's.
+    ClickAt(child, kNameX, kTopMiddle);
+    const Picture dropped = painted_after(100);
+    png::WriteRgb(paths.folder + "\\window_list.png", dropped.rgb.data(), dropped.width, dropped.height);
+    const bool drops = !look || (ListShown(dropped) && MarkedRow(dropped) == kRowsShown / 2 - 1);
+    TurnWheel(child, 40);
+    handler.Forget();
+    ClickRow(child, 6);
+    const bool told = handler.begun == 1 && handler.performed == 1 && handler.ended == 1 && handler.in_order
+        && handler.last_id == kPatchParameter && handler.last_value == NormalizedOf(6) && shown_value() == NormalizedOf(6);
+    const Picture after_click = painted_after(500);
+    png::WriteRgb(paths.folder + "\\window_clicked.png", after_click.rgb.data(), after_click.width, after_click.height);
+    const bool click_shown = named(6) && (!look || !ListShown(after_click)) && playing(6);
+    // Opened again it marks the seventh patch, in the seventh row - the list at its top. One notch of the wheel towards
+    // the user is three rows: the fourth patch is in the top row then.
+    ClickAt(child, kNameX, kTopMiddle);
+    const bool marks = !look || MarkedRow(painted_after(100)) == 6;
+    TurnWheel(child, -1);
+    handler.Forget();
+    ClickRow(child, 0);
+    Pump(500);
+    const bool wheel_right = handler.performed == 1 && handler.last_value == NormalizedOf(3) && named(3) && playing(3);
+    // The patch that is marked, clicked again, changes nothing and tells nobody.
+    ClickAt(child, kNameX, kTopMiddle);
+    handler.Forget();
+    ClickRow(child, 3);
+    const bool quiet = handler.begun == 0 && handler.performed == 0;
+    // The scroll bar: its handle dragged to the bottom brings the last patch to the last row; a click above the handle
+    // moves the list a page up.
+    ClickAt(child, kNameX, kTopMiddle);
+    TurnWheel(child, 40);
+    const int bar_x = kListLeft + kListWidth - kBarWidth / 2 - 1;
+    SendMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(bar_x, kListTop + 8));
+    SendMessageW(child, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(bar_x, kListTop + 8 + 400));
+    SendMessageW(child, WM_LBUTTONUP, 0, MAKELPARAM(bar_x, kListTop + 8 + 400));
+    handler.Forget();
+    ClickRow(child, kRowsShown - 1);
+    const bool dragged = handler.performed == 1 && handler.last_value == NormalizedOf(kPlaces - 1);
+    ClickAt(child, kNameX, kTopMiddle);              // opened on the last patch: the list at its end
+    ClickAt(child, bar_x, kListTop + 3);
+    handler.Forget();
+    ClickRow(child, 0);
+    const int middle = kPlaces - 2 * kRowsShown;
+    const bool paged = handler.performed == 1 && handler.last_value == NormalizedOf(middle);
+    // Closed without a choice: by a click beside it - which does nothing else, not even to the switch it falls on -,
+    // by Escape and by Return; closed, neither key is the window's.
+    ClickAt(child, kNameX, kTopMiddle);
+    handler.Forget();
+    ClickAt(child, kViewWidth / 2, 560);            // INPUT of band 4, below the list
+    const bool beside = handler.performed == 0 && EditedIn(plugin.State()) == 0 && (!look || !ListShown(painted_after(100)));
+    ClickAt(child, kNameX, kTopMiddle);
+    const bool by_escape = view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0) == Steinberg_kResultTrue && (!look || !ListShown(painted_after(100)))
+        && view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0) != Steinberg_kResultTrue;
+    ClickAt(child, kNameX, kTopMiddle);
+    const bool by_return = view->lpVtbl->onKeyDown(view, 0, kKeyReturn, 0) == Steinberg_kResultTrue && (!look || !ListShown(painted_after(100)))
+        && view->lpVtbl->onKeyDown(view, 0, kKeyReturn, 0) != Steinberg_kResultTrue && handler.performed == 0;
+    // The small arrows: the patch after and before, each click a gesture of its own; a double click is two steps.
+    handler.Forget();
+    ClickAt(child, kNextX, kTopMiddle);
+    const bool next = handler.begun == 1 && handler.performed == 1 && handler.ended == 1 && handler.in_order
+        && handler.last_value == NormalizedOf(middle + 1);
+    ClickAt(child, kPreviousX, kTopMiddle);
+    const bool previous = handler.performed == 2 && handler.last_value == NormalizedOf(middle);
+    DoubleClickAt(child, kNextX, kTopMiddle);
+    const bool doubled = handler.performed == 4 && handler.last_value == NormalizedOf(middle + 2);
+    Pump(500);
+    const bool stepped = named(middle + 2) && playing(middle + 2);
+    Report(drops && told && click_shown && marks && wheel_right && quiet && dragged && paged && beside && by_escape && by_return && next && previous
+               && doubled && stepped,
+           "the patch: a click on its name drops its list down, the patch marked in the middle; a click on a row tells the host begin, perform, end, the pedal plays the patch, the list closes and the name shows it; the wheel moves the list by three rows, the scroll bar by its handle and by pages; a click beside it, Escape and Return close it without a choice; the small arrows step to the patch after and before, a double click two steps");
+
+    // The keys, as the host hands them over: the arrows, the page keys, Home and End step through the patches, the
+    // list open or not; anything else is left to the host. At the ends the small arrows do nothing.
+    handler.Forget();
+    const bool to_start = view->lpVtbl->onKeyDown(view, 0, kKeyHome, 0) == Steinberg_kResultTrue && handler.last_value == 0.0;
+    view->lpVtbl->onKeyUp(view, 0, kKeyHome, 0);
+    handler.Forget();
+    ClickAt(child, kPreviousX, kTopMiddle);
+    const bool none_before = handler.begun == 0 && handler.performed == 0;
+    const bool down = view->lpVtbl->onKeyDown(view, 0, kKeyDown, 0) == Steinberg_kResultTrue && handler.performed == 1
+        && handler.last_value == NormalizedOf(1);
+    view->lpVtbl->onKeyUp(view, 0, kKeyDown, 0);
+    handler.Forget();
+    const bool not_its_keys = view->lpVtbl->onKeyDown(view, u' ', kKeySpace, 0) != Steinberg_kResultTrue
+        && view->lpVtbl->onKeyDown(view, 0, kKeyDown, 1) != Steinberg_kResultTrue
+        && view->lpVtbl->onKeyDown(view, u'a', 0, 0) != Steinberg_kResultTrue
+        && view->lpVtbl->onKeyUp(view, u' ', kKeySpace, 0) != Steinberg_kResultTrue && handler.performed == 0;
+    const bool to_end = view->lpVtbl->onKeyDown(view, 0, kKeyEnd, 0) == Steinberg_kResultTrue && handler.last_value == 1.0;
+    Pump(500);
+    const bool end_shown = named(kPlaces - 1) && playing(kPlaces - 1);
+    handler.Forget();
+    ClickAt(child, kNextX, kTopMiddle);
+    const bool none_after = handler.begun == 0 && handler.performed == 0;
+    const bool back_to_start = view->lpVtbl->onKeyDown(view, 0, kKeyHome, 0) == Steinberg_kResultTrue && handler.last_value == 0.0;
+    const bool a_page = view->lpVtbl->onKeyDown(view, 0, kKeyPageDown, 0) == Steinberg_kResultTrue && handler.last_value == NormalizedOf(kRowsShown);
+    Pump(500);
+    const bool page_shown = named(kRowsShown) && playing(kRowsShown);
+    // With the list open the keys move its mark, and the list stays open.
+    ClickAt(child, kNameX, kTopMiddle);
+    const int marked_before = look ? MarkedRow(painted_after(100)) : 0;
+    const bool down_in_list = view->lpVtbl->onKeyDown(view, 0, kKeyDown, 0) == Steinberg_kResultTrue
+        && handler.last_value == NormalizedOf(kRowsShown + 1);
+    const Picture moved_mark = painted_after(100);
+    const bool list_follows = !look || (ListShown(moved_mark) && marked_before >= 0 && MarkedRow(moved_mark) == marked_before + 1);
+    view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0);
+    view->lpVtbl->onWheel(view, 1.0f);              // where the mouse really is, is not this program's to say: it must only do no harm
+    Report(to_start && none_before && down && not_its_keys && to_end && end_shown && none_after && back_to_start && a_page && page_shown
+               && down_in_list && list_follows,
+           "the keys the host hands over: arrow, page, Home and End step through the patches and move the mark of the open list; the space bar and every other key are left to the host; at the first patch the left arrow does nothing, at the last the right one");
+
+    // Automation: the host moves the parameter, the name follows; the host itself is not told again. The list open and
+    // turned to its end, it moves just far enough to show 222 - above the rows in sight - in its first row.
+    const int automated = PlaceOfName("222");
+    // The shorter browser page can already end on 222. Force an actual change before testing host-follow.
+    if (automated == kRowsShown + 1) {
+        view->lpVtbl->onKeyDown(view, 0, kKeyDown, 0);
+        Pump(200);
+    }
+    ClickAt(child, kNameX, kTopMiddle);
+    TurnWheel(child, -40);
+    handler.Forget();
+    controller->lpVtbl->setParamNormalized(controller, kPatchParameter, NormalizedOf(automated));
+    audio.wanted.store(automated);
+    const Picture automation = painted_after(500);
+    png::WriteRgb(paths.folder + "\\window_automation.png", automation.rgb.data(), automation.width, automation.height);
+    const bool follows = handler.performed == 0 && named(automated) && (!look || (ListShown(automation) && MarkedRow(automation) == 0))
+        && playing(automated);
+    view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0);
+    const Picture name_222 = name_part(painted_after(100));
+    // Many changes, faster than the pedal changes patches: it ends on the last - its name painted otherwise than 222's.
+    const int last = PlaceOfName("923");
+    const int hurried[] = {7, 23, 41, 64, 88, 12, last};
+    for (const int place : hurried) {
+        controller->lpVtbl->setParamNormalized(controller, kPatchParameter, NormalizedOf(place));
+        audio.wanted.store(place);
+        Pump(12);
+    }
+    const Picture settled = painted_after(600);
+    const bool settles = playing(last) && named(last) && (!look || (name_part(settled).width > 0 && !name_part(settled).Same(name_222)));
+    Report(follows && settles, "the host moves the parameter: the name follows, and the list when it is open (222, out of sight above, comes into its first row); seven changes in a hurry end on the last, 923");
+
+    // The host's bypass: the pedal's effect goes off - LEVEL's bar grey, and saying so - and on again.
+    const auto kept_bypass = [&](bool on) {
+        const std::vector<unsigned char> state = plugin.State();
+        return state.size() >= 24 && state[16] == (on ? 1 : 0);
+    };
+    handler.Forget();
+    controller->lpVtbl->setParamNormalized(controller, kBypassParameter, 1.0);
+    audio.wanted_bypass.store(1);
+    const Picture bypassed = painted_after(500);
+    png::WriteRgb(paths.folder + "\\window_bypass.png", bypassed.rgb.data(), bypassed.width, bypassed.height);
+    const bool bypass_shown = handler.performed == 0 && kept_bypass(true) && (!look || LevelBarShows(bypassed, kLevelZeroStep, kBypassedGrey));
+    controller->lpVtbl->setParamNormalized(controller, kBypassParameter, 0.0);
+    audio.wanted_bypass.store(0);
+    const Picture bypass_off = painted_after(500);
+    const bool bypass_gone = kept_bypass(false) && (!look || LevelBarShows(bypass_off, kLevelZeroStep));
+    Report(bypass_shown && bypass_gone, "the host's bypass: the pedal's effect goes off - LEVEL's bar grey, \"Bypassed\" written on it - and on again");
+
+    // No sound runs: the window shows what the pedal will play once it does - the patch, and the bypass as the
+    // parameter says.
+    audio.paused.store(true);
+    const int waiting = PlaceOfName("611");
+    controller->lpVtbl->setParamNormalized(controller, kPatchParameter, NormalizedOf(waiting));
+    const Picture standing = painted_after(700);
+    png::WriteRgb(paths.folder + "\\window_no_sound.png", standing.rgb.data(), standing.width, standing.height);
+    bool waits = playing(last) && named(waiting);
+    controller->lpVtbl->setParamNormalized(controller, kPatchParameter, NormalizedOf(automated));
+    const Picture standing_222 = painted_after(200);
+    waits = waits && named(automated) && (!look || name_part(standing_222).Same(name_222));
+    controller->lpVtbl->setParamNormalized(controller, kBypassParameter, 1.0);
+    waits = waits && (!look || LevelBarShows(painted_after(200), kLevelZeroStep, kBypassedGrey));
+    controller->lpVtbl->setParamNormalized(controller, kBypassParameter, 0.0);
+    waits = waits && (!look || LevelBarShows(painted_after(200), kLevelZeroStep));
+    controller->lpVtbl->setParamNormalized(controller, kPatchParameter, NormalizedOf(waiting));
+    audio.wanted.store(waiting);
+    audio.paused.store(false);
+    Pump(500);
+    Report(waits && playing(waiting),
+           "with no sound running the window shows what waits: 611; 222, its name painted as before; the bypass as the parameter says; with the sound back, the pedal plays 611");
+
+    // LEVEL's bar. Dragged: one gesture from the press to the release - the host is told begin, then each step the
+    // bar passes, then end - and the processor plays the step where the mouse let go; while held, the bar is grey.
+    handler.Forget();
+    SendMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(LevelX(10), kLevelMiddle));
+    const bool pressed = handler.begun == 1 && handler.performed == 1 && handler.ended == 0 && handler.last_id == kLevelParameter
+        && handler.last_value == NormalizedOfLevel(10);
+    SendMessageW(child, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(LevelX(20), kLevelMiddle));
+    const int top_y = kLevelMiddle - (LevelX(28) - LevelX(20));
+    SendMessageW(child, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(LevelX(20), kLevelMiddle)); // stationary
+    SendMessageW(child, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(LevelX(20), top_y));        // continue up at fixed X
+    const bool held_shown = !look || LevelBarShows(PictureOf(child, false), 28, kHeldGrey);
+    SendMessageW(child, WM_LBUTTONUP, 0, MAKELPARAM(LevelX(20), top_y));
+    const bool gesture = pressed && handler.begun == 1 && handler.performed == 4 && handler.ended == 1 && handler.in_order
+        && handler.last_id == kLevelParameter && handler.last_value == NormalizedOfLevel(28) && shown_level() == NormalizedOfLevel(28);
+    Pump(400);
+    const Picture levelled = PictureOf(frame.window, true);
+    png::WriteRgb(paths.folder + "\\window_level.png", levelled.rgb.data(), levelled.width, levelled.height);
+    const bool drag_shown = (!look || LevelBarShows(levelled, 28)) && level_played(28);
+    // The wheel over the bar: a step a notch, each turn a gesture of its own.
+    handler.Forget();
+    TurnWheelAt(child, LevelX(30), kLevelMiddle, 1);
+    const bool notch_up = handler.begun == 1 && handler.performed == 1 && handler.ended == 1 && handler.last_value == NormalizedOfLevel(29);
+    handler.Forget();
+    TurnWheelAt(child, LevelX(30), kLevelMiddle, -3);
+    const bool notches_down = handler.begun == 1 && handler.performed == 1 && handler.ended == 1 && handler.last_value == NormalizedOfLevel(26);
+    Pump(400);
+    const bool wheel_shown = (!look || LevelBarShows(PictureOf(frame.window, true), 26)) && level_played(26);
+    // A double click: 0 dB. Windows sends press, release, double click, release: the first press is a gesture of its
+    // own, to where the mouse is; the double click one to 0 dB.
+    const bool double_clicks = (GetClassLongPtrW(child, GCL_STYLE) & CS_DBLCLKS) != 0;
+    handler.Forget();
+    const LPARAM on_bar = MAKELPARAM(LevelX(5), kLevelMiddle);
+    SendMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, on_bar);
+    SendMessageW(child, WM_LBUTTONUP, 0, on_bar);
+    SendMessageW(child, WM_LBUTTONDBLCLK, MK_LBUTTON, on_bar);
+    SendMessageW(child, WM_LBUTTONUP, 0, on_bar);
+    const bool to_zero = double_clicks && handler.begun == 2 && handler.ended == 2 && handler.in_order
+        && handler.last_value == NormalizedOfLevel(kLevelZeroStep) && shown_level() == NormalizedOfLevel(kLevelZeroStep);
+    Pump(400);
+    const bool zero_shown = (!look || LevelBarShows(PictureOf(frame.window, true), kLevelZeroStep)) && level_played(kLevelZeroStep);
+    // The host moves LEVEL (automation): the bar follows, and the host is not told again.
+    handler.Forget();
+    controller->lpVtbl->setParamNormalized(controller, kLevelParameter, NormalizedOfLevel(48));
+    audio.wanted_level.store(48);
+    Pump(400);
+    const bool level_follows = handler.performed == 0 && (!look || LevelBarShows(PictureOf(frame.window, true), 48)) && level_played(48);
+    controller->lpVtbl->setParamNormalized(controller, kLevelParameter, NormalizedOfLevel(kLevelZeroStep));
+    audio.wanted_level.store(kLevelZeroStep);
+    Pump(200);
+    Report(pressed && gesture && held_shown && drag_shown && notch_up && notches_down && wheel_shown && to_zero && zero_shown && level_follows,
+           "LEVEL's bar: dragged, one gesture - begin, each step passed, end -, grey while held, and the processor plays the step let go at (-6 dB); the wheel moves it a step a notch, each turn one gesture; a double click puts it back to 0 dB; moved by the host, the bar follows");
+
+    // Another scale: the window asks the frame for the room and is laid out again - at 1.5, 942 x 912.
+    bool rescaled = scales;
+    if (scales) {
+        frame.asked = 0;
+        const bool taken = scaling->lpVtbl->setContentScaleFactor(scaling, 1.5f) == Steinberg_kResultOk;
+        Pump(300);
+        GetClientRect(child, &child_size);
+        Steinberg_ViewRect larger = {};
+        view->lpVtbl->getSize(view, &larger);
+        const Picture large = PictureOf(frame.window, true);
+        png::WriteRgb(paths.folder + "\\window_150.png", large.rgb.data(), large.width, large.height);
+        rescaled = taken && frame.asked == 1 && frame.width == 942 && frame.height == 912 && larger.right == 942 && larger.bottom == 912
+            && child_size.right == 942 && child_size.bottom == 912 && large.width == 942 && large.height == 912;
+        scaling->lpVtbl->setContentScaleFactor(scaling, static_cast<float>(scale));
+        Pump(100);
+        view->lpVtbl->getSize(view, &larger);
+        rescaled = rescaled && larger.right == size.right && larger.bottom == size.bottom && frame.asked == 2
+            && scaling->lpVtbl->setContentScaleFactor(scaling, 0.0f) != Steinberg_kResultOk;
+        scaling->lpVtbl->release(scaling);
+    }
+    Report(rescaled, "told a scale of 1.5 it asks its frame for 942 x 912 and is laid out again; told the old scale, it is as before");
+
+    // Made larger and smaller. By the host: a size asked for, turned into one of the window's own (200 %), then
+    // onSize() - the window is drawn at it: its list, opened by a click at twice the place, is twice as large; the
+    // project's controller state keeps the zoom. By the grip in the corner, at 100 % again: dragged 157 pixels right
+    // and 152 down - 125 %, the frame asked for the room -; a double click on it: 100 %. By the grip's menu: 150 %. A
+    // new plug-in given that controller state opens its window at 150 %; given nonsense it keeps 100 %; given 900 %,
+    // 200 %.
+    bool resizes = true;
+    if (look) {
+        const auto controller_state = [](Steinberg_Vst_IEditController* of) {
+            Stream stream;
+            of->lpVtbl->getState(of, stream.AsStream());
+            return stream.bytes;
+        };
+        const auto state_says = [](const std::vector<unsigned char>& bytes, float zoom) {
+            return bytes.size() == 60 && std::memcmp(bytes.data(), "UDMV", 4) == 0 && TakeNumber(bytes.data() + 4) == 9
+                && TakeNumber(bytes.data() + 20) == 1
+                && TakeFloat(bytes.data() + 8) == zoom;
+        };
+        const auto size_now = [&]() {
+            Steinberg_ViewRect now = {};
+            view->lpVtbl->getSize(view, &now);
+            RECT client = {};
+            GetClientRect(child, &client);
+            return now.right == client.right && now.bottom == client.bottom ? POINT{now.right, now.bottom} : POINT{-1, -1};
+        };
+        Steinberg_ViewRect wanted = {0, 0, 1300, 1250};
+        view->lpVtbl->checkSizeConstraint(view, &wanted);
+        SetWindowPos(frame.window, nullptr, 0, 0, wanted.right, wanted.bottom, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        const bool host_sized = view->lpVtbl->onSize(view, &wanted) == Steinberg_kResultOk;
+        ClickAt(child, 2 * kNameX, 2 * kTopMiddle);
+        const Picture doubled = painted_after(200);
+        png::WriteRgb(paths.folder + "\\window_200.png", doubled.rgb.data(), doubled.width, doubled.height);
+        const POINT at_200 = size_now();
+        const bool by_host = host_sized && wanted.right == 1256 && wanted.bottom == 1216 && at_200.x == 1256 && at_200.y == 1216
+            && doubled.width == 1256 && ListShown(doubled, 2.0f) && !ListShown(doubled) && state_says(controller_state(controller), 2.0f);
+        view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0);
+        wanted = {0, 0, 628, 608};
+        view->lpVtbl->checkSizeConstraint(view, &wanted);
+        SetWindowPos(frame.window, nullptr, 0, 0, wanted.right, wanted.bottom, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        view->lpVtbl->onSize(view, &wanted);
+        const POINT back = size_now();
+        // The grip.
+        frame.asked = 0;
+        DragFrom(child, 622, 602, 622 + 157, 602 + 152);
+        const POINT at_125 = size_now();
+        const bool by_grip = back.x == 628 && back.y == 608 && frame.asked >= 1 && frame.width == 785 && frame.height == 760
+            && at_125.x == 785 && at_125.y == 760 && state_says(controller_state(controller), 1.25f);
+        DoubleClickAt(child, 777, 752);
+        const POINT again = size_now();
+        const bool by_double_click = again.x == 628 && again.y == 608;
+        // The grip's menu: 75, 100, 125, 150, 175, 200 %.
+        RightClickAt(child, 622, 602);
+        const POINT size_150 = MenuItemOf(622, 602, 3, 6);
+        ClickAt(child, size_150.x, size_150.y);
+        const POINT at_150 = size_now();
+        const std::vector<unsigned char> kept_150 = controller_state(controller);
+        const bool by_menu = at_150.x == 942 && at_150.y == 912 && state_says(kept_150, 1.5f);
+        // Another plug-in, given the controller's state.
+        Instance other;
+        bool recalled = other.Make(module, host, nullptr);
+        if (recalled) {
+            const auto opened_size = [&]() {
+                Steinberg_IPlugView* other_view = other.controller->lpVtbl->createView(other.controller, "editor");
+                Steinberg_ViewRect other_size = {};
+                if (other_view != nullptr) {
+                    other_view->lpVtbl->getSize(other_view, &other_size);
+                    other_view->lpVtbl->release(other_view);
+                }
+                return POINT{other_size.right, other_size.bottom};
+            };
+            Stream nonsense;
+            nonsense.bytes = {'X', 'X', 'X', 'X', 1, 0, 0, 0, 0, 0, 0xC0, 0x3F};
+            const bool refused = other.controller->lpVtbl->setState(other.controller, nonsense.AsStream()) != Steinberg_kResultOk;
+            const POINT unchanged = opened_size();
+            Stream good;
+            good.bytes = kept_150;
+            const bool taken = other.controller->lpVtbl->setState(other.controller, good.AsStream()) == Steinberg_kResultOk;
+            const POINT recalled_150 = opened_size();
+            Stream too_large;
+            too_large.bytes = kept_150;
+            const float nine = 9.0f;
+            std::memcpy(too_large.bytes.data() + 8, &nine, 4);
+            other.controller->lpVtbl->setState(other.controller, too_large.AsStream());
+            const POINT recalled_200 = opened_size();
+            recalled = refused && unchanged.x == 1120 && unchanged.y == 700 && taken && recalled_150.x == 942 && recalled_150.y == 912
+                && recalled_200.x == 1256 && recalled_200.y == 1216;
+            other.Free();
+        }
+        DoubleClickAt(child, 942 - 6, 912 - 6);
+        const POINT restored = size_now();
+        resizes = by_host && by_grip && by_double_click && by_menu && recalled && restored.x == 628 && restored.y == 608;
+        Report(resizes,
+               "resized: by the host (asked 1300 x 1250: 200 %%, 1256 x 1216, drawn at it - its list twice as large), by the grip (dragged 157 x 152: 125 %%, 785 x 760, the frame asked for the room; a double click: 100 %%), by the grip's menu (150 %%: 942 x 912); the project keeps the zoom in the controller's state - another plug-in given it opens at 150 %%, given nonsense at 100 %%, given 900 %% at 200 %%");
+    } else {
+        Note("the screen is not at a scale of 1: resizing is not checked here - the sizes asked for are those of a scale of 1");
+    }
+
+    // Both threads at once: the audio thread plays while this one moves the patch and LEVEL and asks for the state.
+    const std::uint32_t blocks_before = audio.blocks.load();
+    for (int round = 0; round < 3000; ++round) {
+        const int place = (round * 37) % kPlaces;
+        const int step = (round * 11) % kLevelSteps;
+        controller->lpVtbl->setParamNormalized(controller, kPatchParameter, NormalizedOf(place));
+        controller->lpVtbl->setParamNormalized(controller, kLevelParameter, NormalizedOfLevel(step));
+        if (round % 50 == 0) {
+            audio.wanted.store(place);
+            audio.wanted_level.store(step);
+            Pump(6);
+        }
+        shown_value();
+        shown_level();
+        plugin.State();
+    }
+    Pump(300);
+    Report(audio.all_numbers.load() && audio.blocks.load() > blocks_before,
+           "3000 moves of the patch and of LEVEL from one thread while the other plays (%u blocks): every sample out is a number",
+           audio.blocks.load() - blocks_before);
+
+    // Closed and opened again; closed by letting go of it; and with the host's window gone first.
+    const bool removed = view->lpVtbl->removed(view) == Steinberg_kResultOk && !IsWindow(child);
+    const bool again = view->lpVtbl->attached(view, frame.window, "HWND") == Steinberg_kResultOk && GetWindow(frame.window, GW_CHILD) != nullptr;
+    const bool twice = view->lpVtbl->attached(view, frame.window, "HWND") != Steinberg_kResultOk;
+    child = GetWindow(frame.window, GW_CHILD);
+    Pump(100);
+    view->lpVtbl->setFrame(view, nullptr);
+    const bool let_go = view->lpVtbl->release(view) == 0 && !IsWindow(child);
+    view = controller->lpVtbl->createView(controller, "editor");
+    view->lpVtbl->attached(view, frame.window, "HWND");
+    Pump(100);
+    DestroyWindow(frame.window);
+    Pump(50);
+    const bool survived = view->lpVtbl->removed(view) == Steinberg_kResultOk && view->lpVtbl->release(view) == 0;
+    Report(removed && again && twice && let_go && survived && frame.holds == 1,
+           "the window is closed and opened again, let go of while open, and outlives the host's window being taken away");
+
+    audio.Stop();
+    plugin.Stop();
+    const bool gone = plugin.Free() == 0 && handler.holds == 1;
+    Report(gone && audio.all_numbers.load(), "after all that the plug-in is let go of and holds nothing of the host's");
+}
+
+// ---- checks: editing in the window -------------------------------------------------------------------------------------
+
+// Where the grid, the controls and the graph are at a scale of 1 (multitap_vst3.cpp): the grid's cells 66 x 18 from
+// x = 88, its rows from y = 296 - TIME, LCF, HCF, FB, TAP, SPEED, DEPTH, PAN, LEVEL, CONNECT, GROUP, SYNC, WAVE, PHASE,
+// INPUT -, the bands' buttons 22 high above them, from y = 274; the controls' panel, which their button opens, 252 x 210
+// from (364, 42), framed in grey, its rows 23 high from y = 64, each with its name from x = 394 and its bar from x = 554
+// to 610; the graph 604 x 220 from (12, 46), IN under the middle of its bottom line, which is 32 above the graph's
+// bottom. A menu opens where it is asked for, its items 20 high from 3 below its top - or as much higher as it has to,
+// to fit into the window.
+constexpr int kGridLeft = 88, kGridRowsTop = 296, kCellWidth = 66, kCellHeight = 18, kBandButtonsTop = 274;
+constexpr int kTimeRow = 0, kFeedbackRow = 3, kWaveRow = 12;
+constexpr int kPanelLeft = 364, kPanelTop = 42, kPanelBottom = 252;
+constexpr int kControlsTop = 64, kControlRowHeight = 23, kControlNameX = 437, kBarLeft = 554, kBarRight = 610;
+constexpr int kGraphLeft = 12, kGraphTop = 46, kGraphWidth = 604, kGraphHeight = 220;
+/// The colour of each band in the graph - and of each control (multitap_vst3.cpp, kHues).
+constexpr COLORREF kBandHues[8] = {
+    RGB(255, 170, 0), RGB(0, 200, 120), RGB(60, 150, 255), RGB(235, 90, 90),
+    RGB(200, 120, 255), RGB(240, 220, 80), RGB(80, 220, 220), RGB(255, 130, 190),
+};
+
+int CellX(int band) { return kGridLeft + band * kCellWidth + kCellWidth / 2; }
+int CellY(int row) { return kGridRowsTop + row * kCellHeight + kCellHeight / 2; }
+int ControlY(int control) { return kControlsTop + control * kControlRowHeight + 10; }
+
+
+/// Is the controls' panel open? Its grey frame's left edge, from its top to its bottom.
+bool PanelShown(const Picture& picture) {
+    for (int y = kPanelTop; y < kPanelBottom; ++y) {
+        if (!PixelIs(picture, kPanelLeft, y, kHeldGrey)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The middle of what is drawn in exactly `colour` in the graph - each band's circle is ringed in its own colour -, or
+/// (-1, -1) when nothing is.
+POINT MiddleInGraph(const Picture& picture, COLORREF colour) {
+    int left = kGraphLeft + kGraphWidth, right = -1, top = kGraphTop + kGraphHeight, bottom = -1;
+    for (int y = kGraphTop; y < kGraphTop + kGraphHeight && y < picture.height; ++y) {
+        for (int x = kGraphLeft; x < kGraphLeft + kGraphWidth && x < picture.width; ++x) {
+            const std::uint8_t* pixel = picture.rgb.data() + (static_cast<std::size_t>(y) * picture.width + x) * 3;
+            if (pixel[0] == GetRValue(colour) && pixel[1] == GetGValue(colour) && pixel[2] == GetBValue(colour)) {
+                left = x < left ? x : left;
+                right = x > right ? x : right;
+                top = y < top ? y : top;
+                bottom = y > bottom ? y : bottom;
+            }
+        }
+    }
+    return right < 0 ? POINT{-1, -1} : POINT{(left + right) / 2, (top + bottom) / 2};
+}
+
+/// The window edits: the grid by the mouse and the wheel, a choice from its list, a band switched by its button; a
+/// control assigned with the right button, moved by the host, by the grid and by its bar, and let go of; the graph's
+/// CONNECT and PAN; a patch put back as it came from the factory. What is edited is read back from the state - where a
+/// project keeps it - and from the sound.
+void CheckEditor(Module& module, HostContext& host, const Paths& paths) {
+    Handler handler;
+    Instance plugin;
+    const int place = PlaceOfName("011");
+    if (!plugin.Make(module, host, &handler) || !plugin.Recall(place) || !plugin.Start(48000.0)) {
+        Report(false, "editing in the window: the plug-in starts");
+        return;
+    }
+    Audio audio;
+    handler.forward_to = &audio.wanted;
+    handler.forward_level_to = &audio.wanted_level;
+    handler.forward_controls_to = audio.wanted_control;
+    audio.Start(plugin);
+    Steinberg_Vst_IEditController* controller = plugin.controller;
+    LoadCompact(controller);
+    Steinberg_IPlugView* view = controller->lpVtbl->createView(controller, "editor");
+    Steinberg_ViewRect size = {};
+    if (view == nullptr || view->lpVtbl->getSize(view, &size) != Steinberg_kResultOk) {
+        Report(false, "editing in the window: a view");
+        audio.Stop();
+        plugin.Stop();
+        plugin.Free();
+        return;
+    }
+    Frame frame;
+    frame.window = MakeHostWindow(size.right, size.bottom);
+    view->lpVtbl->setFrame(view, frame.AsFrame());
+    view->lpVtbl->attached(view, frame.window, "HWND");
+    HWND child = GetWindow(frame.window, GW_CHILD);
+    const auto close = [&]() {
+        view->lpVtbl->removed(view);
+        view->lpVtbl->setFrame(view, nullptr);
+        view->lpVtbl->release(view);
+        DestroyWindow(frame.window);
+        audio.Stop();
+        plugin.Stop();
+        return plugin.Free() == 0 && handler.holds == 1 && frame.holds == 1;
+    };
+    if (child == nullptr || size.right != kViewWidth) {
+        Note("the screen is not at a scale of 1: the editing is not checked here - the points to click are those of a scale of 1");
+        close();
+        return;
+    }
+    Pump(300);
+    // 011 as the processor would write it into a project now; how many patches are edited.
+    const auto edited_now = [&](ud::Patch& patch) {
+        std::vector<std::pair<int, ud::Patch>> edited;
+        const int count = EditedIn(plugin.State(), &edited);
+        patch = ud::kPedalPatches.patch[place];
+        for (const auto& one : edited) {
+            if (one.first == 11) {
+                patch = one.second;
+            }
+        }
+        return count;
+    };
+    ud::Patch now;
+
+    // The grid. TIME of band 5 dragged up 80 pixels: an octave, 300 ms to 600. The host hears nothing of it but that the
+    // project has changed.
+    handler.Forget();
+    handler.dirty = 0;
+    DragFrom(child, CellX(4), CellY(kTimeRow), CellX(4), CellY(kTimeRow) - 80);
+    const bool time_dragged = edited_now(now) == 1 && now.band[4].time_ms == 600.0f && handler.performed == 0 && handler.dirty > 0;
+    // FEEDBACK of band 5 by the wheel: 0.5 a notch - 4.5 to 5.0, then two notches down to 4.0.
+    TurnWheelAt(child, CellX(4), CellY(kFeedbackRow), 1);
+    edited_now(now);
+    const bool wheel_up = now.band[4].feedback == 5.0f;
+    TurnWheelAt(child, CellX(4), CellY(kFeedbackRow), -2);
+    edited_now(now);
+    const bool wheel_down = now.band[4].feedback == 4.0f;
+    // The right button on TIME of band 5, "The factory's value": 300 ms again. (A double click on TIME opens the notes'
+    // list since 0.6.0; Escape closes it and nothing has changed.)
+    DoubleClickAt(child, CellX(4), CellY(kTimeRow));
+    const bool list_harmless = view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0) == Steinberg_kResultTrue && (edited_now(now), now.band[4].time_ms == 600.0f);
+    RightClickAt(child, CellX(4), CellY(kTimeRow));
+    const POINT factory_item = MenuItemOf(CellX(4), CellY(kTimeRow), kControls, kControls + 2);
+    ClickAt(child, factory_item.x, factory_item.y);
+    edited_now(now);
+    const bool factory_time = list_harmless && now.band[4].time_ms == 300.0f;
+    // Selecting band 8 does not edit the patch. A double click switches it off.
+    const auto before_header = plugin.State();
+    ClickAt(child, CellX(7), kBandButtonsTop + 11);
+    const bool unchanged_header = plugin.State() == before_header;
+    DoubleClickAt(child, CellX(7), kBandButtonsTop + 11);
+    edited_now(now);
+    const bool switched_off = unchanged_header && !now.band[7].on;
+    // WAVE of band 1: a click lists the waves; the second is "tri".
+    ClickAt(child, CellX(0), CellY(kWaveRow));
+    const POINT triangle = MenuItemOf(CellX(0), CellY(kWaveRow), 1, 4);
+    ClickAt(child, triangle.x, triangle.y);
+    edited_now(now);
+    const bool wave_chosen = now.band[0].wave == ud::Wave::Triangle;
+    Pump(300);
+    const Picture grid_edited = PictureOf(frame.window, true);
+    png::WriteRgb(paths.folder + "\\window_edited.png", grid_edited.rgb.data(), grid_edited.width, grid_edited.height);
+    Report(time_dragged && wheel_up && wheel_down && factory_time && switched_off && wave_chosen,
+           "the grid: TIME dragged up 80 pixels goes up an octave (300 > 600 ms), the wheel moves FEEDBACK 0.5 a notch, a double click gives the factory's value back, a band's button selects, a double click switches it off, a click on WAVE lists the waves and one is chosen; the patch keeps it all, and the host is told only that the project has changed");
+
+    // What the window has edited is what plays: the plug-in started again gives the bits of the pedal given the patch
+    // the state names.
+    std::vector<ud::Patch> table(ud::kPedalPatches.patch, ud::kPedalPatches.patch + kFactoryPlaces);
+    edited_now(table[place]);
+    audio.paused.store(true);
+    Pump(60);
+    Stereo in = TestSound(48000.0, 4.0);
+    in.Resize(5 * 48000);
+    plugin.Stop();
+    plugin.Start(48000.0);
+    const Stereo out = Through(plugin, in, {256}, {});
+    audio.paused.store(false);
+    const Difference played = Compare(out, Reference(48000.0, place, in, {}, true, true, kLevelZeroStep, table.data()));
+    const Difference to_factory = Compare(out, Reference(48000.0, place, in, {}, true));
+    Report(played.samples == 0 && to_factory.samples > 0,
+           "what the window edits is what plays: started again, the plug-in gives the bits of the pedal given the edited patch (%zu samples differ) - not the factory's (%zu differ)",
+           played.samples, to_factory.samples);
+
+    // A control. The right button on FEEDBACK of band 6 lists the host's eight controls; Control 1 takes it over its
+    // whole range, standing where the value stands (3.5 of 0..10: 0.35), so that nothing jumps. The host hears of it:
+    // a gesture of parameter 3, and the parameters' titles to be read again.
+    handler.Forget();
+    const int restarts_before = handler.restarts;
+    RightClickAt(child, CellX(5), CellY(kFeedbackRow));
+    const POINT first_control = MenuItemOf(CellX(5), CellY(kFeedbackRow), 0, kControls + 2);
+    ClickAt(child, first_control.x, first_control.y);
+    const double at_3_5 = static_cast<double>(3.5f / 10.0f);
+    const bool assigned = handler.begun == 1 && handler.performed == 1 && handler.ended == 1 && handler.in_order
+        && handler.last_id == kFirstControlParameter && handler.last_value == at_3_5 && handler.restarts > restarts_before
+        && (handler.last_restart & Steinberg_Vst_RestartFlags_kParamTitlesChanged) != 0;
+    Steinberg_Vst_ParameterInfo info = {};
+    controller->lpVtbl->getParameterInfo(controller, static_cast<Steinberg_int32>(kFirstControlParameter), &info);
+    Steinberg_Vst_String128 text = {};
+    controller->lpVtbl->getParamStringByValue(controller, kFirstControlParameter, at_3_5, text);
+    const std::string title = Narrow(info.title), said = Narrow(text);
+    const ControlBytes taken = ControlIn(plugin.State(), 0);
+    const bool named = title == "Control 1: B6 FEEDBACK" && said == "B6 FB 3.5" && taken.target == ud::ControlTarget::Feedback && taken.band == 6
+        && taken.minimum == 0.0f && taken.maximum == 10.0f;
+    // The host moves Control 1 (automation): the processor plays FEEDBACK 8.0; the patch keeps its 3.5 until the
+    // control lets go.
+    controller->lpVtbl->setParamNormalized(controller, kFirstControlParameter, 0.8);
+    audio.wanted_control[0].store(0.8);
+    Pump(300);
+    edited_now(now);
+    const bool automated = ControlIn(plugin.State(), 0).position == 0.8f && now.band[5].feedback == 3.5f;
+    // FEEDBACK of band 6 dragged in the grid moves the control: up 20 pixels, 0.1 for every 2 - 8.0 to 9.0, the control
+    // to 0.9, in one gesture.
+    handler.Forget();
+    DragFrom(child, CellX(5), CellY(kFeedbackRow), CellX(5), CellY(kFeedbackRow) - 20);
+    const bool grid_moves_control = handler.begun == 1 && handler.ended == 1 && handler.in_order && handler.last_id == kFirstControlParameter
+        && handler.last_value == static_cast<double>(9.0f / 10.0f);
+    // The controls' panel, opened by its button. The control's bar there: dragging from the edge to the centre puts it at 0.5.
+    ClickAt(child, kControlsButtonX, kTopMiddle);
+    ClickAt(child, 536, 60); // Routing
+    const bool panel_opens = PanelShown(PictureOf(child, false));
+    handler.Forget();
+    DragFrom(child, kBarLeft + 1, ControlY(0), (kBarLeft + kBarRight) / 2, ControlY(0));
+    const bool bar_moves = handler.begun == 1 && handler.ended == 1 && handler.in_order && handler.last_id == kFirstControlParameter
+        && handler.last_value == 0.5;
+    Pump(300);
+    const Picture assigned_picture = PictureOf(frame.window, true);
+    png::WriteRgb(paths.folder + "\\window_control.png", assigned_picture.rgb.data(), assigned_picture.width, assigned_picture.height);
+    // Let go of (the right button on its name, the first item): FEEDBACK of band 6 keeps what the control gave it, 5.0,
+    // now in the patch; the control is free, and its title says so. The panel stays open; its button closes it, and
+    // Escape - which is then the host's again.
+    RightClickAt(child, kControlNameX, ControlY(0));
+    const POINT let_go = MenuItemOf(kControlNameX, ControlY(0), 0, 2);
+    ClickAt(child, let_go.x, let_go.y);
+    edited_now(now);
+    controller->lpVtbl->getParameterInfo(controller, static_cast<Steinberg_int32>(kFirstControlParameter), &info);
+    const bool kept_on_letting_go = now.band[5].feedback == 5.0f && ControlIn(plugin.State(), 0).target == ud::ControlTarget::Off
+        && Narrow(info.title) == "Control 1";
+    const bool panel_stays = PanelShown(PictureOf(child, false));
+    ClickAt(child, kControlsButtonX, kTopMiddle);
+    const bool button_closes = !PanelShown(PictureOf(child, false));
+    ClickAt(child, kControlsButtonX, kTopMiddle);
+    const bool escape_closes_panel = PanelShown(PictureOf(child, false)) && view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0) == Steinberg_kResultTrue
+        && !PanelShown(PictureOf(child, false)) && view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0) != Steinberg_kResultTrue;
+    Report(assigned && named && automated && grid_moves_control && panel_opens && bar_moves && kept_on_letting_go && panel_stays && button_closes
+               && escape_closes_panel,
+           "a control: the right button on FEEDBACK of band 6 gives it to Control 1 - \"%s\", \"%s\" at 0.35, where the value stood -; the host moves it, the patch keeps its own value; dragged in the grid and by its bar in the panel the button opens, it is the host's parameter that moves, in one gesture; let go of, it leaves its value in the patch (5.0); the panel stays open until its button or Escape closes it",
+           title.c_str(), said.c_str());
+
+    // The graph. Each band is a circle ringed in its own colour. Band 3 - the first band dragged since the window opened -,
+    // taken a little off its middle and dragged 300 pixels to the left: its PAN goes from r10 to the left, and its time
+    // is not touched, to the bit. Then up 20 pixels: heard later, its PAN as it was.
+    Pump(300);
+    Picture graph = PictureOf(frame.window, true);
+    const float time_3 = ud::kPedalPatches.patch[place].band[2].time_ms;
+    const POINT band_3 = MiddleInGraph(graph, kBandHues[2]);
+    DragFrom(child, band_3.x + 4, band_3.y - 3, band_3.x + 4 - 300, band_3.y - 3);
+    edited_now(now);
+    const float pan_3 = now.band[2].pan;
+    const bool panned = pan_3 < 0.0f && now.band[2].time_ms == time_3;
+    Pump(300);
+    graph = PictureOf(frame.window, true);
+    const POINT band_3_moved = MiddleInGraph(graph, kBandHues[2]);
+    DragFrom(child, band_3_moved.x - 2, band_3_moved.y + 3, band_3_moved.x - 2, band_3_moved.y + 3 - 20);
+    edited_now(now);
+    const float time_3_later = now.band[2].time_ms;
+    const bool later = time_3_later > time_3 && now.band[2].pan == pan_3;
+    // Shift and a drag from band 2 onto band 1: band 2 takes its input from band 1 - and is heard later, drawn higher;
+    // dropped onto IN, it takes the input again.
+    Pump(300);
+    graph = PictureOf(frame.window, true);
+    const POINT band_1 = MiddleInGraph(graph, kBandHues[0]), band_2 = MiddleInGraph(graph, kBandHues[1]);
+    DragFrom(child, band_2.x, band_2.y, band_1.x, band_1.y, MK_SHIFT);
+    edited_now(now);
+    const bool connected = now.band[1].connect == 1;
+    Pump(300);
+    graph = PictureOf(frame.window, true);
+    png::WriteRgb(paths.folder + "\\window_connect.png", graph.rgb.data(), graph.width, graph.height);
+    const POINT band_2_moved = MiddleInGraph(graph, kBandHues[1]);
+    const int in_x = kGraphLeft + kGraphWidth / 2, in_y = kGraphTop + kGraphHeight - 32 + 13;
+    DragFrom(child, band_2_moved.x, band_2_moved.y, in_x, in_y, MK_SHIFT);
+    edited_now(now);
+    const bool back_to_in = now.band[1].connect == 0;
+    Report(band_3.x >= 0 && panned && later && band_1.x >= 0 && band_2.x >= 0 && band_2_moved.y < band_2.y && connected && back_to_in,
+           "the graph: band 3, taken off its middle and dragged to the left, pans left (%s%.1f) and keeps its time to the bit (%.1f ms); dragged up, it is heard later (%.1f ms) and keeps its PAN; Shift and a drag from band 2 onto band 1 sets its CONNECT to band 1 (heard later: drawn higher), onto IN back to the input",
+           pan_3 < 0.0f ? "L" : "r", static_cast<double>(std::fabs(pan_3)), static_cast<double>(time_3), static_cast<double>(time_3_later));
+
+    // The right button on 011 in the list - dropped down, 011 in its first row -: back to the factory's, nothing edited
+    // any more; the list stays open until Escape. Escape closes a menu, and is left to the host when nothing is open.
+    ClickAt(child, kNameX, kTopMiddle);
+    RightClickAt(child, kListLeft + 120, kListTop + kRowHeight / 2);
+    const POINT revert = MenuItemOf(kListLeft + 120, kListTop + kRowHeight / 2, 0, 1);
+    ClickAt(child, revert.x, revert.y);
+    const bool reverted = EditedIn(plugin.State()) == 0;
+    const bool list_closed = view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0) == Steinberg_kResultTrue;
+    RightClickAt(child, CellX(2), CellY(kFeedbackRow));
+    const bool escape_closes = view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0) == Steinberg_kResultTrue
+        && view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0) != Steinberg_kResultTrue;
+    Report(reverted && list_closed && escape_closes,
+           "the right button on a patch in the list puts it back as it came from the factory; Escape closes the list, then a menu, and is left to the host when nothing is open");
+
+    // Pictures of patches of different make: their graphs.
+    const char* const gallery[] = {"011", "222", "313", "431", "611", "923"};
+    for (const char* name : gallery) {
+        const int shown = PlaceOfName(name);
+        controller->lpVtbl->setParamNormalized(controller, kPatchParameter, NormalizedOf(shown));
+        audio.wanted.store(shown);
+        Pump(400);
+        const Picture picture = PictureOf(frame.window, true);
+        png::WriteRgb(paths.folder + "\\window_" + name + ".png", picture.rgb.data(), picture.width, picture.height);
+    }
+
+    // Both threads at once: the window edits values and the host moves a control while the audio thread plays.
+    controller->lpVtbl->setParamNormalized(controller, kPatchParameter, NormalizedOf(place));
+    audio.wanted.store(place);
+    Pump(300);
+    RightClickAt(child, CellX(2), CellY(kFeedbackRow));
+    const POINT second_control = MenuItemOf(CellX(2), CellY(kFeedbackRow), 1, kControls + 2);
+    ClickAt(child, second_control.x, second_control.y);
+    const std::uint32_t blocks_before = audio.blocks.load();
+    for (int round = 0; round < 1500; ++round) {
+        TurnWheelAt(child, CellX(round % ud::kBands), CellY(round % 9), round % 3 - 1);
+        const double position = (round % 21) / 20.0;
+        controller->lpVtbl->setParamNormalized(controller, kFirstControlParameter + 1, position);
+        audio.wanted_control[1].store(position);
+        if (round % 30 == 0) {
+            Pump(6);
+        }
+        if (round % 7 == 0) {
+            plugin.State();
+        }
+    }
+    Pump(300);
+    const std::uint32_t blocks_played = audio.blocks.load() - blocks_before;
+    const bool all_numbers = audio.all_numbers.load();
+    const bool gone = close();
+    Report(all_numbers && blocks_played > 0 && gone,
+           "1500 edits in the window and moves of a control by the host while the audio thread plays (%u blocks): every sample out is a number; then the plug-in is let go of and holds nothing of the host's",
+           blocks_played);
+}
+
+// ---- checks: the user's patches ------------------------------------------------------------------------------------------
+
+/// One slot of the user's bank, read from its file as the description has it (multitap_vst3.cpp, "the user's patches").
+struct BankSlot {
+    bool read = false;
+    bool used = false;
+    std::u16string name;
+    std::vector<unsigned char> patch;               // its bytes, as PushPatch puts them
+    std::vector<unsigned char> tempo;               // ... and its tempo's
+};
+
+BankSlot SlotOf(const std::string& path, int index) {
+    BankSlot slot;
+    const std::vector<unsigned char> bytes = FileBytes(path);
+    if (bytes.size() < 16 || std::memcmp(bytes.data(), "UDUB", 4) != 0 || TakeNumber(bytes.data() + 4) != 2) {
+        return slot;
+    }
+    const std::size_t count = TakeNumber(bytes.data() + 8), record = TakeNumber(bytes.data() + 12);
+    if (count != 90 || record != 4 + 96 + 372 + 28 || bytes.size() != 16 + count * record) {
+        return slot;
+    }
+    const unsigned char* at = bytes.data() + 16 + static_cast<std::size_t>(index) * record;
+    slot.read = true;
+    slot.used = TakeNumber(at) == 1;
+    for (int sign = 0; sign < 47; ++sign) {
+        const char16_t letter = static_cast<char16_t>(at[4 + 2 * sign] | (at[5 + 2 * sign] << 8));
+        if (letter == 0) {
+            break;
+        }
+        slot.name.push_back(letter);
+    }
+    slot.patch.assign(at + 100, at + 100 + 372);
+    slot.tempo.assign(at + 472, at + 500);
+    return slot;
+}
+
+std::vector<unsigned char> PatchBytes(const ud::Patch& patch) {
+    std::vector<unsigned char> bytes;
+    PushPatch(bytes, patch);
+    return bytes;
+}
+
+/// Typed into the window as a host passes keys on: one IPlugView::onKeyDown a letter.
+void TypeKeys(Steinberg_IPlugView* view, const char* text) {
+    for (const char* at = text; *at != '\0'; ++at) {
+        view->lpVtbl->onKeyDown(view, static_cast<Steinberg_char16>(*at), *at == ' ' ? kKeySpace : 0, 0);
+    }
+}
+
+/// The middle of one of the buttons along the list's top (Save, Save as, Rename, Revert, Empty).
+int ActionX(int action) { return kListLeft + 2 + action * ((kListWidth - 4) / 5) + (kListWidth - 4) / 10; }
+constexpr int kActionY = kActionsTop + kActionsHeight / 2;
+
+void CheckUserPatches(Module& module, HostContext& host, const Paths& paths) {
+    Handler handler;
+    Instance plugin;
+    const int place = PlaceOfName("011");
+    const int u1 = kFactoryPlaces, u2 = kFactoryPlaces + 1;
+    if (!plugin.Make(module, host, &handler) || !plugin.Recall(place) || !plugin.Start(48000.0)) {
+        Report(false, "the user's patches: the plug-in starts");
+        return;
+    }
+    Audio audio;
+    handler.forward_to = &audio.wanted;
+    handler.forward_level_to = &audio.wanted_level;
+    handler.forward_controls_to = audio.wanted_control;
+    audio.Start(plugin);
+    Steinberg_Vst_IEditController* controller = plugin.controller;
+    LoadCompact(controller);
+    Steinberg_IPlugView* view = controller->lpVtbl->createView(controller, "editor");
+    Steinberg_ViewRect size = {};
+    if (view == nullptr || view->lpVtbl->getSize(view, &size) != Steinberg_kResultOk) {
+        Report(false, "the user's patches: a view");
+        audio.Stop();
+        plugin.Stop();
+        plugin.Free();
+        return;
+    }
+    Frame frame;
+    frame.window = MakeHostWindow(size.right, size.bottom);
+    view->lpVtbl->setFrame(view, frame.AsFrame());
+    view->lpVtbl->attached(view, frame.window, "HWND");
+    HWND child = GetWindow(frame.window, GW_CHILD);
+    const auto close = [&]() {
+        view->lpVtbl->removed(view);
+        view->lpVtbl->setFrame(view, nullptr);
+        view->lpVtbl->release(view);
+        DestroyWindow(frame.window);
+        audio.Stop();
+        plugin.Stop();
+        return plugin.Free() == 0 && handler.holds == 1 && frame.holds == 1;
+    };
+    if (child == nullptr || size.right != kViewWidth) {
+        Note("the screen is not at a scale of 1: the user's patches are not checked here - the points to click are those of a scale of 1");
+        close();
+        return;
+    }
+    Pump(300);
+    const auto label_of = [&](int at) {
+        Steinberg_Vst_String128 text = {};
+        controller->lpVtbl->getParamStringByValue(controller, kPatchParameter, NormalizedOf(at), text);
+        return Narrow(text);
+    };
+    const auto shown_place = [&]() {
+        return static_cast<int>(controller->lpVtbl->getParamNormalized(controller, kPatchParameter) * (kPlaces - 1) + 0.5);
+    };
+    const auto value_of = [&](const char* text) {
+        std::vector<char16_t> wide = Wide(text);
+        double value = -1.0;
+        return controller->lpVtbl->getParamValueByString(controller, kPatchParameter, wide.data(), &value) == Steinberg_kResultOk ? value : -1.0;
+    };
+
+    // 011 edited (TIME of band 5 an octave up, to 600 ms), then Save: a factory patch has no slot of its own, so the list
+    // waits for one - U1 at its top, the first empty - and the name is typed: 011's own to begin with, all of it marked.
+    ud::Patch edited = ud::kPedalPatches.patch[place];
+    edited.band[4].time_ms = 600.0f;
+    DragFrom(child, CellX(4), CellY(kTimeRow), CellX(4), CellY(kTimeRow) - 80);
+    ClickAt(child, kNameX, kTopMiddle);
+    ClickAt(child, ActionX(0), kActionY);
+    Pump(150);
+    const Picture picking = PictureOf(frame.window, true);
+    png::WriteRgb(paths.folder + "\\window_save_as.png", picking.rgb.data(), picking.width, picking.height);
+    const bool nothing_yet = !SlotOf(paths.bank, 0).read;
+    ClickRow(child, 0);
+    TypeKeys(view, "My Chorus");
+    Pump(150);
+    const Picture naming = PictureOf(frame.window, true);
+    png::WriteRgb(paths.folder + "\\window_naming.png", naming.rgb.data(), naming.width, naming.height);
+    const bool claims_keys = view->lpVtbl->onKeyDown(view, 0, kKeySpace, 0) == Steinberg_kResultTrue;     // the host's transport keeps still
+    view->lpVtbl->onKeyDown(view, 0, 1, 0);         // Backspace: the space just typed goes again
+    view->lpVtbl->onKeyDown(view, 0, kKeyReturn, 0);
+    Pump(150);
+    const BankSlot saved = SlotOf(paths.bank, 0);
+    std::vector<std::pair<int, ud::Patch>> kept;
+    const int kept_count = EditedIn(plugin.State(), &kept);
+    const bool in_bank = saved.read && saved.used && saved.name == u"My Chorus" && saved.patch == PatchBytes(edited);
+    const bool now_u1 = shown_place() == u1 && label_of(u1) == "U1 My Chorus" && label_of(u2) == "U2 (empty)";
+    const bool project_keeps = kept_count == 1 && kept[0].first == 1001 && PatchBytes(kept[0].second) == PatchBytes(edited);
+    Report(nothing_yet && in_bank && now_u1 && project_keeps && claims_keys,
+           "Save on an edited factory patch (011, TIME of band 5 at 600 ms): the list waits for a user slot, the name is typed (every key the window's meanwhile): the bank's U1 holds the patch named \"%s\", U1 is chosen and named so for the host, 011 is the factory's again, the project keeps U1 (%d patch kept)",
+           saved.read ? std::string(saved.name.begin(), saved.name.end()).c_str() : "-", kept_count);
+
+    // Another plug-in made now finds U1 in the bank; "U1" and "U90" are typed patches, "U91" none.
+    Instance other;
+    bool other_sees = false;
+    if (other.Make(module, host, nullptr)) {
+        Steinberg_Vst_String128 text = {};
+        other.controller->lpVtbl->getParamStringByValue(other.controller, kPatchParameter, NormalizedOf(u1), text);
+        other_sees = Narrow(text) == "U1 My Chorus";
+        other.Free();
+    }
+    const bool typed = value_of("U1") == NormalizedOf(u1) && value_of("u90") == NormalizedOf(kPlaces - 1) && value_of("U91") < 0.0
+        && value_of("45") == NormalizedOf(44) && value_of("91") < 0.0;
+
+    // U1 edited further (FEEDBACK of band 5 a notch up) and saved in place: no question, the bank follows, nothing edited.
+    TurnWheelAt(child, CellX(4), CellY(kFeedbackRow), 1);
+    ud::Patch further = edited;
+    further.band[4].feedback += 0.5f;
+    std::vector<std::pair<int, ud::Patch>> before_saving;
+    const bool starred = EditedIn(plugin.State(), &before_saving) == 1 && PatchBytes(before_saving[0].second) == PatchBytes(further)
+        && SlotOf(paths.bank, 0).patch == PatchBytes(edited);
+    ClickAt(child, kNameX, kTopMiddle);
+    ClickAt(child, ActionX(0), kActionY);
+    Pump(100);
+    const bool saved_in_place = SlotOf(paths.bank, 0).patch == PatchBytes(further) && shown_place() == u1;
+    // Renamed: "Lead".
+    ClickAt(child, kNameX, kTopMiddle);
+    ClickAt(child, ActionX(2), kActionY);
+    TypeKeys(view, "Lead");
+    view->lpVtbl->onKeyDown(view, 0, kKeyReturn, 0);
+    Pump(100);
+    const bool renamed = SlotOf(paths.bank, 0).name == u"Lead" && label_of(u1) == "U1 Lead";
+    // Save as into U2, then Escape while the name is typed: nothing is written, U1 stays chosen.
+    ClickAt(child, kNameX, kTopMiddle);
+    ClickAt(child, ActionX(1), kActionY);
+    ClickRow(child, 1);
+    TypeKeys(view, "Nope");
+    view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0);
+    Pump(100);
+    const bool left_alone = !SlotOf(paths.bank, 1).used && shown_place() == u1;
+    Report(other_sees && typed && starred && saved_in_place && renamed && left_alone,
+           "the user's bank: another plug-in finds U1 in it; \"U1\", \"u90\" and \"45\" are patches typed, \"U91\" and \"91\" none; U1 edited and saved again goes into its own slot at once; renamed \"Lead\" the host names it so; Save as with Escape while the name is typed writes nothing");
+
+    // The project: U1 as it is now, with its name. The slot emptied (Empty, then sure of it) - a project made afterwards
+    // still sounds as it did: it brings U1's patch and name, and the window marks it as not in the bank.
+    const std::vector<unsigned char> project = plugin.State();
+    // A regular load of a user slot must never write its unsaved draft into the bank.
+    TurnWheelAt(child, CellX(4), CellY(kFeedbackRow), 1);
+    Pump(100);
+    const auto unsaved_user = plugin.State();
+    const auto undo_user = [&](bool redo) {
+        const bool accepted = view->lpVtbl->onKeyDown(view, u'z', 0, redo ? 5 : 4) == Steinberg_kResultTrue;
+        Pump(140);
+        return accepted;
+    };
+    ClickAt(child, kPreviousX, kTopMiddle);
+    Pump(160);
+    const bool user_away = shown_place() == u1 - 1 && EditedIn(plugin.State()) == 0;
+    const bool user_undo = undo_user(false) && shown_place() == u1 && plugin.State() == unsaved_user;
+    const bool user_redo = undo_user(true) && shown_place() == u1 - 1;
+    ClickAt(child, kNextX, kTopMiddle);
+    Pump(160);
+    const bool user_stored = shown_place() == u1 && plugin.State() == project && unsaved_user != project;
+    Report(user_away && user_undo && user_redo && user_stored && SlotOf(paths.bank, 0).patch == PatchBytes(further),
+           "Recall: U1 switches away %d, undo %d, redo %d, return to saved U1 %d; bank untouched", user_away, user_undo, user_redo, user_stored);
+    ClickAt(child, kNameX, kTopMiddle);
+    ClickAt(child, ActionX(4), kActionY);
+    const POINT sure = MenuItemOf(ActionX(4), kActionY, 0, 1);
+    ClickAt(child, sure.x, sure.y);
+    Pump(100);
+    const bool emptied = SlotOf(paths.bank, 0).read && !SlotOf(paths.bank, 0).used && label_of(u1) == "U1 (empty)";
+    Instance later;
+    bool brought = false;
+    if (later.Make(module, host, nullptr)) {
+        Stream stream;
+        stream.bytes = project;
+        const bool taken = later.component->lpVtbl->setState(later.component, stream.AsStream()) == Steinberg_kResultOk;
+        stream.at = 0;
+        later.controller->lpVtbl->setComponentState(later.controller, stream.AsStream());
+        Steinberg_Vst_String128 text = {};
+        later.controller->lpVtbl->getParamStringByValue(later.controller, kPatchParameter, NormalizedOf(u1), text);
+        std::vector<std::pair<int, ud::Patch>> brought_patches;
+        const int count = EditedIn(later.State(), &brought_patches);
+        brought = taken && Narrow(text) == "U1 Lead" && count == 1 && brought_patches[0].first == 1001
+            && PatchBytes(brought_patches[0].second) == PatchBytes(further);
+        later.Free();
+    }
+    const bool gone = close();
+    Report(emptied && brought && gone,
+           "Empty U1: the bank's slot is free, the host names it \"U1 (empty)\"; a project saved before brings U1 back as it was - its patch and its name - though the bank no longer has it; then the plug-in is let go of and holds nothing of the host's");
+}
+
+// ---- checks: the tempo ---------------------------------------------------------------------------------------------------
+
+/// A patch's tempo as the description has it (multitap_vst3.cpp, "what a project keeps", version 6): the tempo, then the
+/// notes of the eight TIMEs, TAPs and SPEEDs.
+std::vector<unsigned char> TempoBytes(float bpm, int time_band = -1, int time_note = 0, int speed_band = -1, int speed_note = 0) {
+    std::vector<unsigned char> bytes;
+    PushFloat(bytes, bpm);
+    for (int field = 0; field < 3; ++field) {
+        for (int band = 0; band < 8; ++band) {
+            int note = 0;
+            note = field == 0 && band == time_band ? time_note : note;
+            note = field == 2 && band == speed_band ? speed_note : note;
+            bytes.push_back(static_cast<unsigned char>(note));
+        }
+    }
+    return bytes;
+}
+
+/// The tempo a state keeps with an edited patch, by the patch's number; empty: none.
+std::vector<unsigned char> TempoIn(const std::vector<unsigned char>& state, int number) {
+    if (state.size() < 28 || TakeNumber(state.data() + 4) < 6) {
+        return {};
+    }
+    const std::size_t at = 28 + TakeNumber(state.data() + 24) * 20;
+    const std::size_t record = TakeNumber(state.data() + at), count = TakeNumber(state.data() + at + 4);
+    if (record < 404 || state.size() < at + 8 + record * count) {
+        return {};
+    }
+    for (std::size_t index = 0; index < count; ++index) {
+        const unsigned char* from = state.data() + at + 8 + index * record;
+        if (static_cast<int>(TakeNumber(from)) == number) {
+            return std::vector<unsigned char>(from + 4 + 372, from + 4 + 372 + 28);
+        }
+    }
+    return {};
+}
+
+// ---- the arrival map's honest layout -------------------------------------------------------------------------------------
+
+/// graph::Spread alone: circles keep their true pan and time unless they would cover each other, and then move apart
+/// only along the way they really differ; taps on one point form a stack.
+void CheckGraphSpread() {
+    const auto spread = [](int count, double* x, double* y, const bool* use, int fixed, int* stack, int* size) {
+        graph::Spread(count, x, y, use, fixed, 15.0, 1.5, stack, size);
+    };
+    const double need = 2 * 15.0 * graph::kShare;
+    bool use[8] = {true, true, true, true, true, true, true, true};
+    int stack[8] = {}, size[8] = {};
+    {   // the same pan, 5 ms apart: one above the other, symmetric about the middle, the later one on top
+        double x[2] = {100, 100}, y[2] = {200, 195};
+        spread(2, x, y, use, -1, stack, size);
+        const bool vertical = std::fabs(x[0] - 100) < 1e-9 && std::fabs(x[1] - 100) < 1e-9;
+        const bool apart = std::fabs((y[0] - y[1]) - need) < 1e-6 && std::fabs((y[0] + y[1]) / 2 - 197.5) < 1e-9;
+        Report(vertical && apart && y[1] < y[0] && stack[0] < 0, "Map layout: same pan stacks vertically (%.2f apart), later above, pan untouched", y[0] - y[1]);
+    }
+    {   // the same time, a little pan apart: side by side, the time untouched
+        double x[2] = {100, 104}, y[2] = {200, 200};
+        spread(2, x, y, use, -1, stack, size);
+        Report(std::fabs(y[0] - 200) < 1e-9 && std::fabs(y[1] - 200) < 1e-9 && std::fabs((x[1] - x[0]) - need) < 1e-6 && x[1] > x[0],
+               "Map layout: same time sets them side by side (%.2f apart), time untouched", x[1] - x[0]);
+    }
+    {   // both differ a little: apart along their true direction
+        double x[2] = {100, 103}, y[2] = {200, 196};
+        spread(2, x, y, use, -1, stack, size);
+        const double dx = x[1] - x[0], dy = y[1] - y[0], d = std::hypot(dx, dy);
+        Report(std::fabs(d - need) < 1e-6 && std::fabs(dx / d - 0.6) < 1e-9 && std::fabs(dy / d + 0.8) < 1e-9,
+               "Map layout: a little of both moves them diagonally along (0.60, -0.80): (%.2f, %.2f)", dx / d, dy / d);
+    }
+    {   // far apart: untouched
+        double x[2] = {100, 160}, y[2] = {200, 200};
+        spread(2, x, y, use, -1, stack, size);
+        Report(x[0] == 100 && x[1] == 160 && y[0] == 200 && y[1] == 200, "Map layout: circles that do not touch stay on their points");
+    }
+    {   // on one point: a stack on the true point
+        double x[3] = {100, 100.5, 200}, y[3] = {200, 200.3, 100};
+        spread(3, x, y, use, -1, stack, size);
+        Report(stack[0] == 0 && stack[1] == 0 && stack[2] < 0 && size[0] == 2 && x[0] == 100 && x[1] == 100 && y[1] == 200,
+               "Map layout: taps on one point form a stack of %d on the lowest tap's point", size[0]);
+    }
+    {   // three on one point: a larger circle, which a neighbour gives way to
+        double x[4] = {100, 100, 100, 100}, y[4] = {200, 200, 200, 190};
+        spread(4, x, y, use, -1, stack, size);
+        const double big = graph::StackRadius(15.0, 3);
+        Report(size[0] == 3 && std::fabs(big - 19.2) < 1e-9 && std::fabs((y[0] - y[3]) - (big + 15.0) * graph::kShare) < 1e-6 && x[3] == 100,
+               "Map layout: a stack of three grows to r %.1f; a neighbour on its pan sits %.2f above", big, y[0] - y[3]);
+    }
+    {   // a dragged circle never moves; the other gives way by the whole amount
+        double x[2] = {100, 100}, y[2] = {200, 195};
+        spread(2, x, y, use, 1, stack, size);
+        Report(x[1] == 100 && y[1] == 195 && std::fabs((y[0] - y[1]) - need) < 1e-6, "Map layout: the dragged circle stays under the mouse");
+    }
+    {   // a tap in the tray takes no part
+        bool partial[2] = {true, false};
+        double x[2] = {100, 100}, y[2] = {200, 200};
+        spread(2, x, y, partial, -1, stack, size);
+        Report(x[0] == 100 && y[0] == 200 && x[1] == 100 && stack[0] < 0 && stack[1] < 0, "Map layout: a tap in the tray is left out");
+    }
+    // Bloom: a hovered group opens, each tap with a gap of 8 to the next.
+    {   // two on one point: a fan above it, the lower number on the left, 32 from the point and from each other
+        double x[2] = {100, 100}, y[2] = {200, 200};
+        const double tx[2] = {100, 100}, ty[2] = {200, 200};
+        const bool member[2] = {true, true};
+        graph::Bloom(2, x, y, tx, ty, member, 12.0, 8.0, 1.5, 0.0);
+        const bool fan = x[0] < 100 && x[1] > 100 && y[0] < 200 && y[1] < 200 && std::fabs(std::hypot(x[0] - 100, y[0] - 200) - 32) < 1e-6
+            && std::fabs(std::hypot(x[1] - x[0], y[1] - y[0]) - 32) < 1e-6 && std::fabs((x[0] + x[1]) / 2 - 100) < 1e-9;
+        Report(fan, "Map bloom: a stack of two fans out above its point, lower number left, a gap of 8 (%.1f,%.1f / %.1f,%.1f)", x[0], y[0], x[1], y[1]);
+    }
+    {   // at the top of the map the fan opens downwards
+        double x[2] = {100, 100}, y[2] = {20, 20};
+        const double tx[2] = {100, 100}, ty[2] = {20, 20};
+        const bool member[2] = {true, true};
+        graph::Bloom(2, x, y, tx, ty, member, 12.0, 8.0, 1.5, 10.0);
+        Report(y[0] > 20 && y[1] > 20, "Map bloom: near the top of the map the fan opens downwards (y %.1f, %.1f)", y[0], y[1]);
+    }
+    {   // nearly the same, the same pan: further apart up and down, still on their pan, about their middle
+        double x[2] = {100, 100}, y[2] = {209.25, 185.75};
+        const double tx[2] = {100, 100}, ty[2] = {200, 195};
+        const bool member[2] = {true, true};
+        graph::Bloom(2, x, y, tx, ty, member, 15.0, 8.0, 1.5, 0.0);
+        Report(x[0] == 100 && x[1] == 100 && std::fabs((y[0] - y[1]) - 38) < 1e-6 && std::fabs((y[0] + y[1]) / 2 - 197.5) < 1e-6 && y[1] < y[0],
+               "Map bloom: the same pan opens up and down on that pan (%.1f apart), the later above", y[0] - y[1]);
+    }
+    {   // three on one point: an arc, the middle one straight above; a circle outside the group stays
+        double x[4] = {100, 100, 100, 300}, y[4] = {200, 200, 200, 200};
+        const double tx[4] = {100, 100, 100, 300}, ty[4] = {200, 200, 200, 200};
+        const bool member[4] = {true, true, true, false};
+        graph::Bloom(4, x, y, tx, ty, member, 12.0, 8.0, 1.5, 0.0);
+        const bool arc = std::fabs(x[1] - 100) < 1e-9 && std::fabs(y[1] - 168) < 1e-6 && x[0] < 100 && x[2] > 100
+            && std::fabs(std::hypot(x[1] - x[0], y[1] - y[0]) - 32) < 1e-6 && x[3] == 300 && y[3] == 200;
+        Report(arc, "Map bloom: three on one point open on an arc, the middle one above; others stay");
+    }
+}
+
+/// Where a colour shows as a filled circle: the centre of its densest patch of pixels in `area`.
+bool DiscAt(const Picture& picture, RECT area, COLORREF colour, int tolerance, double& cx, double& cy) {
+    const auto matches = [&](int x, int y) {
+        const std::uint8_t* p = picture.rgb.data() + (static_cast<std::size_t>(y) * picture.width + x) * 3;
+        return std::abs(p[0] - GetRValue(colour)) <= tolerance && std::abs(p[1] - GetGValue(colour)) <= tolerance
+            && std::abs(p[2] - GetBValue(colour)) <= tolerance;
+    };
+    int best = 0, bx = 0, by = 0;
+    for (int y = area.top + 4; y < area.bottom - 4; ++y) {
+        for (int x = area.left + 4; x < area.right - 4; ++x) {
+            if (!matches(x, y)) {
+                continue;
+            }
+            int count = 0;
+            for (int dy = -4; dy <= 4; ++dy) {
+                for (int dx = -4; dx <= 4; ++dx) {
+                    count += matches(x + dx, y + dy) ? 1 : 0;
+                }
+            }
+            if (count > best) {
+                best = count;
+                bx = x;
+                by = y;
+            }
+        }
+    }
+    if (best < 30) {
+        return false;
+    }
+    double sx = 0, sy = 0;
+    int n = 0;
+    for (int y = by - 14; y <= by + 14; ++y) {
+        for (int x = bx - 14; x <= bx + 14; ++x) {
+            if (x >= area.left && x < area.right && y >= area.top && y < area.bottom && matches(x, y) && (x - bx) * (x - bx) + (y - by) * (y - by) <= 14 * 14) {
+                sx += x;
+                sy += y;
+                ++n;
+            }
+        }
+    }
+    cx = sx / n;
+    cy = sy / n;
+    return true;
+}
+
+/// The solid part of a filled circle of `colour` around (cx, cy): its leftmost, top, rightmost and bottom pixels, counting
+/// only pixels deep inside the colour, so that thin lines and rings of the same colour leave it alone.
+struct Extent {
+    int left, top, right, bottom;
+    double bottom_middle;                           // the middle of its lowest row: the circle's centre in x
+};
+Extent SolidExtent(const Picture& picture, double cx, double cy, int reach, COLORREF colour, int tolerance) {
+    const auto matches = [&](int x, int y) {
+        if (x < 0 || y < 0 || x >= picture.width || y >= picture.height) {
+            return false;
+        }
+        const std::uint8_t* p = picture.rgb.data() + (static_cast<std::size_t>(y) * picture.width + x) * 3;
+        return std::abs(p[0] - GetRValue(colour)) <= tolerance && std::abs(p[1] - GetGValue(colour)) <= tolerance
+            && std::abs(p[2] - GetBValue(colour)) <= tolerance;
+    };
+    const auto solid = [&](int x, int y) {
+        int count = 0;
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                count += matches(x + dx, y + dy) ? 1 : 0;
+            }
+        }
+        return count >= 23;
+    };
+    Extent extent{1 << 20, 1 << 20, -1, -1, 0.0};
+    for (int y = static_cast<int>(cy) - reach; y <= static_cast<int>(cy) + reach; ++y) {
+        for (int x = static_cast<int>(cx) - reach; x <= static_cast<int>(cx) + reach; ++x) {
+            if (solid(x, y)) {
+                extent.left = std::min(extent.left, x);
+                extent.top = std::min(extent.top, y);
+                extent.right = std::max(extent.right, x);
+                extent.bottom = std::max(extent.bottom, y);
+            }
+        }
+    }
+    double sum = 0.0;
+    int n = 0;
+    for (int x = static_cast<int>(cx) - reach; x <= static_cast<int>(cx) + reach; ++x) {
+        if (solid(x, extent.bottom)) {
+            sum += x;
+            ++n;
+        }
+    }
+    extent.bottom_middle = n ? sum / n : -1.0;
+    return extent;
+}
+
+/// The arrival maps in the window: tap 6 made a copy of tap 5 (both listen to tap 4 in 611) stacks on tap 5's true
+/// point, clicks go through the stack, a double click switches the tap on top; nearly the same taps touch along the
+/// way they differ. In Expert Wide, Modern and Compact.
+void CheckMapNodes(Module& module, HostContext& host, const Paths& paths) {
+    Instance plugin;
+    if (!plugin.Make(module, host, nullptr) || !plugin.Recall(PlaceOfName("611")) || !plugin.Start(48000.0)) {
+        Report(false, "Map nodes: create processor");
+        return;
+    }
+    auto* controller = plugin.controller;
+    auto* view = controller->lpVtbl->createView(controller, "editor");
+    Frame frame;
+    frame.window = MakeHostWindow(1120, 700);
+    const auto close = [&]() {
+        if (view) {
+            view->lpVtbl->removed(view);
+            view->lpVtbl->setFrame(view, nullptr);
+            view->lpVtbl->release(view);
+        }
+        DestroyWindow(frame.window);
+        plugin.Stop();
+        plugin.Free();
+    };
+    if (!view || !frame.window) {
+        Report(false, "Map nodes: create window");
+        close();
+        return;
+    }
+    void* scale_face = nullptr;
+    if (view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &scale_face) == Steinberg_kResultOk) {
+        auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(scale_face);
+        dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
+        dpi->lpVtbl->release(dpi);
+    }
+    view->lpVtbl->setFrame(view, frame.AsFrame());
+    view->lpVtbl->attached(view, frame.window, "HWND");
+    HWND child = GetWindow(frame.window, GW_CHILD);
+    if (!child) {
+        Report(false, "Map nodes: window");
+        close();
+        return;
+    }
+    const auto save = [&](const char* name) {
+        const Picture pic = PictureOf(child, false);
+        png::WriteRgb(paths.folder + "\\" + name, pic.rgb.data(), pic.width, pic.height);
+        return pic;
+    };
+    Pump(100);
+    const auto tap = [&](int band) {
+        std::vector<std::pair<int, ud::Patch>> edits;
+        EditedIn(plugin.State(), &edits);
+        for (const auto& edit : edits) {
+            if (edit.first == 611) return edit.second.band[band];
+        }
+        return ud::kPedalPatches.patch[PlaceOfName("611")].band[band];
+    };
+    const auto feed = [&]() {
+        float in[512], left[512], right[512];
+        for (int i = 0; i < 512; ++i) in[i] = 0.0f;
+        for (int i = 0; i < 4; ++i) plugin.Play(in, in, left, right, 512);
+        SendMessageW(child, WM_TIMER, 1, 0);
+    };
+    // Expert Wide: a value is typed where its number stands (x 223 + 120 per tap; rows 21 high from y 326).
+    const auto type = [&](int band, int row, const char* text) {
+        ClickAt(child, 223 + 120 * band, 326 + 21 * row);
+        TypeKeys(view, text);
+        view->lpVtbl->onKeyDown(view, 0, kKeyReturn, 0);
+        feed();
+    };
+    constexpr int kTimeRow = 0, kTapRow = 4, kPanRow = 7;
+    const auto wide_select = [&](int band) { ClickAt(child, 194 + 120 * band, 301); };
+    const auto wide_selected = [&](int band) { return PixelIs(PictureOf(child, false), 153 + 120 * band, 300, RGB(40, 85, 79)); };
+    const RECT wide_map = {20, 90, 800, 280};
+    const COLORREF wide_accent = RGB(106, 241, 207);
+
+    // tap 6 out of the way first, so that tap 5 stands alone on its true point
+    type(5, kPanRow, "l10");
+    wide_select(4);
+    double ax = 0, ay = 0;
+    const Picture alone_picture = PictureOf(child, false);
+    const bool alone = DiscAt(alone_picture, wide_map, wide_accent, 6, ax, ay);
+    // tap 6 becomes a copy of tap 5
+    type(5, kTimeRow, "310");
+    type(5, kTapRow, "40.2");
+    type(5, kPanRow, "c");
+    const bool copied = tap(5).time_ms == tap(4).time_ms && tap(5).tap == tap(4).tap && tap(5).pan == tap(4).pan && tap(5).connect == tap(4).connect;
+    wide_select(4);
+    double sx = 0, sy = 0;
+    const Picture stacked = save("map_wide_stack.png");
+    const bool found = DiscAt(stacked, wide_map, wide_accent, 6, sx, sy);
+    // the tap behind peeks out above and to the right, the label is wider: the stack's lowest row is tap 5's alone
+    const Extent alone_edges = SolidExtent(alone_picture, ax, ay, 24, wide_accent, 6);
+    const Extent stack_edges = SolidExtent(stacked, sx, sy, 24, wide_accent, 6);
+    const bool on_point = alone && found && std::fabs(stack_edges.bottom_middle - alone_edges.bottom_middle) <= 1.0
+        && std::abs(stack_edges.bottom - alone_edges.bottom) <= 1;
+    // clicks go through the stack
+    ClickAt(child, static_cast<int>(sx), static_cast<int>(sy));
+    const bool to_six = wide_selected(5);
+    ClickAt(child, static_cast<int>(sx), static_cast<int>(sy));
+    const bool back_to_five = wide_selected(4);
+    // the two lines from tap 4 into the stack fan out: both show on either side of the straight way
+    wide_select(3);
+    double px = 0, py = 0;
+    const bool parent = DiscAt(PictureOf(child, false), wide_map, wide_accent, 6, px, py);
+    wide_select(4);
+    const Picture fan = PictureOf(child, false);
+    const double mx = (px + ax) / 2, my = (py + ay) / 2, length = std::hypot(ax - px, ay - py);
+    const double nx = -(ay - py) / length, ny = (ax - px) / length;
+    const auto bright = [&](double x, double y) {
+        const std::uint8_t* p = fan.rgb.data() + (static_cast<std::size_t>(y + 0.5) * fan.width + static_cast<int>(x + 0.5)) * 3;
+        return p[0] + p[1] + p[2];
+    };
+    const auto line_near = [&](double offset) {
+        int best = 0;
+        for (double d = -2.0; d <= 2.0; d += 0.5) best = std::max(best, bright(mx + nx * (offset + d), my + ny * (offset + d)));
+        return best;
+    };
+    const int background = bright(mx + nx * 12, my + ny * 12);
+    const bool both_lines = parent && line_near(-4) > background + 60 && line_near(4) > background + 60;
+    Report(alone && copied && on_point && to_six && back_to_five && both_lines,
+           "Map Wide: tap 6 copies tap 5 %d, stack on 5's true point %d (x %.1f/%.1f, bottom %d/%d), click to 6 %d, back to 5 %d, both lines show %d",
+           copied, on_point, stack_edges.bottom_middle, alone_edges.bottom_middle, stack_edges.bottom, alone_edges.bottom, to_six, back_to_five,
+           both_lines);
+    // a double click switches the tap on top, not the next one
+    DoubleClickAt(child, static_cast<int>(sx), static_cast<int>(sy));
+    feed();
+    const bool five_off = !tap(4).on && tap(5).on && wide_selected(4);
+    DoubleClickAt(child, static_cast<int>(sx), static_cast<int>(sy));
+    feed();
+    const bool five_on = tap(4).on && tap(5).on;
+    Report(five_off && five_on, "Map Wide: double-click on the stack switches its top tap off %d and on %d", five_off, five_on);
+    // nearly the same: heard a little later (TAP 46 % of the group's 310 ms, 18 ms later) stands above, the same pan;
+    // a little pan apart stands beside, the same time. Tap 6 runs on tap 5's group time in 611, so TAP moves it.
+    type(5, kTapRow, "46");
+    wide_select(4);
+    double x5 = 0, y5 = 0, x6 = 0, y6 = 0;
+    const bool f5 = DiscAt(save("map_wide_above.png"), wide_map, wide_accent, 6, x5, y5);
+    wide_select(5);
+    const bool f6 = DiscAt(PictureOf(child, false), wide_map, wide_accent, 6, x6, y6);
+    const double touch = 2 * 12.0 * graph::kShare;
+    const bool above = f5 && f6 && std::fabs(x5 - x6) <= 1.5 && y6 < y5 && std::hypot(x6 - x5, y6 - y5) >= touch - 2 && std::fabs(x5 - ax) <= 1.5;
+    Report(above, "Map Wide: 18 ms later stands above on the same pan (dx %.1f, dy %.1f), tap 5 keeps its pan", x6 - x5, y6 - y5);
+    type(5, kTapRow, "40.2");
+    type(5, kPanRow, "r0.3");
+    wide_select(4);
+    const bool g5 = DiscAt(save("map_wide_beside.png"), wide_map, wide_accent, 6, x5, y5);
+    wide_select(5);
+    const bool g6 = DiscAt(PictureOf(child, false), wide_map, wide_accent, 6, x6, y6);
+    const bool beside = g5 && g6 && std::fabs(y5 - y6) <= 1.5 && x6 > x5 && std::hypot(x6 - x5, y6 - y5) >= touch - 2 && std::fabs(y5 - ay) <= 1.5;
+    Report(beside, "Map Wide: a little to the right stands beside at the same time (dx %.1f, dy %.1f), tap 5 keeps its time", x6 - x5, y6 - y5);
+    // back to the copy for Modern and Compact
+    type(5, kPanRow, "c");
+    wide_select(4);
+
+    // Modern: the map's circles are larger; its accent is the look's (read from the selected tap key)
+    ClickAt(child, 1040, 30);
+    ClickAt(child, 1040, 141);
+    Pump(50);
+    ClickAt(child, 754 + 42 * 4 + 19, 133);           // tap key 5
+    Picture modern = PictureOf(child, false);
+    const std::uint8_t* key = modern.rgb.data() + (static_cast<std::size_t>(122) * modern.width + 754 + 42 * 4 + 6) * 3;
+    const COLORREF modern_accent = RGB(key[0], key[1], key[2]);
+    const auto modern_selected = [&](int band) {
+        const Picture pic = PictureOf(child, false);
+        return PixelIs(pic, 754 + 42 * band + 6, 122, modern_accent);
+    };
+    const RECT modern_map = {80, 130, 715, 470};
+    double mx5 = 0, my5 = 0;
+    const bool m_found = DiscAt(save("map_modern_stack.png"), modern_map, modern_accent, 8, mx5, my5);
+    ClickAt(child, static_cast<int>(mx5), static_cast<int>(my5));
+    const bool m_six = modern_selected(5);
+    ClickAt(child, static_cast<int>(mx5), static_cast<int>(my5));
+    const bool m_five = modern_selected(4);
+    Report(m_found && m_six && m_five, "Map Modern: stack found %d (%.1f,%.1f), click to 6 %d, back to 5 %d", m_found, mx5, my5, m_six, m_five);
+
+    // Compact: the circles carry their tap's own colour; the selected band's column is tinted
+    ClickAt(child, 1040, 30);
+    ClickAt(child, 1040, 93);
+    Pump(50);
+    const auto compact_select = [&](int band) { ClickAt(child, 88 + 66 * band + 20, 285); };
+    const auto compact_selected = [&](int band) {
+        const Picture pic = PictureOf(child, false);
+        int tinted = 0;
+        for (int y = 300; y < 560; ++y) tinted += PixelIs(pic, 88 + 66 * band + 4, y, RGB(50, 43, 31)) ? 1 : 0;
+        return tinted > 200;
+    };
+    compact_select(4);
+    const auto fill_of = [](int band, float level) {
+        const double share = 0.35 + 0.065 * level;
+        const auto part = [share](int from, int to) { return static_cast<int>(from + (to - from) * share + 0.5); };
+        const COLORREF hue = kBandHues[band];
+        return RGB(part(28, GetRValue(hue)), part(28, GetGValue(hue)), part(34, GetBValue(hue)));
+    };
+    const RECT compact_map = {14, 60, 614, 262};
+    double cx5 = 0, cy5 = 0;
+    const bool c_found = DiscAt(save("map_compact_stack.png"), compact_map, fill_of(4, tap(4).level), 3, cx5, cy5);
+    ClickAt(child, static_cast<int>(cx5), static_cast<int>(cy5));
+    const bool c_six = compact_selected(5);
+    ClickAt(child, static_cast<int>(cx5), static_cast<int>(cy5));
+    const bool c_five = compact_selected(4);
+    // nearly the same in Compact: heard a little later, one above the other on the same pan
+    DoubleClickAt(child, kViewButtonX, kTopMiddle);                    // back to the large look last used (Modern), then Expert Wide to type
+    ClickAt(child, 1040, 30);
+    ClickAt(child, 1040, 69);
+    Pump(50);
+    type(5, kTapRow, "46");
+    ClickAt(child, 1040, 30);
+    ClickAt(child, 1040, 93);
+    Pump(50);
+    double c5x = 0, c5y = 0, c6x = 0, c6y = 0;
+    compact_select(4);
+    const Picture compact_near = save("map_compact_above.png");
+    const bool h5 = DiscAt(compact_near, compact_map, fill_of(4, tap(4).level), 3, c5x, c5y);
+    const bool h6 = DiscAt(compact_near, compact_map, fill_of(5, tap(5).level), 3, c6x, c6y);
+    const bool c_above = h5 && h6 && std::fabs(c5x - c6x) <= 1.5 && c6y < c5y;
+    Report(c_found && c_six && c_five && c_above, "Map Compact: stack found %d, click to 6 %d, back to 5 %d, 18 ms later above %d (dx %.1f, dy %.1f)",
+           c_found, c_six, c_five, c_above, c6x - c5x, c6y - c5y);
+    close();
+}
+
+/// The QR code About shows: the page to support the plug-in (version 3-M, a row a word, the first module the lowest bit).
+constexpr std::uint32_t kSupportCodeRows[29] = {0x1FC5A57Fu, 0x10483E41u, 0x1757565Du, 0x1740E15Du, 0x1747E95Du, 0x105A2541u, 0x1FD5557Fu, 0x001ED700u, 0x13F36BD1u, 0x1FE5D69Fu, 0x1156F2EEu, 0x1AFAA1A6u, 0x08A3A0EAu, 0x1FEEE307u, 0x173581DDu, 0x1947592Du, 0x081B7172u, 0x1BC795B9u, 0x1514FE50u, 0x193BB304u, 0x13F32F6Bu, 0x111DEB00u, 0x175A8B7Fu, 0x09165241u, 0x0BFBEF5Du, 0x1020A85Du, 0x1E1EEE5Du, 0x1BD29841u, 0x0B123D7Fu};
+
+/// A hovered group opens (0.3.2): in Expert Wide, Modern and Compact the stack of taps 5 and 6 (6 a copy of 5 in 611)
+/// waits a moment, then fans out - each tap its own circle, 2r + 8 from the point -; a click there picks a tap; the
+/// mouse gone, the stack closes on its true point with the picked tap on top.
+void CheckMapBloom(Module& module, HostContext& host, const Paths& paths) {
+    Instance plugin;
+    if (!plugin.Make(module, host, nullptr) || !plugin.Recall(PlaceOfName("611")) || !plugin.Start(48000.0)) {
+        Report(false, "Map bloom: create processor");
+        return;
+    }
+    auto* controller = plugin.controller;
+    auto* view = controller->lpVtbl->createView(controller, "editor");
+    Frame frame;
+    frame.window = MakeHostWindow(1120, 700);
+    const auto close = [&]() {
+        if (view) {
+            view->lpVtbl->removed(view);
+            view->lpVtbl->setFrame(view, nullptr);
+            view->lpVtbl->release(view);
+        }
+        DestroyWindow(frame.window);
+        plugin.Stop();
+        plugin.Free();
+    };
+    if (!view || !frame.window) {
+        Report(false, "Map bloom: create window");
+        close();
+        return;
+    }
+    void* scale_face = nullptr;
+    if (view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &scale_face) == Steinberg_kResultOk) {
+        auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(scale_face);
+        dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
+        dpi->lpVtbl->release(dpi);
+    }
+    view->lpVtbl->setFrame(view, frame.AsFrame());
+    view->lpVtbl->attached(view, frame.window, "HWND");
+    HWND child = GetWindow(frame.window, GW_CHILD);
+    if (!child) {
+        Report(false, "Map bloom: window");
+        close();
+        return;
+    }
+    const auto save = [&](const char* name) {
+        const Picture pic = PictureOf(child, false);
+        png::WriteRgb(paths.folder + "\\" + name, pic.rgb.data(), pic.width, pic.height);
+        return pic;
+    };
+    const auto feed = [&]() {
+        float in[512], left[512], right[512];
+        for (int i = 0; i < 512; ++i) in[i] = 0.0f;
+        for (int i = 0; i < 4; ++i) plugin.Play(in, in, left, right, 512);
+        SendMessageW(child, WM_TIMER, 1, 0);
+    };
+    const auto hover = [&](int x, int y) { SendMessageW(child, WM_MOUSEMOVE, 0, MAKELPARAM(x, y)); };
+    // The window's timer by hand, as the tooltips' checks do: Pump would also hand it the mouse's leaving the window,
+    // which a mouse over a window on the screen does not send.
+    const auto settle = [&]() {
+        for (int tick = 0; tick < 10; ++tick) {
+            Sleep(45);
+            SendMessageW(child, WM_TIMER, 1, 0);
+        }
+    };
+    Pump(100);
+    const auto type = [&](int band, int row, const char* text) {
+        ClickAt(child, 223 + 120 * band, 326 + 21 * row);
+        TypeKeys(view, text);
+        view->lpVtbl->onKeyDown(view, 0, kKeyReturn, 0);
+        feed();
+    };
+    constexpr int kTimeRow = 0, kTapRow = 4, kPanRow = 7;
+    const auto wide_select = [&](int band) { ClickAt(child, 194 + 120 * band, 301); };
+    const auto wide_selected = [&](int band) { return PixelIs(PictureOf(child, false), 153 + 120 * band, 300, RGB(40, 85, 79)); };
+    const RECT wide_map = {20, 90, 800, 280};
+    const COLORREF wide_accent = RGB(106, 241, 207);
+    // tap 6 aside, tap 5 alone on its true point; then 6 a copy of 5
+    type(5, kPanRow, "l10");
+    wide_select(4);
+    double ax = 0, ay = 0;
+    const bool alone = DiscAt(PictureOf(child, false), wide_map, wide_accent, 6, ax, ay);
+    type(5, kTimeRow, "310");
+    type(5, kTapRow, "40.2");
+    type(5, kPanRow, "c");
+    wide_select(4);
+    const int px = static_cast<int>(ax + 0.5), py = static_cast<int>(ay + 0.5);
+    // at once nothing moves: the group opens only after the mouse has rested on it
+    hover(px, py);
+    SendMessageW(child, WM_TIMER, 1, 0);
+    double cx = 0, cy = 0;
+    const bool waits = DiscAt(PictureOf(child, false), wide_map, wide_accent, 6, cx, cy) && std::hypot(cx - ax, cy - ay) < 5;
+    settle();
+    double bx = 0, by = 0;
+    const bool opened = DiscAt(save("bloom_wide.png"), wide_map, wide_accent, 6, bx, by);
+    const double distance = std::hypot(bx - ax, by - ay);
+    const bool fanned = opened && std::fabs(distance - 32) < 5 && bx < ax - 10;
+    // a click on tap 6's circle - the mirror image of 5's about the point - picks it
+    const int sixth_x = static_cast<int>(2 * ax - bx + 0.5), sixth_y = static_cast<int>(by + 0.5);
+    hover(sixth_x, sixth_y);
+    ClickAt(child, sixth_x, sixth_y);
+    feed();
+    const bool picked = wide_selected(5);
+    double dx6 = 0, dy6 = 0;
+    const bool six_open = DiscAt(PictureOf(child, false), wide_map, wide_accent, 6, dx6, dy6) && std::hypot(dx6 - sixth_x, dy6 - sixth_y) < 5;
+    // the mouse gone: closed on the true point, 6 on top
+    hover(700, 270);
+    settle();
+    double ex = 0, ey = 0;
+    const bool closed = DiscAt(save("bloom_wide_closed.png"), wide_map, wide_accent, 6, ex, ey) && std::hypot(ex - ax, ey - ay) < 5;
+    Report(alone && waits && fanned && picked && six_open && closed,
+           "Map bloom Wide: waits %d, opens %.1f from the point (tap 5 left) %d, a click picks 6 %d where it shows %d, closes back on the point %d",
+           waits, distance, fanned, picked, six_open, closed);
+
+    // Modern: circles of 15, so 38 from the point
+    ClickAt(child, 1040, 30);
+    ClickAt(child, 1040, 141);
+    Pump(50);
+    ClickAt(child, 754 + 42 * 5 + 19, 133);           // tap key 6
+    Picture modern = PictureOf(child, false);
+    const std::uint8_t* key = modern.rgb.data() + (static_cast<std::size_t>(122) * modern.width + 754 + 42 * 5 + 6) * 3;
+    const COLORREF modern_accent = RGB(key[0], key[1], key[2]);
+    const RECT modern_map = {80, 130, 715, 470};
+    double mx = 0, my = 0, mx2 = 0, my2 = 0;
+    const bool m_found = DiscAt(modern, modern_map, modern_accent, 8, mx, my);
+    hover(static_cast<int>(mx + 0.5), static_cast<int>(my + 0.5));
+    settle();
+    const bool m_open = DiscAt(save("bloom_modern.png"), modern_map, modern_accent, 8, mx2, my2);
+    const double m_distance = std::hypot(mx2 - mx, my2 - my);
+    hover(600, 450);
+    settle();
+    double mx3 = 0, my3 = 0;
+    const bool m_closed = DiscAt(PictureOf(child, false), modern_map, modern_accent, 8, mx3, my3) && std::hypot(mx3 - mx, my3 - my) < 5;
+    Report(m_found && m_open && std::fabs(m_distance - 38) < 6 && mx2 > mx + 10 && m_closed,
+           "Map bloom Modern: tap 6 opens %.1f from the point, to the right %d; closes back %d", m_distance, mx2 > mx + 10, m_closed);
+
+    // Compact: circles of 9 and their rings (11), so 30 from the point
+    ClickAt(child, 1040, 30);
+    ClickAt(child, 1040, 93);
+    Pump(50);
+    ClickAt(child, 88 + 66 * 5 + 20, 285);            // band 6
+    const auto fill_of = [](int band, float level) {
+        const double share = 0.35 + 0.065 * level;
+        const auto part = [share](int from, int to) { return static_cast<int>(from + (to - from) * share + 0.5); };
+        const COLORREF hue = kBandHues[band];
+        return RGB(part(28, GetRValue(hue)), part(28, GetGValue(hue)), part(34, GetBValue(hue)));
+    };
+    std::vector<std::pair<int, ud::Patch>> edits;
+    EditedIn(plugin.State(), &edits);
+    float level_6 = ud::kPedalPatches.patch[PlaceOfName("611")].band[5].level;
+    for (const auto& edit : edits) {
+        if (edit.first == 611) level_6 = edit.second.band[5].level;
+    }
+    const RECT compact_map = {14, 60, 614, 262};
+    double kx = 0, ky = 0, kx2 = 0, ky2 = 0;
+    const bool k_found = DiscAt(PictureOf(child, false), compact_map, fill_of(5, level_6), 3, kx, ky);
+    hover(static_cast<int>(kx + 0.5), static_cast<int>(ky + 0.5));
+    settle();
+    const bool k_open = DiscAt(save("bloom_compact.png"), compact_map, fill_of(5, level_6), 3, kx2, ky2);
+    const double k_distance = std::hypot(kx2 - kx, ky2 - ky);
+    Report(k_found && k_open && std::fabs(k_distance - 30) < 6 && kx2 > kx + 8,
+           "Map bloom Compact: tap 6 opens %.1f from the point, to the right %d", k_distance, kx2 > kx + 8);
+    close();
+}
+
+/// Matrix (0.4.1): a tap that is on reads as on at a glance - its number filled teal -, one that is off as off - its
+/// number an outline, its column grey and hatched -; a filter that is off is a chip. 421: taps 5..8 off, LOW CUT of taps 3
+/// and 4 off.
+void CheckMatrixStates(Module& module, HostContext& host, const Paths& paths) {
+    Instance plugin;
+    if (!plugin.Make(module, host, nullptr) || !plugin.Recall(PlaceOfName("421")) || !plugin.Start(48000.0)) {
+        Report(false, "Matrix states: create processor");
+        return;
+    }
+    auto* controller = plugin.controller;
+    auto* view = controller->lpVtbl->createView(controller, "editor");
+    Frame frame;
+    frame.window = MakeHostWindow(1120, 700);
+    const auto close = [&]() {
+        if (view) {
+            view->lpVtbl->removed(view);
+            view->lpVtbl->setFrame(view, nullptr);
+            view->lpVtbl->release(view);
+        }
+        DestroyWindow(frame.window);
+        plugin.Stop();
+        plugin.Free();
+    };
+    if (!view || !frame.window) {
+        Report(false, "Matrix states: create window");
+        close();
+        return;
+    }
+    void* scale_face = nullptr;
+    if (view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &scale_face) == Steinberg_kResultOk) {
+        auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(scale_face);
+        dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
+        dpi->lpVtbl->release(dpi);
+    }
+    view->lpVtbl->setFrame(view, frame.AsFrame());
+    view->lpVtbl->attached(view, frame.window, "HWND");
+    HWND child = GetWindow(frame.window, GW_CHILD);
+    if (!child) {
+        Report(false, "Matrix states: window");
+        close();
+        return;
+    }
+    Pump(100);
+    ClickAt(child, 1040, 30);
+    ClickAt(child, 1040, 117);                       // third item: Matrix
+    Pump(50);
+    float in[512], left[512], right[512];
+    for (int i = 0; i < 512; ++i) in[i] = 0.0f;
+    for (int i = 0; i < 4; ++i) plugin.Play(in, in, left, right, 512);
+    SendMessageW(child, WM_TIMER, 1, 0);
+    const Picture picture = PictureOf(child, false);
+    png::WriteRgb(paths.folder + "\\matrix_off.png", picture.rgb.data(), picture.width, picture.height);
+    const auto count = [&](int x0, int y0, int x1, int y1, std::initializer_list<COLORREF> colours) {
+        int n = 0;
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                for (const COLORREF colour : colours) {
+                    if (PixelIs(picture, x, y, colour)) {
+                        ++n;
+                        break;
+                    }
+                }
+            }
+        }
+        return n;
+    };
+    // tap 2 on: its number filled teal; tap 6 off: its column grey and hatched, from the header down; tap 3's LOW CUT a chip
+    const int lit = count(363 - 50, 76, 363 + 20, 102, {RGB(0xd2, 0xea, 0xe2)});
+    const int greyed = count(819 - 50, 130, 819 + 50, 560, {RGB(0xee, 0xf0, 0xed), RGB(0xdd, 0xe2, 0xdf)});
+    const int greyed_on = count(705 - 50 - 228, 130, 705 + 50 - 228, 560, {RGB(0xee, 0xf0, 0xed), RGB(0xdd, 0xe2, 0xdf)});
+    const int chip = count(477 - 22, 272, 477 + 22, 291, {RGB(0xe6, 0xe9, 0xe7)});
+    const int no_chip = count(249 - 22, 272, 249 + 22, 291, {RGB(0xe6, 0xe9, 0xe7)});
+    Report(lit > 400 && greyed > 20000 && greyed_on == 0 && chip > 300 && no_chip == 0,
+           "Matrix states: an on tap's number filled (%d px), an off tap's column grey and hatched (%d px, none for an on tap), a filter off a chip (%d px, none for 0.1)",
+           lit, greyed, chip);
+    close();
+}
+
+/// Support (0.3.2): About shows the QR code of the support page, module for module, and a button; a click on either
+/// opens the page (here: writes it to MULTITAP_LINK_LOG) and leaves the card open. The factory names the page too.
+void CheckSupport(Module& module, HostContext& host, const Paths& paths) {
+    Steinberg_PFactoryInfo about = {};
+    module.factory->lpVtbl->getFactoryInfo(module.factory, &about);
+    const bool factory_url = std::strcmp(about.url, "https://boosty.to/a_nee/donate") == 0;
+    Instance plugin;
+    if (!plugin.Make(module, host, nullptr)) {
+        Report(false, "Support: create the plug-in");
+        return;
+    }
+    auto* controller = plugin.controller;
+    auto* view = controller->lpVtbl->createView(controller, "editor");
+    Frame frame;
+    frame.window = MakeHostWindow(1120, 700);
+    const auto close = [&]() {
+        if (view) {
+            view->lpVtbl->removed(view);
+            view->lpVtbl->setFrame(view, nullptr);
+            view->lpVtbl->release(view);
+        }
+        DestroyWindow(frame.window);
+        plugin.Free();
+    };
+    if (!view || !frame.window) {
+        Report(false, "Support: create window");
+        close();
+        return;
+    }
+    void* scale_face = nullptr;
+    if (view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &scale_face) == Steinberg_kResultOk) {
+        auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(scale_face);
+        dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
+        dpi->lpVtbl->release(dpi);
+    }
+    view->lpVtbl->setFrame(view, frame.AsFrame());
+    view->lpVtbl->attached(view, frame.window, "HWND");
+    HWND child = GetWindow(frame.window, GW_CHILD);
+    if (!child) {
+        Report(false, "Support: window");
+        close();
+        return;
+    }
+    Pump(100);
+    const std::string log = paths.folder + "\\links.txt";
+    DeleteFileA(log.c_str());
+    SetEnvironmentVariableA("MULTITAP_LINK_LOG", log.c_str());
+    ClickAt(child, 1040, 30);
+    ClickAt(child, 1040, 225);                       // View > About Atavachron..., the last item
+    const Picture card = PictureOf(child, false);
+    png::WriteRgb(paths.folder + "\\about_support.png", card.rgb.data(), card.width, card.height);
+    // The card is 540 x 412 in the middle: (290, 144); the code 90 square from (710, 162), 29 modules and 2 quiet each side.
+    int wrong = 0;
+    const double cell = 90.0 / 33.0;
+    for (int row = 0; row < 29; ++row) {
+        for (int col = 0; col < 29; ++col) {
+            const int x = static_cast<int>(710 + (col + 2.5) * cell), y = static_cast<int>(162 + (row + 2.5) * cell);
+            const std::uint8_t* p = card.rgb.data() + (static_cast<std::size_t>(y) * card.width + x) * 3;
+            const int sum = p[0] + p[1] + p[2];
+            const bool dark = (kSupportCodeRows[row] >> col & 1u) != 0;
+            wrong += dark ? (sum < 200 ? 0 : 1) : (sum > 600 ? 0 : 1);
+        }
+    }
+    ClickAt(child, 714, 529);                        // the button
+    const bool still_open = AboutShown(PictureOf(child, false));
+    ClickAt(child, 755, 207);                        // the code
+    const bool open_after_code = AboutShown(PictureOf(child, false));
+    const std::vector<unsigned char> written = FileBytes(log);
+    const std::string links(written.begin(), written.end());
+    ClickAt(child, 100, 100);                        // anywhere else closes the card
+    const bool closed = !AboutShown(PictureOf(child, false));
+    SetEnvironmentVariableA("MULTITAP_LINK_LOG", nullptr);
+    Report(factory_url && AboutShown(card) && wrong == 0 && links == "https://boosty.to/a_nee/donate\nhttps://boosty.to/a_nee/donate\n" && still_open
+               && open_after_code && closed,
+           "Support: the factory's URL %d; About's QR code drawn module for module (%d wrong); the button and the code open the page (\"%s\"), the card stays %d/%d; a click beside closes it %d",
+           factory_url, wrong, links.substr(0, links.find('\n')).c_str(), still_open, open_after_code, closed);
+    close();
+}
+
+/// The user's bank under the maker's name: %APPDATA%\Arcane Harmonics\Atavachron\user.bank. A bank and favourites found
+/// only where the pedal's editor kept them - %APPDATA%\MultiTap Delay - are copied over once and left there.
+void CheckBankMove(Module& module, HostContext& host, const Paths& paths) {
+    char kept_appdata[MAX_PATH] = {}, kept_bank[MAX_PATH] = {};
+    GetEnvironmentVariableA("APPDATA", kept_appdata, MAX_PATH);
+    GetEnvironmentVariableA("MULTITAP_USER_BANK", kept_bank, MAX_PATH);
+    const std::string appdata = paths.folder + "\\appdata";
+    const std::string old_folder = appdata + "\\MultiTap Delay", new_folder = appdata + "\\Arcane Harmonics\\Atavachron";
+    for (const std::string& file : {new_folder + "\\user.bank", new_folder + "\\user.bank.favorites", old_folder + "\\user.bank",
+                                    old_folder + "\\user.bank.favorites"}) {
+        DeleteFileA(file.c_str());
+    }
+    RemoveDirectoryA(new_folder.c_str());
+    RemoveDirectoryA((appdata + "\\Arcane Harmonics").c_str());
+    CreateDirectoryA(appdata.c_str(), nullptr);
+    CreateDirectoryA(old_folder.c_str(), nullptr);
+    // An old bank as 0.3.0 wrote it: U1 "Moved Echo" (patch 511), and a favourite.
+    std::vector<unsigned char> bank(16 + 90 * 500, 0);
+    const auto put = [&](std::size_t at, std::uint32_t number) {
+        for (int byte = 0; byte < 4; ++byte) bank[at + byte] = static_cast<unsigned char>(number >> (8 * byte));
+    };
+    std::memcpy(bank.data(), "UDUB", 4);
+    put(4, 2);
+    put(8, 90);
+    put(12, 500);
+    put(16, 1);
+    const std::string moved = "Moved Echo";
+    for (std::size_t sign = 0; sign < moved.size(); ++sign) bank[16 + 4 + 2 * sign] = static_cast<unsigned char>(moved[sign]);
+    const std::vector<unsigned char> patch = PatchBytes(ud::kPedalPatches.patch[PlaceOfName("511")]);
+    std::memcpy(bank.data() + 16 + 100, patch.data(), patch.size());
+    const float bpm = 120.0f;
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &bpm, 4);
+    put(16 + 472, bits);
+    std::vector<unsigned char> favourites = {'A', 'H', 'F', '1', 0, 0, 0, 0};
+    const std::uint32_t starred = 611;
+    for (int byte = 0; byte < 4; ++byte) favourites[4 + byte] = static_cast<unsigned char>(starred >> (8 * byte));
+    const auto write = [](const std::string& path, const std::vector<unsigned char>& bytes) {
+        FILE* file = std::fopen(path.c_str(), "wb");
+        if (file == nullptr) return false;
+        const bool whole = std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
+        std::fclose(file);
+        return whole;
+    };
+    const bool written = write(old_folder + "\\user.bank", bank) && write(old_folder + "\\user.bank.favorites", favourites);
+    SetEnvironmentVariableA("APPDATA", appdata.c_str());
+    SetEnvironmentVariableA("MULTITAP_USER_BANK", nullptr);
+    const auto first_user = [&]() {
+        Instance plugin;
+        std::string label;
+        if (plugin.Make(module, host, nullptr)) {
+            Steinberg_Vst_String128 text = {};
+            plugin.controller->lpVtbl->getParamStringByValue(plugin.controller, kPatchParameter, NormalizedOf(kFactoryPlaces), text);
+            label = Narrow(text);
+        }
+        plugin.Free();
+        return label;
+    };
+    const std::string seen = first_user();
+    const bool copied = FileBytes(new_folder + "\\user.bank") == bank && FileBytes(new_folder + "\\user.bank.favorites") == favourites;
+    const bool left = FileBytes(old_folder + "\\user.bank") == bank && FileBytes(old_folder + "\\user.bank.favorites") == favourites;
+    // Once only: a later change to the old bank does not come over again.
+    bank[16 + 4] = 'N';
+    write(old_folder + "\\user.bank", bank);
+    const std::string again = first_user();
+    SetEnvironmentVariableA("APPDATA", kept_appdata);
+    SetEnvironmentVariableA("MULTITAP_USER_BANK", kept_bank);
+    Report(written && seen == "U1 Moved Echo" && copied && left && again == "U1 Moved Echo",
+           "the user's bank under the maker's name: 0.3.0's bank and favourites copied once to \"Arcane Harmonics\\Atavachron\" (%d), left in \"MultiTap Delay\" (%d); U1 read from the new place: \"%s\", later \"%s\"",
+           copied, left, seen.c_str(), again.c_str());
+}
+
+/// Expression (0.3.1): the factory sheet's assignable controller as the twelfth parameter. The 25 patches marked
+/// "(AC: ...)" lose the mark from their names and move what it named; at 50 % - where a new plug-in has it - every patch
+/// plays to the bit as it is kept; a patch without a recipe moves nothing until the user tags macros for it in the
+/// Macros page; the project keeps where it stands and those tags.
+void CheckExpression(Module& module, HostContext& host, const Paths& paths) {
+    {
+        Instance plugin;
+        if (!plugin.Make(module, host, nullptr)) {
+            Report(false, "Expression: create the plug-in");
+            return;
+        }
+        auto* controller = plugin.controller;
+        Steinberg_Vst_ParameterInfo info = {};
+        const bool described = controller->lpVtbl->getParameterInfo(controller, kParameters - 1, &info) == Steinberg_kResultOk
+            && info.id == kExpressionParameter && Narrow(info.title) == "Expression" && Narrow(info.shortTitle) == "Expr"
+            && Narrow(info.units) == "%" && info.stepCount == 0 && info.defaultNormalizedValue == 0.5
+            && info.flags == Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate
+            && controller->lpVtbl->getParamNormalized(controller, kExpressionParameter) == 0.5;
+        const auto text_at = [&](int place, double value) {
+            controller->lpVtbl->setParamNormalized(controller, kPatchParameter, NormalizedOf(place));
+            Steinberg_Vst_String128 text = {};
+            controller->lpVtbl->getParamStringByValue(controller, kExpressionParameter, value, text);
+            return Narrow(text);
+        };
+        const auto value_of = [&](const char* text, double& value) {
+            std::vector<char16_t> wide = Wide(text);
+            return controller->lpVtbl->getParamValueByString(controller, kExpressionParameter, wide.data(), &value) == Steinberg_kResultOk;
+        };
+        double typed = -1.0, plain = -1.0, nothing = -1.0;
+        const std::string reverb = text_at(PlaceOfName("611"), 0.63), tape = text_at(PlaceOfName("511"), 0.25);
+        const std::string both = text_at(PlaceOfName("532"), 1.0), none = text_at(PlaceOfName("011"), 0.5);
+        const bool texts = reverb == "Reverb Time 63%" && tape == "Tape Speed 25%" && both == "Speed + Depth 100%" && none == "50%"
+            && value_of("Tape Speed 25%", typed) && typed == 0.25 && value_of("40", plain) && plain == 0.4
+            && !value_of("loud", nothing) && !value_of("150%", nothing);
+        int marked = 0, renamed = 0;
+        for (int place = 0; place < kFactoryPlaces; ++place) {
+            Steinberg_Vst_String128 text = {};
+            controller->lpVtbl->getParamStringByValue(controller, kPatchParameter, NormalizedOf(place), text);
+            const std::string title = Narrow(text);
+            marked += title.find("(AC") != std::string::npos ? 1 : 0;
+            const std::string original = ud::kFactoryPatchNames[ud::kPedalPatches.factory[place]].name;
+            renamed += original.find(" - (AC: ") != std::string::npos && title == LabelOf(place) ? 1 : 0;
+        }
+        Report(described && texts && marked == 0 && renamed == 25,
+               "Expression: the twelfth parameter, 0..1, 50%% for a new plug-in, can be automated; its text follows the patch (\"%s\", \"%s\", \"%s\", \"%s\") and is read back; %d names of 25 lose \"(AC: ...)\", %d keep it",
+               reverb.c_str(), tape.c_str(), both.c_str(), none.c_str(), renamed, marked);
+        plugin.Free();
+    }
+
+    // The sound: Expression arrives with the first block, as automation does.
+    const auto hear = [&](int place, double expression, const Stereo& input) {
+        Instance sound;
+        Stereo out;
+        if (sound.Make(module, host, nullptr) && sound.Recall(place) && sound.Start(48000.0)) {
+            std::vector<Event> events;
+            if (expression >= 0.0) {
+                Event moved{0, -1};
+                moved.expression = expression;
+                events.push_back(moved);
+            }
+            out = Through(sound, input, {512}, events);
+            sound.Stop();
+        }
+        sound.Free();
+        return out;
+    };
+    const Stereo music = TestSound(48000.0, 4.0);
+    // A click at 0.1 s: what follows it is the effect alone, the dry sound being one sample.
+    Stereo click;
+    click.Resize(static_cast<std::size_t>(3.0 * 48000.0));
+    click.left[4800] = click.right[4800] = 0.5f;
+    const Stereo reverb_kept = hear(PlaceOfName("611"), -1.0, music);
+    const Stereo reverb_middle = hear(PlaceOfName("611"), 0.5, music);
+    const Stereo reverb_long = hear(PlaceOfName("611"), 1.0, click);
+    const Stereo reverb_short = hear(PlaceOfName("611"), 0.0, click);
+    const Stereo reverb_click = hear(PlaceOfName("611"), 0.5, click);
+    const auto tail = [](const Stereo& sound) {         // from 1 s on: 0.9 s after the click
+        double energy = 0.0;
+        for (std::size_t n = 48000; n < sound.size(); ++n) {
+            energy += static_cast<double>(sound.left[n]) * sound.left[n] + static_cast<double>(sound.right[n]) * sound.right[n];
+        }
+        return energy;
+    };
+    const bool middle_kept = Compare(reverb_kept, reverb_middle).samples == 0 && reverb_kept.size() == music.size();
+    const double kept_tail = tail(reverb_click), long_tail = tail(reverb_long), short_tail = tail(reverb_short);
+    const bool reverb_time = AllNumbers(reverb_long) && long_tail > 1.5 * kept_tail && short_tail < 0.67 * kept_tail;
+    // Tape Speed: the tape faster, the echo sooner - by the recipe's 2^-0.75 at the pedal's toe.
+    const auto first_echo = [](const Stereo& sound) {
+        const std::size_t from = 4800 + 960;
+        double loudest = 0.0;
+        for (std::size_t n = from; n < sound.size(); ++n) {
+            loudest = std::fmax(loudest, std::fabs(static_cast<double>(sound.left[n])) + std::fabs(static_cast<double>(sound.right[n])));
+        }
+        for (std::size_t n = from; n < sound.size(); ++n) {
+            if (std::fabs(static_cast<double>(sound.left[n])) + std::fabs(static_cast<double>(sound.right[n])) > 0.3 * loudest) {
+                return static_cast<double>(n - 4800) / 48.0;
+            }
+        }
+        return 0.0;
+    };
+    const double tape_middle = first_echo(hear(PlaceOfName("511"), 0.5, click));
+    const double tape_fast = first_echo(hear(PlaceOfName("511"), 1.0, click));
+    const double tape_slow = first_echo(hear(PlaceOfName("511"), 0.0, click));
+    const bool tape_speed = tape_middle > 0.0 && std::fabs(tape_fast / tape_middle - std::exp2(-0.75)) < 0.06 && tape_slow > tape_middle * 1.2;
+    // A patch without a recipe: Expression moves nothing.
+    const Stereo chorus_middle = hear(PlaceOfName("011"), 0.5, music);
+    const Stereo chorus_toe = hear(PlaceOfName("011"), 1.0, music);
+    const bool chorus_untouched = Compare(chorus_middle, chorus_toe).samples == 0 && chorus_middle.size() == music.size();
+    Report(middle_kept && reverb_time && tape_speed && chorus_untouched,
+           "Expression in the sound: at 50%% 611 plays as kept (%d); Reverb Time's tail %.2f x at the toe, %.2f x at the heel; Tape Speed's first echo %.1f ms, %.1f ms at the toe (x%.3f), %.1f ms at the heel; 011 has no recipe and stays the same (%d)",
+           middle_kept, long_tail / kept_tail, short_tail / kept_tail, tape_middle, tape_fast, tape_fast / tape_middle, tape_slow, chorus_untouched);
+
+    // The project: where it stands and the user's macros, in an EX01 record at the end - none at 50% without macros.
+    {
+        Instance plugin;
+        if (!plugin.Make(module, host, nullptr) || !plugin.Recall(PlaceOfName("611")) || !plugin.Start(48000.0)) {
+            Report(false, "Expression: create processor");
+            return;
+        }
+        auto* controller = plugin.controller;
+        auto* view = controller->lpVtbl->createView(controller, "editor");
+        Frame frame;
+        frame.window = MakeHostWindow(1120, 700);
+        const auto close = [&]() {
+            if (view) {
+                view->lpVtbl->removed(view);
+                view->lpVtbl->setFrame(view, nullptr);
+                view->lpVtbl->release(view);
+            }
+            DestroyWindow(frame.window);
+            plugin.Stop();
+            plugin.Free();
+        };
+        if (!view || !frame.window) {
+            Report(false, "Expression: create window");
+            close();
+            return;
+        }
+        void* scale_face = nullptr;
+        if (view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &scale_face) == Steinberg_kResultOk) {
+            auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(scale_face);
+            dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
+            dpi->lpVtbl->release(dpi);
+        }
+        view->lpVtbl->setFrame(view, frame.AsFrame());
+        view->lpVtbl->attached(view, frame.window, "HWND");
+        HWND child = GetWindow(frame.window, GW_CHILD);
+        if (!child) {
+            Report(false, "Expression: window");
+            close();
+            return;
+        }
+        const auto save = [&](const char* name) {
+            const Picture pic = PictureOf(child, false);
+            png::WriteRgb(paths.folder + "\\" + name, pic.rgb.data(), pic.width, pic.height);
+            return pic;
+        };
+        const auto feed = [&]() {
+            float in[512], left[512], right[512];
+            for (int i = 0; i < 512; ++i) in[i] = 0.0f;
+            for (int i = 0; i < 4; ++i) plugin.Play(in, in, left, right, 512);
+            SendMessageW(child, WM_TIMER, 1, 0);
+        };
+        const auto expression = [&]() { return controller->lpVtbl->getParamNormalized(controller, kExpressionParameter); };
+        const auto ends_with_record = [&](const std::vector<unsigned char>& state) {
+            return state.size() >= 12 && std::memcmp(state.data() + state.size() - 12, "EX01", 4) == 0;
+        };
+        Pump(100);
+        const std::vector<unsigned char> plain_state = plugin.State();
+        // Expert Wide: the Macros page, its head the Expression strip (from x 458 to 878 at y 98..123), the EXP marks at
+        // the cards' top right.
+        ClickAt(child, 940, 31);
+        feed();
+        DragFrom(child, 750, 110, 790, 110);
+        feed();
+        const double dragged = expression();
+        const Picture reverb_page = save("expression_reverb.png");
+        DoubleClickAt(child, 750, 110);
+        feed();
+        const double reset = expression();
+        TurnWheelAt(child, 750, 110, 3);
+        feed();
+        const double turned = expression();
+        const std::vector<unsigned char> moved_state = plugin.State();
+        // 011 has no recipe: a click on the EXP mark of FEEDBACK's card (the fifth, at 576, 261) gives it to Expression.
+        plugin.Recall(PlaceOfName("011"));
+        feed();
+        ClickAt(child, 576, 261);
+        feed();
+        Steinberg_Vst_String128 text = {};
+        controller->lpVtbl->getParamStringByValue(controller, kExpressionParameter, 0.63, text);
+        const std::string tagged = Narrow(text);
+        save("expression_tagged.png");
+        const std::vector<unsigned char> tagged_state = plugin.State();
+        Instance other;
+        bool carried = false;
+        if (other.Make(module, host, nullptr) && other.RecallState(tagged_state)) {
+            Steinberg_Vst_String128 again = {};
+            other.controller->lpVtbl->getParamStringByValue(other.controller, kExpressionParameter, 0.63, again);
+            carried = Narrow(again) == "Feedback 63%";
+        }
+        other.Free();
+        ClickAt(child, 576, 261);                   // and back
+        feed();
+        controller->lpVtbl->getParamStringByValue(controller, kExpressionParameter, 0.63, text);
+        const std::string untagged = Narrow(text);
+        // Vintage shows the preset's pedal under its name.
+        plugin.Recall(PlaceOfName("611"));
+        ClickAt(child, 940, 31);                    // the panel closed
+        ClickAt(child, 1040, 30);
+        ClickAt(child, 1040, 165);
+        Pump(50);
+        feed();
+        save("expression_vintage.png");
+        const bool ui = std::fabs(dragged - 0.7) < 0.03 && reset == 0.5 && std::fabs(turned - 0.53) < 0.001 && tagged == "Feedback 63%"
+            && untagged == "63%" && carried && reverb_page.width == 1120;
+        const bool kept = !ends_with_record(plain_state) && ends_with_record(moved_state) && ends_with_record(tagged_state);
+        Report(ui && kept,
+               "Expression in the window: dragged to %.2f, double-click %.2f, three notches %.2f; 011 tagged FEEDBACK: \"%s\", carried to another plug-in %d, untagged \"%s\"; the project's record only when used %d",
+               dragged, reset, turned, tagged.c_str(), carried, untagged.c_str(), kept);
+        close();
+    }
+}
+
+void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool recall_only = false) {
+    Instance plugin;
+    if (!plugin.Make(module, host, nullptr) || !plugin.Recall(PlaceOfName("611")) || !plugin.Start(48000.0)) {
+        Report(false, "Compare: create processor");
+        return;
+    }
+    auto* controller = plugin.controller;
+    auto* view = controller->lpVtbl->createView(controller, "editor");
+    Frame frame;
+    frame.window = MakeHostWindow(1120, 700);
+    const auto close = [&]() {
+        if (view) {
+            view->lpVtbl->removed(view);
+            view->lpVtbl->setFrame(view, nullptr);
+            view->lpVtbl->release(view);
+        }
+        DestroyWindow(frame.window);
+        plugin.Stop();
+        plugin.Free();
+    };
+    if (!view || !frame.window) {
+        Report(false, "Compare: create window");
+        close();
+        return;
+    }
+    void* scale_face = nullptr;
+    if (view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &scale_face) == Steinberg_kResultOk) {
+        auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(scale_face);
+        dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
+        dpi->lpVtbl->release(dpi);
+    }
+    view->lpVtbl->setFrame(view, frame.AsFrame());
+    view->lpVtbl->attached(view, frame.window, "HWND");
+    HWND child = GetWindow(frame.window, GW_CHILD);
+    const auto sized = [&](int width, int height) {
+        Steinberg_ViewRect size = {};
+        RECT rect = {};
+        return GetClientRect(child, &rect) && rect.right == width && rect.bottom == height
+            && view->lpVtbl->getSize(view, &size) == Steinberg_kResultOk && size.right == width && size.bottom == height;
+    };
+    if (!child || !sized(1120, 700)) {
+        Report(false, "Compare: default view size 1120 x 700");
+        close();
+        return;
+    }
+    const auto save = [&](const char* name) {
+        const Picture pic = PictureOf(child, false);
+        png::WriteRgb(paths.folder + "\\" + name, pic.rgb.data(), pic.width, pic.height);
+        return pic;
+    };
+    Pump(100);
+    const auto initial = plugin.State();
+    const auto tap3 = [&]() {
+        std::vector<std::pair<int, ud::Patch>> edits;
+        EditedIn(plugin.State(), &edits);
+        for (const auto& edit : edits) {
+            if (edit.first == 611) return edit.second.band[2];
+        }
+        return ud::kPedalPatches.patch[PlaceOfName("611")].band[2];
+    };
+    const auto press = [&](int x) { ClickAt(child, x, 31); };
+    const auto lock = [&](int index) {
+        press(737);
+        ClickAt(child, 751, 69 + 24 * index);
+    };
+    const auto ctrl_z = [&](bool redo) {
+        return view->lpVtbl->onKeyDown(view, u'z', 0, redo ? 5 : 4) == Steinberg_kResultTrue;
+    };
+    const auto feed = [&]() {
+        float in[512], left[512], right[512];
+        for (int i = 0; i < 512; ++i) in[i] = 0.2f;
+        for (int i = 0; i < 32; ++i) plugin.Play(in, in, left, right, 512);
+        SendMessageW(child, WM_TIMER, 1, 0);
+        return std::fabs(left[511]) + std::fabs(right[511]);
+    };
+    // A manual load reads the stored patch; history and DAW state restore the actual sound.
+    const auto current_number = [&]() { return TakeNumber(plugin.State().data() + 8); };
+    const float original_feedback = tap3().feedback;
+    DragFrom(child, 444, 390, 444, 350);
+    feed();
+    const float changed_feedback = tap3().feedback;
+    const auto unsaved = plugin.State();
+    press(166);  // 54, Simple Flanger
+    feed();
+    const auto saved_while_away = plugin.State();
+    const bool away = current_number() == 533 && EditedIn(saved_while_away) == 0;
+    const bool immediate_undo = ctrl_z(false) && plugin.State() == unsaved;
+    const bool immediate_redo = ctrl_z(true) && plugin.State() == saved_while_away;
+    press(194);  // 55, Reverb 1, by ordinary navigation
+    feed();
+    const float on_return = tap3().feedback;
+    const bool returned = changed_feedback != original_feedback && on_return == original_feedback && plugin.State() == initial;
+    const bool back = ctrl_z(false) && plugin.State() == saved_while_away;
+    const bool back_again = ctrl_z(false) && plugin.State() == unsaved;
+    const bool undo_change = ctrl_z(false) && plugin.State() == initial && !ctrl_z(false);
+    const bool forward = ctrl_z(true) && plugin.State() == unsaved && ctrl_z(true) && plugin.State() == saved_while_away
+        && ctrl_z(true) && plugin.State() == initial && !ctrl_z(true);
+    Report(away && immediate_undo && immediate_redo && returned && back && back_again && undo_change && forward,
+           "Recall: 55 feedback %.2f to %.2f, 54 and back %.2f; direct undo/redo %d/%d, full traversal %d/%d/%d/%d",
+           original_feedback, changed_feedback, on_return, immediate_undo, immediate_redo, back, back_again, undo_change, forward);
+    const bool restore_current = plugin.RecallState(unsaved) && plugin.State() == unsaved && !ctrl_z(false);
+    feed();
+    press(310);
+    ClickAt(child, 640, 68);  // explicit Revert in the preset browser
+    view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0);
+    feed();
+    const bool revert_ok = plugin.State() == initial && ctrl_z(false) && plugin.State() == unsaved;
+    press(310);
+    ClickAt(child, 319, 162 + 8 * 27 + 12); // marked row: select 55 again
+    feed();
+    const bool same_row = plugin.State() == initial && ctrl_z(false) && plugin.State() == unsaved;
+    const bool restore_away = plugin.RecallState(saved_while_away) && current_number() == 533 && !ctrl_z(false);
+    feed();
+    press(194);
+    feed();
+    Report(restore_current && revert_ok && same_row && restore_away && plugin.State() == initial,
+           "Recall: project on edited 55 %d, Revert %d, explicit selection of 55 %d, project on 54 %d", restore_current, revert_ok, same_row, restore_away);
+
+    // Older projects could carry edited inactive presets. Do not discard them on project open;
+    // an explicit load of one, however, must read the factory value rather than that draft.
+    auto legacy = unsaved;
+    legacy[8] = static_cast<unsigned char>(533 & 255);
+    legacy[9] = static_cast<unsigned char>(533 >> 8);
+    const bool legacy_read = plugin.RecallState(legacy) && plugin.State() == legacy;
+    feed();
+    view->lpVtbl->onKeyDown(view, 0, kKeyDown, 0);
+    feed();
+    const bool legacy_load = plugin.State() == initial;
+    Report(legacy_read && legacy_load, "Recall: legacy project retains its data %d; selecting 55 with keyboard loads stored version %d", legacy_read, legacy_load);
+
+    plugin.RecallState(unsaved);
+    feed();
+    press(540);  // B begins as a copy of edited A
+    press(166);
+    feed();
+    const auto on_b = plugin.State();
+    const bool b_clean = current_number() == 533 && EditedIn(on_b) == 0;
+    const bool b_recalled = plugin.RecallState(on_b) && plugin.State() == on_b;
+    feed();
+    press(500);
+    feed();
+    const bool a_modified = current_number() == 611 && tap3().feedback == changed_feedback;
+    press(540);
+    feed();
+    const bool b_intact = plugin.State() == on_b;
+    press(194); // explicitly load 55 on side B, independently of edited side A
+    feed();
+    const bool b_factory = current_number() == 611 && tap3().feedback == original_feedback;
+    press(500);
+    feed();
+    const bool a_intact = current_number() == 611 && tap3().feedback == changed_feedback;
+    Report(b_clean && b_recalled && a_modified && b_intact && b_factory && a_intact,
+           "Recall: A/B across project load %d/%d, A edited %d, B unchanged %d, B stored 55 %d, A still edited %d",
+           b_clean, b_recalled, a_modified, b_intact, b_factory, a_intact);
+    if (recall_only) {
+        close();
+        return;
+    }
+    // The two full-width footers share four tracks. Test real pointer gestures through the editor.
+    const auto check_footer = [&](const char* layout) {
+        plugin.Recall(PlaceOfName("611"));
+        feed();
+        const auto patch = [&]() {
+            std::vector<std::pair<int, ud::Patch>> edits;
+            EditedIn(plugin.State(), &edits);
+            for (const auto& p : edits) {
+                if (p.first == 611) return p.second;
+            }
+            return ud::kPedalPatches.patch[PlaceOfName("611")];
+        };
+        const auto base = plugin.State();
+        DragFrom(child, 96, 674, 96, 615);
+        const bool up = patch().effect_level == 10 && ctrl_z(false) && plugin.State() == base;
+        DragFrom(child, 285, 674, 285, 733);
+        const bool down = patch().direct_level == 5 && ctrl_z(false) && plugin.State() == base;
+        DragFrom(child, 368, 674, 368, 615);
+        const bool up_pan = patch().direct_pan == 10 && ctrl_z(false) && plugin.State() == base;
+        DragFrom(child, 542, 674, 542, 733);
+        const bool down_db = patch().level_db == -13 && ctrl_z(false) && plugin.State() == base;
+        const bool vertical = up && down && up_pan && down_db;
+        DragFrom(child, 96, 674, 155, 698);
+        const bool right = patch().effect_level == 10 && ctrl_z(false) && plugin.State() == base && !ctrl_z(false);
+        DragFrom(child, 96, 674, 155, 674, MK_SHIFT);
+        const float fine = patch().effect_level;
+        DragFrom(child, 285, 674, 226, 674);
+        DragFrom(child, 368, 674, 309, 674);
+        DragFrom(child, 542, 674, 483, 674);
+        const auto mixed = patch();
+        const bool moved = fine == 7 && mixed.direct_level == 5 && mixed.direct_pan == -10 && mixed.level_db == -13;
+        ClickAt(child, 84, 674);
+        ClickAt(child, 368, 674);
+        ClickAt(child, 569, 674);
+        const auto clicked = patch();
+        const bool seek = clicked.effect_level == 5 && clicked.direct_pan == 0 && clicked.level_db == 6;
+        Report(vertical && right && moved && seek,
+               "Footer %s: vertical %d, right and one undo %d, Shift %.1f, direct %.1f, pan %.1f, dB %.1f, click %d",
+               layout, vertical, right, fine, mixed.direct_level, mixed.direct_pan, mixed.level_db, seek);
+    };
+    press(1040);
+    ClickAt(child, 1040, 141);
+    check_footer("Modern");
+    press(1040);
+    ClickAt(child, 1040, 117);
+    check_footer("Matrix");
+    press(1040);
+    ClickAt(child, 1040, 69);
+    plugin.Recall(PlaceOfName("611"));
+    feed();
+    const auto before = tap3();
+    DragFrom(child, 444, 390, 444, 350);
+    const auto edited = plugin.State();
+    const auto a = tap3();
+    const bool undo = ctrl_z(false) && plugin.State() == initial;
+    const bool redo = ctrl_z(true) && plugin.State() == edited;
+    press(635);
+    const bool one = plugin.State() == initial;
+    press(671);
+    Report(undo && redo && one && a.feedback > before.feedback && plugin.State() == edited,
+           "Compare: eight drag moves as one gesture, Ctrl+Z %d Ctrl+Shift+Z %d, toolbar %d", undo, redo, one);
+    press(540);                                    // first B is a copy of A
+    const bool clone = tap3().feedback == a.feedback;
+    DragFrom(child, 444, 390, 444, 320);
+    const auto b = tap3();
+    const auto saved_b = plugin.State();
+    press(500);
+    const bool back_a = tap3().feedback == a.feedback;
+    press(540);
+    const bool back_b = plugin.State() == saved_b;
+    press(583);                                    // overwrite A, undo the copy
+    press(635);
+    const bool copy_undo = plugin.State() == saved_b;
+    const bool restored = plugin.RecallState(saved_b) && plugin.State() == saved_b && !ctrl_z(false);
+    press(500);
+    const bool restored_a = tap3().feedback == a.feedback;
+    press(540);
+    Report(clone && b.feedback > a.feedback && back_a && back_b && copy_undo && restored && restored_a && tap3().feedback == b.feedback,
+           "Compare: clone %d, independent A/B %d %d, undo copy %d, project restores B %d A %d", clone, back_a, back_b, copy_undo, restored, restored_a);
+    auto broken = saved_b;
+    broken.pop_back();
+    Report(!plugin.RecallState(broken) && plugin.State() == saved_b,
+           "Compare: incomplete extension rejected without replacing the current sound");
+    RightClickAt(child, 584, 31);
+    ClickAt(child, 603, 141);                      // swap: follow the sound
+    const bool swap = tap3().feedback == b.feedback && PixelIs(PictureOf(child, false), 490, 30, RGB(106,241,207));
+    press(540);
+    const bool swapped_b = tap3().feedback == a.feedback;
+    press(166);                                    // Simple Flanger
+    const bool different = TakeNumber(plugin.State().data() + 8) == 533;
+    press(500);
+    const bool first = TakeNumber(plugin.State().data() + 8) == 611 && tap3().feedback == b.feedback;
+    press(540);
+    Report(swap && swapped_b && different && first && TakeNumber(plugin.State().data() + 8) == 533,
+           "Compare: swap %d %d and two different programs %d %d", swap, swapped_b, different, first);
+    plugin.Recall(PlaceOfName("611"));
+    feed();
+    const auto mix = [&]() { return PartOf(PictureOf(child, false), 16, 641, 377, 683); };
+    const auto reverb = mix();
+    lock(1);
+    press(166);
+    feed();
+    const auto kept = plugin.State();
+    const bool hold = mix().Same(reverb) && EditedIn(kept) == 0;
+    const bool loaded = plugin.RecallState(kept) && plugin.State() == kept;
+    feed();
+    const bool kept_mix = mix().Same(reverb);
+    lock(0);
+    feed();
+    const bool free_mix = !mix().Same(reverb) && EditedIn(plugin.State()) == 0;
+    Report(hold && loaded && kept_mix && free_mix, "Compare: Mix Lock across presets %d, recalled %d/%d, Off restores preset %d", hold, loaded, kept_mix, free_mix);
+    plugin.Recall(PlaceOfName("611"));
+    feed();
+    DragFrom(child, 135, 658, 135, 950);
+    // Clear old echoes before measuring the dry path in isolation.
+    plugin.Stop();
+    plugin.Start(48000.0);
+    const float dry = feed();
+    lock(2);
+    const float send = feed();
+    lock(0);
+    const float again = feed();
+    Report(dry > 0.01f && send < 0.00001f && std::fabs(dry - again) < 0.0001f,
+           "Compare: dry %.6f, Send %.6f, unlocked %.6f", dry, send, again);
+    plugin.Recall(PlaceOfName("611"));
+    feed();
+    for (int i = 0; i < 105; ++i) {
+        TurnWheelAt(child, 444, 390, i % 2 ? -1 : 1);
+    }
+    int steps = 0;
+    while (steps < 105 && ctrl_z(false)) {
+        ++steps;
+    }
+    const bool redo_available = ctrl_z(true);
+    TurnWheelAt(child, 444, 390, 1);
+    Report(steps == 100 && redo_available && !ctrl_z(true),
+           "Compare: bounded history (%d steps), new edit clears redo", steps);
+    plugin.Recall(PlaceOfName("611"));
+    feed();
+    controller->lpVtbl->setParamNormalized(controller, kLevelParameter, NormalizedOfLevel(35));
+    Changes gain;
+    gain.Level(35);
+    plugin.Play(nullptr, nullptr, nullptr, nullptr, 0, &gain);
+    const bool no_step = !ctrl_z(false);
+    press(540);
+    press(500);
+    Report(no_step && controller->lpVtbl->getParamNormalized(controller, kLevelParameter) == NormalizedOfLevel(35),
+           "Compare: host automation outside undo, global output shared by A/B");
+    plugin.Recall(PlaceOfName("611"));
+    feed();
+    press(540);
+    DragFrom(child, 444, 390, 444, 351);
+    lock(1);
+    DragFrom(child, 444, 390, 444, 310);
+    press(635);
+    feed();
+    SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+    save("compare.png");
+    press(738);
+    save("compare_lock.png");
+    press(738);
+    RightClickAt(child, 634, 31);
+    save("compare_history.png");
+    press(634);
+    const auto common = plugin.State();
+    for (int i = 0; i < 4; ++i) {
+        press(1040);
+        ClickAt(child, 1040, 93 + 24 * i);
+        if (i == 0) {
+            ClickAt(child, 260, 25);
+            save("compare_compact.png");
+            ClickAt(child, 260, 25);
+            DoubleClickAt(child, kViewButtonX, kTopMiddle);
+        } else if (i == 1) {
+            save("compare_matrix.png");
+        } else if (i == 2) {
+            save("compare_modern.png");
+        } else {
+            save("compare_vintage.png");
+        }
+    }
+    Report(common == plugin.State(), "Compare: switching layouts does not change A/B or locks");
+    plugin.Recall(PlaceOfName("011"));
+    feed();
+    press(1035);
+    save("view_menu_vintage.png");
+    ClickAt(child, 1035, 155);                     // Vintage menu starts below the pedal keys: Modern
+    SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+    ClickAt(child, 336, 30);
+    save("modern_legacy.png");
+
+    const auto keyboard = [&](int code) { view->lpVtbl->onKeyDown(view, 0, code, 0); };
+    const auto entry = [&](int x, int y) {
+        SendMessageW(child, WM_LBUTTONDOWN, MK_CONTROL | MK_LBUTTON, MAKELPARAM(x,y));
+        SendMessageW(child, WM_LBUTTONUP, MK_CONTROL, MAKELPARAM(x,y));
+    };
+    const auto untouched = plugin.State();
+    ClickAt(child, 665, 103); // Legacy
+    ClickAt(child, 405, 139); // Chorus
+    ClickAt(child, 324, 102);
+    TypeKeys(view, "Chor");
+    ClickAt(child, 800, 202);
+    ClickAt(child, 800, 256);
+    ClickAt(child, 800, 337);
+    save("browser.png");
+    ClickAt(child, 490, 101);
+    keyboard(kKeyEscape);
+    press(330);
+    save("favorites.png");
+    const bool stars_saved = plugin.State() == untouched && GetFileAttributesA((paths.bank + ".favorites").c_str()) != INVALID_FILE_ATTRIBUTES;
+    ClickAt(child, 350, 175);
+    feed();
+    const unsigned first_star = TakeNumber(plugin.State().data() + 8);
+    Report(stars_saved && first_star == 12, "Browser: filter and stars preserve sound, favorites persisted %d, first result %d (012)", stars_saved, first_star);
+    view->lpVtbl->onKeyDown(view, u'f', 0, 4);
+    TypeKeys(view, "zzzz");
+    keyboard(kKeyReturn);
+    const bool empty_safe = TakeNumber(plugin.State().data() + 8) == first_star;
+    ClickAt(child, 791, 103);
+    ClickAt(child, 300, 102);
+    TypeKeys(view, "reverb 1");
+    keyboard(kKeyReturn);
+    feed();
+    const int searched = TakeNumber(plugin.State().data() + 8);
+    Report(empty_safe && searched == 611, "Browser: empty search inert %d, text search found %d (611)", empty_safe, searched);
+    keyboard(kKeyEscape);
+    plugin.Recall(PlaceOfName("611"));
+    feed();
+    ClickAt(child, 858, 132);
+    const auto check_axes = [&](int x, int y, int value_x, int value_y, int travel, const char* layout) {
+        const auto start = plugin.State();
+        const float initial_fb = tap3().feedback;
+        const auto try_move = [&](int px, int py, int dx, int dy, WPARAM keys) {
+            DragFrom(child, px, py, px + dx, py + dy, keys);
+            const float delta = tap3().feedback - initial_fb;
+            const bool back = ctrl_z(false) && plugin.State() == start;
+            return back ? delta : -100.f;
+        };
+        const float right = try_move(x, y, travel, 0, 0);
+        const float up = try_move(value_x, value_y, 0, -travel, 0);
+        const float fine = try_move(x, y, travel, 0, MK_SHIFT);
+        const float diagonal = try_move(x, y, travel, -travel, 0);
+        SendMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+        const auto move = [&](int dx, int dy, WPARAM keys = 0) {
+            SendMessageW(child, WM_MOUSEMOVE, MK_LBUTTON | keys, MAKELPARAM(x + dx, y + dy));
+            return tap3().feedback - initial_fb;
+        };
+        const int half = travel / 2;
+        const float across = move(half, 0);
+        const float corner = move(half, -half); // right edge: only Y can change
+        const float retreat = move(0, -half);  // top edge: only X can change
+        const float origin = move(0, 0);
+        const float neutral = move(travel, travel); // opposing axes, exactly diagonal
+        const float dominant_x = move(2 * travel, travel + half);
+        const float dominant_y = move(2 * travel + half, 2 * travel + half);
+        const float up_first = move(2 * travel + half, 2 * travel);
+        const float then_right = move(3 * travel, 2 * travel);
+        const float fine_up = move(3 * travel, travel, MK_SHIFT);
+        SendMessageW(child, WM_LBUTTONUP, 0, MAKELPARAM(x + 3 * travel, y + travel));
+        const bool single = ctrl_z(false) && plugin.State() == start;
+        const auto near_value = [](float value, float expected) { return std::fabs(value - expected) < 0.001f; };
+        const bool bends = near_value(across, 1) && near_value(corner, 2) && near_value(retreat, 1) && near_value(origin, 0)
+            && near_value(up_first, 1) && near_value(then_right, 2);
+        const bool angles = near_value(diagonal, 2) && near_value(neutral, 0) && near_value(dominant_x, 2) && near_value(dominant_y, 0);
+        Report(near_value(right, 2) && up == right && near_value(fine, 0.4f) && near_value(fine_up, 2.4f) && bends && angles && single,
+               "Travel %s: horizontal %.2f vertical %.2f, turns %d, diagonals %d, Shift %.2f / %.2f, undo %d",
+               layout, right, up, bends, angles, fine, fine_up, single);
+    };
+    const auto check_headers = [&](int first, int pitch, int y, const char* layout) {
+        const auto before = plugin.State();
+        int unchanged = 0;
+        for (int i = 0; i < 8; ++i) {
+            ClickAt(child, first + pitch * i, y);
+            if (plugin.State() == before) ++unchanged;
+        }
+        const auto row = [&]() { return PartOf(PictureOf(child, false), first - 21, y - 10, first + 21, y + 10); };
+        const auto unselected = row();
+        ClickAt(child, first, y);
+        const bool selected = !row().Same(unselected);
+        const int third = first + pitch * 2;
+        ClickAt(child, third, y);
+        const bool on = tap3().on && plugin.State() == before;
+        DoubleClickAt(child, third, y);
+        const auto muted = plugin.State();
+        const bool off = !tap3().on && muted != before;
+        ClickAt(child, first, y);
+        ClickAt(child, third, y);
+        const bool still_off = !tap3().on && muted == plugin.State();
+        const bool undo = ctrl_z(false) && tap3().on && plugin.State() == before;
+        Report(unchanged == 8 && selected && on && off && still_off && undo,
+               "Headers %s: unchanged %d/8, selection %d, on %d, double-click off %d, remains off %d, undo %d",
+               layout, unchanged, selected, on, off, still_off, undo);
+    };
+    check_axes(810, 279, 1065, 255, 62, "Modern");
+    ClickAt(child, 810, 195);
+    TypeKeys(view, "123,45");
+    save("numeric.png");
+    keyboard(kKeyReturn);
+    feed();
+    const float ms = tap3().time_ms;
+    const bool once_back = ctrl_z(false) && std::fabs(tap3().time_ms - 151.f) < 0.001f;
+    Report(std::fabs(ms - 123.45f) < 0.001f && once_back, "Numeric: entered %.4f ms, single undo %d", ms, once_back);
+    const auto before_input = plugin.State();
+    entry(840, 384);
+    TypeKeys(view, "L3.5");
+    keyboard(kKeyEscape);
+    const bool cancelled = plugin.State() == before_input;
+    press(1040);
+    ClickAt(child, 1040, 195); // tips off: validation is still required
+    ClickAt(child, 1063, 254);
+    TypeKeys(view, "11");
+    keyboard(kKeyReturn);
+    save("invalid.png");
+    ClickAt(child, 1063, 310); // invalid input must keep focus on feedback
+    const bool rejected = plugin.State() == before_input;
+    TypeKeys(view, "2.75");
+    keyboard(kKeyReturn);
+    feed();
+    const float typed_fb = tap3().feedback;
+    press(1040);
+    ClickAt(child, 1040, 195);
+    Report(cancelled && rejected && std::fabs(typed_fb - 2.75f) < 0.001f, "Numeric: Esc %d, invalid input rejected %d, feedback %.4f", cancelled, rejected, typed_fb);
+    entry(810, 195);
+    TypeKeys(view, "1/8T");
+    keyboard(kKeyReturn);
+    feed();
+    const float triplet = tap3().time_ms;
+    entry(810, 195);
+    TypeKeys(view, "321.25");
+    keyboard(kKeyReturn);
+    feed();
+    const float absolute = tap3().time_ms;
+    const bool restored_note = ctrl_z(false) && std::fabs(tap3().time_ms - triplet) < 0.001f;
+    Report(std::fabs(triplet - 166.6667f) < 0.01f && std::fabs(absolute - 321.25f) < 0.001f && restored_note,
+           "Numeric: beat %.4f ms, absolute %.4f ms, undo %d", triplet, absolute, restored_note);
+
+    const auto exact = [&](int x, int y, const char* text) {
+        entry(x, y);
+        TypeKeys(view, text);
+        keyboard(kKeyReturn);
+        feed();
+    };
+    exact(840, 384, "L3,5");
+    const bool left_pan = std::fabs(tap3().pan + 3.5f) < 0.001f;
+    exact(840, 384, "C");
+    const bool centered_pan = tap3().pan == 0;
+    RightClickAt(child, 840, 30);
+    for (const char c : std::string("-3.5 dB")) SendMessageW(child, WM_CHAR, c, 0);
+    SendMessageW(child, WM_KEYDOWN, VK_RETURN, 0);
+    const auto output = [&]() { return controller->lpVtbl->getParamNormalized(controller, kLevelParameter); };
+    const bool db_ok = output() == NormalizedOfLevel(33);
+    exact(840, 30, "-2.2");
+    const bool step_ok = output() == NormalizedOfLevel(33);
+    keyboard(kKeyEscape);
+    Report(left_pan && centered_pan && db_ok && step_ok,
+           "Numeric: pan left/center %d/%d, Win32 dB %d, fractional step rejected %d", left_pan, centered_pan, db_ok, step_ok);
+    press(940);
+    const auto pre_macro = plugin.State();
+    ClickAt(child, 935, 110); // fill free lanes
+    const auto centered = plugin.State();
+    const auto lane_value = [&](int i) { return controller->lpVtbl->getParamNormalized(controller, kFirstControlParameter + i); };
+    bool neutral = true;
+    for (int i = 0; i < 8; ++i) neutral &= lane_value(i) == 0.5;
+    feed();
+    exact(533, 224, "17.5%");
+    const auto macro_sound = plugin.State();
+    const bool typed_macro = std::fabs(lane_value(0) - 0.175) < .0001;
+    save("macros.png");
+    const Stereo macro_input = TestSound(48000.0, 3.0);
+    const auto hear = [&](const std::vector<unsigned char>& state) {
+        Instance sound;
+        Stereo out;
+        if (!sound.Make(module, host, nullptr)) return out;
+        if (sound.RecallState(state) && sound.Start(48000.0)) {
+            out = Through(sound, macro_input, {512}, {});
+            sound.Stop();
+        }
+        sound.Free();
+        return out;
+    };
+    const auto unmapped_sound = hear(pre_macro);
+    const auto neutral_sound = hear(centered);
+    const auto active_sound = hear(macro_sound);
+    const auto same_audio = Compare(unmapped_sound, neutral_sound);
+    const auto changed_audio = Compare(unmapped_sound, active_sound);
+    Report(unmapped_sound.size() == macro_input.size() && active_sound.size() == macro_input.size() &&
+           AllNumbers(active_sound) && same_audio.samples == 0 && changed_audio.largest > 0.00001,
+           "Macros audio: neutral %zu different samples; active %zu, peak delta %.5f", same_audio.samples,
+           changed_audio.samples, changed_audio.largest);
+    ClickAt(child, 1040, 110);
+    feed();
+    const bool reset_macro = plugin.State() == centered;
+    const bool undo_macro = ctrl_z(false) && plugin.State() == macro_sound;
+    const bool recall_macro = plugin.RecallState(macro_sound) && plugin.State() == macro_sound;
+    Report(neutral && typed_macro && reset_macro && undo_macro && recall_macro,
+           "Macros: neutral %d typed %d centered %d undo %d recall %d", neutral, typed_macro, reset_macro, undo_macro, recall_macro);
+    plugin.RecallState(pre_macro);
+    feed();
+    const auto current_design = [&]() {
+        std::vector<std::pair<int, ud::Patch>> edits;
+        EditedIn(plugin.State(), &edits);
+        for (const auto& edit : edits) {
+            if (edit.first == 611) return edit.second;
+        }
+        return ud::kPedalPatches.patch[PlaceOfName("611")];
+    };
+    ClickAt(child, 600, 71);
+    const auto pre_design = plugin.State();
+    int valid_patterns = 0;
+    for (int kind = 0; kind < 6; ++kind) {
+        ClickAt(child, 510 + 128 * (kind % 3), 115 + 35 * (kind / 3));
+        if (kind == 2) save("patterns.png");
+        bool valid = plugin.State() == pre_design;
+        ClickAt(child, 1030, 367);
+        valid &= std::isfinite(feed());
+        const auto patch = current_design();
+        for (int i = 0; i < 8; ++i) {
+            const auto& b = patch.band[i];
+            valid &= b.on && b.input_on && !b.connect && b.group_first == i + 1 && b.group_last == i + 1 && b.tap == 100.f;
+            valid &= b.feedback <= 4.f && b.time_ms <= 697.f && b.time_ms > (i ? patch.band[i - 1].time_ms : 0.f);
+        }
+        if (kind == 0) valid &= patch.band[0].pan == -10 && patch.band[1].pan == 10;
+        if (kind == 1 || kind == 5) valid &= patch.band[0].pan == (kind == 1 ? -10 : 10);
+        if (kind == 3) valid &= std::fabs(patch.band[3].time_ms / patch.band[4].time_ms - 0.618034f) < .0001f;
+        if (kind == 4) valid &= patch.band[7].time_ms - patch.band[0].time_ms < 50;
+        const auto applied = plugin.State();
+        valid &= ctrl_z(false) && plugin.State() == pre_design && ctrl_z(true) && plugin.State() == applied;
+        valid &= ctrl_z(false) && plugin.State() == pre_design;
+        if (valid) ++valid_patterns;
+    }
+    Report(valid_patterns == 6, "Patterns: %d/6 preview, eight voices, bounds, audio, undo & redo", valid_patterns);
+    ClickAt(child, 500, 71);
+    ClickAt(child, 700, 71);
+    const auto before_variation = plugin.State();
+    const auto original_patch = current_design();
+    ClickAt(child, 858, 112); // lock all
+    ClickAt(child, 1042, 112);
+    const bool all_held = plugin.State() == before_variation;
+    ClickAt(child, 937, 112); // unlock
+    ClickAt(child, 492, 165); // all times
+    ClickAt(child, 590, 140); // all of tap 1
+    ClickAt(child, 726, 230); // pan of tap 3
+    ClickAt(child, 1042, 112);
+    const bool played = std::isfinite(feed());
+    save("randomize.png");
+    const auto varied = current_design();
+    bool safe = played && varied.band[2].pan == original_patch.band[2].pan && varied.effect_level == original_patch.effect_level;
+    safe &= varied.band[0].level == original_patch.band[0].level && varied.band[0].feedback == original_patch.band[0].feedback;
+    for (int i = 0; i < 8; ++i) {
+        const auto& b = varied.band[i];
+        safe &= b.time_ms == original_patch.band[i].time_ms && b.connect == original_patch.band[i].connect;
+        safe &= b.feedback >= 0 && b.feedback <= 8 && b.depth >= 0 && b.depth <= 10 && std::fabs(b.pan) <= 10;
+    }
+    const auto variant = plugin.State();
+    const bool history = variant != before_variation && ctrl_z(false) && plugin.State() == before_variation && ctrl_z(true)
+        && plugin.State() == variant && ctrl_z(false) && plugin.State() == before_variation;
+    Report(all_held && safe && history, "Randomize: all locked %d, row, tap and cell protection + audio %d, undo/redo %d", all_held, safe, history);
+    ClickAt(child, 937, 112);
+    ClickAt(child, 500, 71);
+    // Pin the edited program and a new, parallel Ping Pong layout.
+    const auto before_morph = plugin.State();
+    const auto a_patch = current_design();
+    ClickAt(child, 798, 72);
+    ClickAt(child, 528, 118);
+    ClickAt(child, 600, 71);
+    ClickAt(child, 510, 115);
+    ClickAt(child, 1030, 367);
+    feed();
+    const auto b_patch = current_design();
+    ClickAt(child, 798, 72);
+    ClickAt(child, 1034, 118);
+    const auto both_pins = plugin.State();
+    DragFrom(child, 1030, 197, 778, 197);
+    const bool finite_blend = std::isfinite(feed());
+    const auto half = current_design();
+    const bool mid = std::fabs(half.band[2].pan - .5f * (a_patch.band[2].pan + b_patch.band[2].pan)) < .0001f;
+    const bool route = a_patch.band[2].connect != b_patch.band[2].connect && half.band[2].connect == b_patch.band[2].connect;
+    save("morph.png");
+    const auto middle = plugin.State();
+    const bool one_step = ctrl_z(false) && plugin.State() == both_pins && ctrl_z(true) && plugin.State() == middle;
+    const bool round_trip = plugin.RecallState(middle) && plugin.State() == middle;
+    feed();
+    ClickAt(child, 653, 272); // At end
+    ClickAt(child, 950, 197);
+    const bool held_a = current_design().band[2].connect == a_patch.band[2].connect;
+    ClickAt(child, 1075, 197);
+    DragFrom(child, 1075, 197, 1090, 197);
+    const auto at_b = current_design();
+    const bool endpoint = at_b.band[2].pan == b_patch.band[2].pan && at_b.band[2].connect == b_patch.band[2].connect;
+    ClickAt(child, 890, 272); // 0.5 s
+    const auto at_start = plugin.State();
+    ClickAt(child, 670, 325); // To A
+    Pump(670);
+    const bool sweep_audio = std::isfinite(feed());
+    const auto at_a = current_design();
+    const bool swept = at_a.band[2].pan == a_patch.band[2].pan && at_a.band[2].connect == a_patch.band[2].connect;
+    const bool timer_undo = ctrl_z(false) && plugin.State() == at_start;
+    Report(finite_blend && mid && route && one_step && round_trip && held_a && endpoint && swept && sweep_audio && timer_undo,
+           "Morph: mid %d switch %d undo %d recall %d hold %d B %d sweep A %d undo %d audio %d",
+           mid, route, one_step, round_trip, held_a, endpoint, swept, timer_undo, finite_blend && sweep_audio);
+    auto damaged_pins = middle;
+    damaged_pins.pop_back();
+    const auto before_bad = plugin.State();
+    const bool intact = !plugin.RecallState(damaged_pins) && plugin.State() == before_bad;
+    plugin.RecallState(on_b);
+    feed();
+    ClickAt(child, 750, 116); // Use A/B, with 611 on A and 533 on B
+    const auto linked = plugin.State();
+    ClickAt(child, 480, 197);
+    feed();
+    std::vector<std::pair<int, ud::Patch>> imported;
+    EditedIn(plugin.State(), &imported);
+    bool same_a = false;
+    for (const auto& edit : imported) {
+        if (edit.first == 533) same_a = edit.second.band[2].feedback == changed_feedback;
+    }
+    const bool independent = current_number() == 533 && ctrl_z(false) && plugin.State() == linked;
+    Report(intact && same_a && independent && linked != on_b, "Morph: A/B pins %d, edited draft only %d, truncated state rejected %d",
+           same_a, independent, intact);
+    plugin.RecallState(before_morph);
+    feed();
+    // Open the new drawer via the preset list; check the same path as a player.
+    press(940);
+    press(335);
+    save("afterhours-browser.png");
+    ClickAt(child, 420, 104);
+    const auto before_show = plugin.State();
+    int cards = 0;
+    for (int index = 0; index < 12; ++index) {
+        const int x = 554 + 212 * (index % 3), y = 155 + 51 * (index / 3);
+        ClickAt(child, x, y);
+        feed();
+        const auto selected = plugin.State();
+        const int tag = static_cast<int>(selected.size()) - 8;
+        bool ok = tag >= 0 && std::memcmp(selected.data() + tag, "SC01", 4) == 0 && selected[tag + 4] == index + 1
+            && selected[tag + 6] == index + 1 && selected[tag + 7] == index + 1;
+        if (!ok) break;
+        for (int lane = 0; lane < 8; ++lane) ok &= lane_value(lane) == .5;
+        if (index == 2) save("afterhours.png");
+        ok &= current_number() == 611 && ctrl_z(false) && plugin.State() == before_show;
+        ok &= ctrl_z(true) && plugin.State() == selected;
+        ok &= plugin.RecallState(selected) && plugin.State() == selected;
+        feed();
+        const auto clean = hear(selected);
+        ClickAt(child, 1038, 111); // Open Morph
+        DragFrom(child, 480, 197, 1090, 197);
+        feed();
+        const auto transformed = plugin.State();
+        const auto wide_audio = hear(transformed);
+        const auto diff = Compare(clean, wide_audio);
+        const auto peak = std::fmax(Peak(clean), Peak(wide_audio));
+        ok &= AllNumbers(clean) && AllNumbers(wide_audio) && diff.largest > .0001 && peak > .0001;
+        ok &= plugin.RecallState(transformed) && plugin.State() == transformed;
+        if (index == 2) save("afterhours-morph.png");
+        // Optional musical DI supplied to this test host, never read by the plug-in.
+        const auto suffix = std::to_string(index + 1) + ".wav";
+        const auto input = paths.folder + "\\..\\..\\dry-" + suffix;
+        if (GetFileAttributesA(input.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            wav::Sound dry, take;
+            std::string error;
+            const bool loaded = wav::Read(input, dry, error) && dry.sample_rate == 48000 && dry.right.size() == dry.left.size();
+            ok &= loaded;
+            if (loaded) {
+                plugin.Stop();
+                ok &= plugin.RecallState(selected) && plugin.Start(48000);
+                take.left.resize(dry.left.size());
+                take.right.resize(dry.left.size());
+                double high = 0;
+                const int stride = 480;
+                SendMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(480, 197));
+                for (int at = 0; at < static_cast<int>(dry.left.size()); at += stride) {
+                    const int count = static_cast<int>(dry.left.size()) - at < stride ? static_cast<int>(dry.left.size()) - at : stride;
+                    const double t = static_cast<double>(at) / dry.left.size();
+                    const double u = std::fmin(1., std::fmax(0., (t - .25) / .43));
+                    const int axis = 480 + static_cast<int>(596 * u * u * (3 - 2 * u) + .5);
+                    SendMessageW(child, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(axis, 197));
+                    ok &= plugin.Play(dry.left.data() + at, dry.right.data() + at, take.left.data() + at, take.right.data() + at, count) == Steinberg_kResultOk;
+                    for (int j = at; j < at + count; ++j) {
+                        ok &= std::isfinite(take.left[j]) && std::isfinite(take.right[j]);
+                        high = std::fmax(high, std::fmax(std::fabs(take.left[j]), std::fabs(take.right[j])));
+                    }
+                }
+                SendMessageW(child, WM_LBUTTONUP, 0, MAKELPARAM(1076, 197));
+                ok &= high > .0001 && high < 1 && wav::Write(paths.folder + "\\scene-" + suffix, take);
+            }
+        }
+        Report(ok, "Afterhours D%02d: A/B peak %.4f, change %.4f, endpoints and history %d", index + 1, peak, diff.largest, ok);
+        if (ok) ++cards;
+        ClickAt(child, 903, 73);
+        plugin.RecallState(before_show);
+        feed();
+    }
+    Report(cards == 12 && plugin.State() == before_show, "Afterhours: %d/12 demos, 24 endpoints, program numbering intact", cards);
+    plugin.RecallState(before_morph);
+    feed();
+    ClickAt(child, 500, 71);
+    ClickAt(child, 1030, 71); // original routing panel
+    exact(1060, 93, "37.5%");
+    const double c1 = controller->lpVtbl->getParamNormalized(controller, kFirstControlParameter);
+    Report(std::fabs(c1 - 0.375) < 0.0001, "Numeric: free control 1 at %.4f", c1);
+    press(940);
+    exact(631, 646, "100 bpm");
+    exact(810, 195, "1/8D");
+    const float dotted = tap3().time_ms;
+    Report(std::fabs(dotted - 450.f) < 0.001f, "Numeric: dotted eighth at 100 bpm, %.4f ms", dotted);
+    press(1040);
+    ClickAt(child, 1040, 69);
+    check_headers(193, 120, 301, "Expert Wide");
+    check_axes(405, 389, 463, 390, 40, "Expert Wide");
+    SendMessageW(child, WM_MOUSEMOVE, 0, MAKELPARAM(405, 389));
+    Sleep(400);
+    SendMessageW(child, WM_TIMER, 1, 0);
+    save("inline_track_tip.png");
+    SendMessageW(child, WM_MOUSEMOVE, 0, MAKELPARAM(463, 389));
+    Sleep(400);
+    SendMessageW(child, WM_TIMER, 1, 0);
+    save("inline_number_tip.png");
+    SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+    const auto before_inline = plugin.State();
+    ClickAt(child, 414, 389);
+    const bool sought = tap3().feedback == 5.f && ctrl_z(false) && plugin.State() == before_inline;
+    ClickAt(child, 463, 390);
+    save("inline_selected.png");
+    TypeKeys(view, "3.11");
+    save("inline_wide.png");
+    view->lpVtbl->onKeyDown(view, 0, 2, 0); // Tab to the next tap in the same row
+    feed();
+    const float wide_fb = tap3().feedback;
+    TypeKeys(view, "4.77");
+    view->lpVtbl->onKeyDown(view, 0, 2, 1); // Shift+Tab back
+    TypeKeys(view, "3.05");
+    ClickAt(child, 461, 495); // outside accepts the first entry and selects the other one
+    keyboard(kKeyEscape);
+    feed();
+    std::vector<std::pair<int, ud::Patch>> by_tab;
+    EditedIn(plugin.State(), &by_tab);
+    bool next_tap = false;
+    for (const auto& change : by_tab) {
+        if (change.first == 611) next_tap = std::fabs(change.second.band[3].feedback - 4.77f) < 0.001f;
+    }
+    const bool previous_tap = std::fabs(tap3().feedback - 3.05f) < 0.001f;
+    DoubleClickAt(child, 463, 390);
+    feed();
+    const bool reset = tap3().feedback == ud::kPedalPatches.patch[PlaceOfName("611")].band[2].feedback;
+    Report(sought && next_tap && previous_tap && reset, "Inline: seek %d, Tab %d, reverse and outside %d, double-click %d",
+           sought, next_tap, previous_tap, reset);
+    press(1040);
+    ClickAt(child, 1040, 93);
+    check_headers(110, 66, 285, "Expert Compact");
+    check_axes(CellX(2), CellY(kFeedbackRow), CellX(2), CellY(kFeedbackRow), 40, "Expert Compact");
+    ClickAt(child, CellX(2), CellY(kFeedbackRow));
+    TypeKeys(view, "3.22");
+    keyboard(kKeyReturn);
+    feed();
+    const float compact_fb = tap3().feedback;
+    DoubleClickAt(child, kViewButtonX, kTopMiddle);
+    press(1040);
+    ClickAt(child, 1040, 117);
+    check_headers(237, 114, 88, "Matrix");
+    check_axes(443, 245, 500, 245, 40, "Matrix");
+    DragFrom(child, 500, 245, 510, 245, MK_SHIFT);
+    const float precise = tap3().feedback;
+    const bool back_to_typed = ctrl_z(false) && std::fabs(tap3().feedback - 3.22f) < 0.0001f;
+    Report(std::fabs(precise - 3.32f) < 0.0001f && back_to_typed,
+           "Inline: typed 3.22, fine drag to %.4f, exact undo %d", precise, back_to_typed);
+    ClickAt(child, 500, 245);
+    TypeKeys(view, "3.33");
+    save("inline_matrix.png");
+    keyboard(kKeyReturn);
+    feed();
+    const float matrix_fb = tap3().feedback;
+    press(1040);
+    ClickAt(child, 1040, 165);
+    ClickAt(child, 348, 253);
+    check_axes(293, 409, 293, 476, 40, "Vintage");
+    ClickAt(child, 293, 476);
+    TypeKeys(view, "3.44");
+    keyboard(kKeyReturn);
+    feed();
+    const float pedal_fb = tap3().feedback;
+    Report(std::fabs(wide_fb - 3.11f) < 0.001f && std::fabs(compact_fb - 3.22f) < 0.001f &&
+           std::fabs(matrix_fb - 3.33f) < 0.001f && std::fabs(pedal_fb - 3.44f) < 0.001f,
+           "Numeric: same parameter in Wide %.3f, Compact %.3f, Matrix %.3f, Vintage %.3f", wide_fb, compact_fb, matrix_fb, pedal_fb);
+    view->lpVtbl->onKeyDown(view, u'f', 0, 4);
+    TypeKeys(view, "55");
+    save("browser_vintage.png");
+    keyboard(kKeyEscape);
+
+
+    close();
+}
+
+void CheckVintage(Module& module, HostContext& host, const Paths& paths) {
+    Handler handler;
+    Instance plugin;
+    if (!plugin.Make(module, host, &handler) || !plugin.Recall(PlaceOfName("611")) || !plugin.Start(48000.0)) {
+        Report(false, "Vintage: create processor");
+        return;
+    }
+    auto* controller = plugin.controller;
+    auto* view = controller->lpVtbl->createView(controller, "editor");
+    Frame frame;
+    frame.window = MakeHostWindow(1120, 700);
+    const auto close = [&]() {
+        if (view) {
+            view->lpVtbl->removed(view);
+            view->lpVtbl->setFrame(view, nullptr);
+            view->lpVtbl->release(view);
+        }
+        DestroyWindow(frame.window);
+        plugin.Stop();
+        plugin.Free();
+    };
+    if (!view || !frame.window) {
+        Report(false, "Vintage: create window");
+        close();
+        return;
+    }
+    void* scale_face = nullptr;
+    if (view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &scale_face) == Steinberg_kResultOk) {
+        auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(scale_face);
+        dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
+        dpi->lpVtbl->release(dpi);
+    }
+    view->lpVtbl->setFrame(view, frame.AsFrame());
+    view->lpVtbl->attached(view, frame.window, "HWND");
+    HWND child = GetWindow(frame.window, GW_CHILD);
+    const auto sized = [&](int width, int height) {
+        Steinberg_ViewRect size = {};
+        RECT rect = {};
+        return GetClientRect(child, &rect) && rect.right == width && rect.bottom == height
+            && view->lpVtbl->getSize(view, &size) == Steinberg_kResultOk && size.right == width && size.bottom == height;
+    };
+    if (!child || !sized(1120, 700)) {
+        Report(false, "Vintage: default view size 1120 x 700");
+        close();
+        return;
+    }
+    const auto save = [&](const char* name) {
+        const Picture pic = PictureOf(child, false);
+        png::WriteRgb(paths.folder + "\\" + name, pic.rgb.data(), pic.width, pic.height);
+        return pic;
+    };
+    Pump(100);
+    const auto initial = plugin.State();
+    ClickAt(child, 392, 326);                        // TIME of tap 3
+    ClickAt(child, 1040, 30);
+    ClickAt(child, 1040, 165);                       // fifth item: Vintage
+    Stream layout;
+    controller->lpVtbl->getState(controller, layout.AsStream());
+    const bool pedal = layout.bytes.size() == 60 && TakeNumber(layout.bytes.data() + 24) == 4;
+    Report(pedal && initial == plugin.State(), "Vintage: switching views preserves the patch");
+    if (!pedal) {
+        save("vintage_error.png");
+        close();
+        return;
+    }
+    const auto play = [&]() {
+        float in[512], left[512], right[512];
+        for (int b = 0; b < 26; ++b) {
+            for (int n = 0; n < 512; ++n) {
+                in[n] = 0.37f * static_cast<float>(std::sin((b * 512 + n) * 0.031));
+            }
+            plugin.Play(in, in, left, right, 512);
+        }
+        SendMessageW(child, WM_TIMER, 1, 0);
+    };
+    play();
+    const auto live = save("vintage_play.png");
+    {
+        const auto before_about = plugin.State();
+        ClickAt(child, 130, 45);                   // the wordmark
+        const bool shown = AboutShown(save("about_vintage.png"));
+        const bool escaped = view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0) == Steinberg_kResultTrue
+            && !AboutShown(PictureOf(child, false));
+        Report(shown && escaped && plugin.State() == before_about, "Vintage: About opens from the wordmark %d, Escape closes it %d", shown, escaped);
+    }
+    const COLORREF mint = RGB(106,241,207);
+    Report(PixelIs(live, 880, 136, mint) && PixelIs(live, 880, 144, mint) && PixelIs(live, 880, 170, mint)
+        && PixelIs(live, 880, 178, mint), "Vintage: stereo input and output");
+    const auto pedal_tip = [&]() {
+        SendMessageW(child, WM_MOUSEMOVE, 0, MAKELPARAM(880,622));
+        Sleep(400);
+        SendMessageW(child, WM_TIMER, 1, 0);
+        const auto picture = PictureOf(child, false);
+        SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+        for (int x = 200; x < 1000; ++x) {
+            if (PixelIs(picture, x, 490, RGB(255,196,99))) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const bool hints = pedal_tip();
+    ClickAt(child, 1020, 46);
+    save("vintage_menu.png");
+    ClickAt(child, 1020, 204);
+    const bool hidden = !pedal_tip();
+    ClickAt(child, 1020, 46);
+    ClickAt(child, 1020, 204);
+    ClickAt(child, 882, 46);
+    save("vintage_controls.png");
+    ClickAt(child, 882, 46);
+    ClickAt(child, 184, 137);
+    save("vintage_presets.png");
+    ClickAt(child, 765, 336);
+    Report(hints && hidden && initial == plugin.State(), "Vintage: visible tap tempo tip %d, disabled %d, popups leave patch unchanged", hints, hidden);
+    ClickAt(child, 787, 40);
+    ClickAt(child, 1030, 252);
+    play();
+    const auto edit = save("vintage_edit.png");
+    const auto solo3 = [](const Picture& frame) { return PixelIs(frame, 347, 276, RGB(255,203,80)); };
+    ClickAt(child, 68, 255);
+    ClickAt(child, 153, 253);
+    ClickAt(child, 346, 253);
+    Report(solo3(edit) && !solo3(PictureOf(child, false)) && plugin.State() == initial,
+           "Vintage: selected tap, Solo, Clear Solo and page changes are non-destructive");
+    const auto tap3 = [&]() {
+        std::vector<std::pair<int, ud::Patch>> edits;
+        EditedIn(plugin.State(), &edits);
+        for (const auto& edit : edits) {
+            if (edit.first == 611) {
+                return edit.second.band[2];
+            }
+        }
+        return ud::kPedalPatches.patch[PlaceOfName("611")].band[2];
+    };
+    const auto before = tap3();
+    DragFrom(child, 293, 408, 293, 380);
+    const auto filter = tap3();
+    ClickAt(child, 1000, 450);
+    const bool input = tap3().input_on != before.input_on;
+    ClickAt(child, 700, 42);
+    DragFrom(child, 293, 408, 293, 380);
+    const bool feedback = tap3().feedback > before.feedback;
+    ClickAt(child, 940, 254);
+    const bool off = !tap3().on;
+    ClickAt(child, 940, 254);
+    Report(filter.low_cut > before.low_cut && input && feedback && off && tap3().on,
+           "Vintage: Edit filter %d, input %d, Play feedback %d, on/off %d", filter.low_cut > before.low_cut, input, feedback, off);
+    {
+        ClickAt(child, 153, 253);                      // tap 1 selected
+        const bool single_keeps = tap3().on;
+        DoubleClickAt(child, 346, 253);                // tap 3 key
+        const auto key_off = PictureOf(child, false);
+        const bool key_toggled = !tap3().on;
+        const bool lamp_dark = !PixelIs(key_off, 336, 256, RGB(255,239,187)) && !PixelIs(key_off, 336, 256, RGB(138,227,195));
+        DoubleClickAt(child, 346, 253);
+        const bool key_back = tap3().on;
+        Report(single_keeps && key_toggled && lamp_dark && key_back,
+               "Vintage: tap key click keeps %d, double click off %d (lamp %d), again on %d",
+               single_keeps, key_toggled, lamp_dark, key_back);
+    }
+    ClickAt(child, 1020, 620);
+    const bool bypass = handler.last_id == kBypassParameter && handler.last_value == 1.0;
+    ClickAt(child, 1020, 620);
+    const bool active = handler.last_id == kBypassParameter && handler.last_value == 0.0;
+    DragFrom(child, 712, 600, 712, 630);
+    const bool level = handler.last_id == kLevelParameter && handler.last_value == NormalizedOfLevel(kLevelZeroStep - 10);
+    DoubleClickAt(child, 712, 600);
+    Report(bypass && active && level && handler.last_value == NormalizedOfLevel(kLevelZeroStep) && handler.in_order,
+           "Vintage: VST3 Active/bypass %d/%d, vertical output %d and double click reset", active, bypass, level);
+    ClickAt(child, 880, 620);
+    Sleep(400);
+    SendMessageW(child, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(880, 620));
+    SendMessageW(child, WM_LBUTTONUP, 0, MAKELPARAM(880, 620));
+    const auto tempo = TempoIn(plugin.State(), 611);
+    const float bpm = tempo.size() >= 4 ? TakeFloat(tempo.data()) : 0;
+    const auto manual = plugin.State();
+    ClickAt(child, 700, 178);
+    const auto synced = plugin.State();
+    ClickAt(child, 880, 620);
+    Sleep(300);
+    ClickAt(child, 880, 620);
+    Report(bpm > 125 && bpm < 165 && synced == plugin.State() && synced != manual,
+           "Vintage: two taps including WM_LBUTTONDBLCLK (%.1f BPM), Host sync locks tap tempo", bpm);
+    ClickAt(child, 700, 178);
+    // The LED is a beat clock, not just mouse feedback. No audio callbacks here.
+    const auto green = [](const Picture& pic, int x, int y) {
+        return pic.rgb.empty() ? -1 : static_cast<int>(pic.rgb[(pic.width * y + x) * 3 + 1]);
+    };
+    const auto light = [&](const Picture& pic) { return green(pic, 880, 562); };
+    const auto tick = [&]() { SendMessageW(child, WM_TIMER, 1, 0); };
+    const auto tap_clock = [&]() {
+        ClickAt(child, 880, 620);
+        const auto started = GetTickCount64();
+        const int pressed = light(PictureOf(child, false));
+        Sleep(215);
+        tick();
+        const int dim = light(PictureOf(child, false));
+        const auto until = started + static_cast<ULONGLONG>(60000.0 / bpm + 20);
+        const auto now = GetTickCount64();
+        if (now < until) {
+            Sleep(static_cast<DWORD>(until - now));
+        }
+        tick();
+        const int again = light(PictureOf(child, false));
+        Report(pressed > 200 && dim < 100 && again > 150, "Vintage clock: tap / release / next beat %d %d %d", pressed, dim, again);
+    };
+    tap_clock();
+    // Compare a full turn and tile re-rasterisation with a small allowance for subpixel
+    // coverage and the engine's fixed-point phase counter. A one-pixel shift still fails.
+    const auto same_scope = [](const Picture& a, const Picture& b) {
+        if (a.width != b.width || a.height != b.height || a.width < 608 || a.height < 187) {
+            return false;
+        }
+        int total = 0;
+        for (int y = 131; y < 187; ++y) {
+            const int at = (a.width * y + 456) * 3;
+            for (int i = at; i < at + 152 * 3; ++i) {
+                const int diff = std::abs(static_cast<int>(a.rgb[i]) - b.rgb[i]);
+                if (diff > 4) {
+                    return false;
+                }
+                total += diff;
+            }
+        }
+        return total < 2500;
+    };
+    const auto scope_height = [&](const Picture& pic) {
+        int height = 0;
+        for (int y = 130; y < 189; ++y) {
+            for (int x = 458; x < 606; ++x) {
+                if (green(pic, x, y) > 160 && std::abs(y - 159) > height) {
+                    height = std::abs(y - 159);
+                }
+            }
+        }
+        return height;
+    };
+    DragFrom(child, 471, 410, 471, 310);           // speed 5; depth still zero
+    tick();
+    const auto flat = PictureOf(child, false);
+    Sleep(130);
+    tick();
+    const bool no_depth = same_scope(flat, PictureOf(child, false)) && scope_height(flat) <= 1;
+    DragFrom(child, 649, 410, 649, 370);           // depth 2
+    const auto low = scope_height(PictureOf(child, false));
+    DragFrom(child, 649, 410, 649, 280);           // depth 8.5
+    const auto high = PictureOf(child, false);
+    Sleep(145);
+    tick();
+    const bool running = !same_scope(high, PictureOf(child, false));
+    ClickAt(child, 153, 253);                      // tap 1 still has no depth
+    const bool selected = same_scope(flat, PictureOf(child, false));
+    ClickAt(child, 346, 253);
+    DragFrom(child, 471, 410, 471, 510);           // speed zero holds the phase
+    tick();
+    const auto stopped = PictureOf(child, false);
+    Sleep(100);
+    tick();
+    const bool still = same_scope(stopped, PictureOf(child, false));
+    Report(no_depth && low > 4 && scope_height(high) > low && running && selected && still,
+           "Vintage scope: zero depth %d, excursion %d -> %d, motion %d, selection %d, zero speed %d",
+           no_depth, low, scope_height(high), running, selected, still);
+
+    // One LFO period per half note, two lamp pulses. Play a real 48 kHz stream in blocks of 480.
+    DoubleClickAt(child, 471, 410);
+    ClickAt(child, 75, 167);                       // 1/2 in the Wide note picker
+    ClickAt(child, 700, 178);                      // Host sync
+    Steinberg_Vst_ProcessContext ctx = {};
+    ctx.state = Steinberg_Vst_ProcessContext_StatesAndFlags_kTempoValid
+        | Steinberg_Vst_ProcessContext_StatesAndFlags_kProjectTimeMusicValid
+        | Steinberg_Vst_ProcessContext_StatesAndFlags_kPlaying;
+    ctx.sampleRate = 48000;
+    ctx.tempo = 120;
+    float tone[480], out_l[480], out_r[480];
+    for (int n = 0; n < 480; ++n) {
+        tone[n] = 0.36f * static_cast<float>(std::sin(n * 6.28318530718 / 120.0));
+    }
+    const auto at_beat = [&](double end) {
+        for (int b = 4; b > 0; --b) {
+            ctx.projectTimeMusic = end - b * ctx.tempo / 6000.0;
+            plugin.Play(tone, tone, out_l, out_r, 480, nullptr, nullptr, &ctx);
+        }
+        tick();
+    };
+    for (int i = -24; i < 0; ++i) {
+        at_beat(i * 0.08 + 0.001);
+    }
+    const auto steady = plugin.State();
+    int correct = 0;
+    bool travelling = false, same_period = false, partial = true;
+    Picture start;
+    for (int i = 0; i <= 25; ++i) {
+        at_beat(i * 0.08 + 0.001);
+        char name[48];
+        std::snprintf(name, sizeof(name), "vintage_motion_%02d.png", i);
+        const auto frame_pic = save(name);
+        if (i == 0) {
+            start = frame_pic;
+        } else if (i == 6) {
+            travelling = !same_scope(start, frame_pic);
+        } else if (i == 25) {
+            same_period = same_scope(start, frame_pic);
+        }
+        if (i == 0 || i == 4 || i == 12 || i == 13 || i == 18 || i == 25) {
+            const bool bright = i == 0 || i == 13 || i == 25;
+            correct += (bright ? light(frame_pic) > 160 : light(frame_pic) < 100) ? 1 : 0;
+        }
+        if (i == 3 || i == 13) {
+            const auto update = PictureOf(child, false, true);
+            const bool matched = same_scope(update, frame_pic) && light(frame_pic) == light(update);
+            if (!matched) {
+                std::snprintf(name, sizeof(name), "vintage_tiles_%02d.png", i);
+                png::WriteRgb(paths.folder + "\\" + name, update.rgb.data(), update.width, update.height);
+            }
+            partial = partial && matched;
+        }
+    }
+    ctx.tempo = 90;
+    at_beat(31.51);
+    const int off_beat = light(PictureOf(child, false));
+    at_beat(-1.999);
+    const int downbeat = light(PictureOf(child, false));
+    Report(travelling && same_period && correct == 6 && partial && off_beat < 100 && downbeat > 200 && steady == plugin.State(),
+           "Vintage transport: LFO %d, period %d, LED %d/6, partial paints %d, seek %d -> %d, audio state unchanged %d",
+           travelling, same_period, correct, partial, off_beat, downbeat, steady == plugin.State());
+    ClickAt(child, 700, 178);
+    Steinberg_ViewRect larger = {0,0,1400,875};
+    view->lpVtbl->onSize(view, &larger);
+    Stream kept;
+    controller->lpVtbl->getState(controller, kept.AsStream());
+    const bool prefs = kept.bytes.size() == 60 && TakeNumber(kept.bytes.data() + 24) == 4
+        && TakeFloat(kept.bytes.data() + 52) == 1.25f && TakeFloat(kept.bytes.data() + 36) == 1.0f;
+    DoubleClickAt(child, 1275, 52);
+    const bool old_size = sized(1120, 700);
+    DoubleClickAt(child, 1040, 30);
+    const bool own_size = sized(1400, 875);
+    Instance fresh;
+    bool recalled = fresh.Make(module, host, nullptr) && prefs;
+    if (recalled) {
+        auto* other = fresh.controller;
+        Stream previous, restored, upgraded;
+        kept.at = 0;
+        recalled = other->lpVtbl->setState(other, kept.AsStream()) == Steinberg_kResultOk;
+        other->lpVtbl->getState(other, restored.AsStream());
+        previous.bytes = kept.bytes;
+        previous.bytes.resize(52);
+        previous.bytes[4] = 7;
+        previous.bytes[24] = 3;
+        recalled = recalled && restored.bytes == kept.bytes && other->lpVtbl->setState(other, previous.AsStream()) == Steinberg_kResultOk;
+        other->lpVtbl->getState(other, upgraded.AsStream());
+        recalled = recalled && upgraded.bytes.size() == 60 && TakeNumber(upgraded.bytes.data() + 24) == 3
+            && TakeFloat(upgraded.bytes.data() + 52) == 1.0f;
+    }
+    fresh.Free();
+    Report(prefs && old_size && own_size && recalled, "Vintage: independent zoom %d, view history %d/%d, v9 round trip and v7 upgrade %d",
+           prefs, old_size, own_size, recalled);
+    close();
+}
+
+/// Sync to host as a state keeps it: the last four bytes.
+bool SyncIn(const std::vector<unsigned char>& state) { return state.size() >= 4 && TakeNumber(state.data() + state.size() - 4) == 1; }
+
+/// A note's length at a tempo, as the plug-in works it out.
+float NoteMsAt(double wholes, double bpm) { return static_cast<float>(wholes * 4.0 * 60000.0 / bpm); }
+
+int NoteX(int index) { return 12 + 4 + (index / 14) * 99 + 45; }
+int NoteY(int index) { return 46 + 24 + (index % 14) * 14 + 7; }
+constexpr int kSpeedRow = 5, kWholeY = 584, kPatchLevelX = 411, kTempoX = 503, kSyncX = 574;
+constexpr int kEighth = 10, kQuarter = 7, kHalf = 4, kNineSixtyFourths = 29;     // their places in the notes' list
+
+void CheckTempo(Module& module, HostContext& host, const Paths& paths) {
+    const int place = PlaceOfName("011");
+
+    // The window: TIME of band 5 by a double click - the notes' list over the graph -, 1/8 clicked; the patch's tempo by
+    // the wheel; the note dragged and turned; SPEED of band 6 a note; Sync to host.
+    {
+        Handler handler;
+        Instance plugin;
+        if (!plugin.Make(module, host, &handler) || !plugin.Recall(place) || !plugin.Start(48000.0)) {
+            Report(false, "the tempo: the plug-in starts");
+            return;
+        }
+        Audio audio;
+        handler.forward_to = &audio.wanted;
+        handler.forward_level_to = &audio.wanted_level;
+        handler.forward_controls_to = audio.wanted_control;
+        audio.Start(plugin);
+        Steinberg_Vst_IEditController* controller = plugin.controller;
+        LoadCompact(controller);
+        Steinberg_IPlugView* view = controller->lpVtbl->createView(controller, "editor");
+        Steinberg_ViewRect size = {};
+        if (view == nullptr || view->lpVtbl->getSize(view, &size) != Steinberg_kResultOk) {
+            Report(false, "the tempo: a view");
+            audio.Stop();
+            plugin.Stop();
+            plugin.Free();
+            return;
+        }
+        Frame frame;
+        frame.window = MakeHostWindow(size.right, size.bottom);
+        view->lpVtbl->setFrame(view, frame.AsFrame());
+        view->lpVtbl->attached(view, frame.window, "HWND");
+        HWND child = GetWindow(frame.window, GW_CHILD);
+        const auto close = [&]() {
+            view->lpVtbl->removed(view);
+            view->lpVtbl->setFrame(view, nullptr);
+            view->lpVtbl->release(view);
+            DestroyWindow(frame.window);
+            audio.Stop();
+            plugin.Stop();
+            return plugin.Free() == 0 && handler.holds == 1 && frame.holds == 1;
+        };
+        if (child == nullptr || size.right != kViewWidth) {
+            Note("the screen is not at a scale of 1: the tempo's window is not checked here");
+            close();
+        } else {
+            Pump(300);
+            DoubleClickAt(child, CellX(4), CellY(kTimeRow));
+            Pump(150);
+            const Picture notes = PictureOf(frame.window, true);
+            png::WriteRgb(paths.folder + "\\window_notes.png", notes.rgb.data(), notes.width, notes.height);
+            ClickAt(child, NoteX(kEighth), NoteY(kEighth));
+            std::vector<std::pair<int, ud::Patch>> edited;
+            EditedIn(plugin.State(), &edited);
+            const bool picked = TempoIn(plugin.State(), 11) == TempoBytes(120.0f, 4, kEighth) && edited.size() == 1
+                && edited[0].second.band[4].time_ms == 250.0f;
+            TurnWheelAt(child, kTempoX, kWholeY, 10);
+            const bool tempo_moved = TempoIn(plugin.State(), 11) == TempoBytes(130.0f, 4, kEighth);
+            DragFrom(child, CellX(4), CellY(kTimeRow), CellX(4), CellY(kTimeRow) - 12);
+            const bool dragged = TempoIn(plugin.State(), 11) == TempoBytes(130.0f, 4, kNineSixtyFourths);
+            TurnWheelAt(child, CellX(4), CellY(kTimeRow), -1);
+            const bool turned = TempoIn(plugin.State(), 11) == TempoBytes(130.0f, 4, kEighth);
+            DoubleClickAt(child, CellX(5), CellY(kSpeedRow));
+            ClickAt(child, NoteX(kHalf), NoteY(kHalf));
+            const bool speed_note = TempoIn(plugin.State(), 11) == TempoBytes(130.0f, 4, kEighth, 5, kHalf);
+            const bool sync_off = !SyncIn(plugin.State());
+            ClickAt(child, kSyncX, kWholeY);
+            const bool synced = SyncIn(plugin.State());
+            TurnWheelAt(child, kTempoX, kWholeY, 5);  // the host's tempo now: the wheel moves nothing
+            const bool held = TempoIn(plugin.State(), 11) == TempoBytes(130.0f, 4, kEighth, 5, kHalf);
+            Pump(150);
+            const Picture after = PictureOf(frame.window, true);
+            png::WriteRgb(paths.folder + "\\window_tempo.png", after.rgb.data(), after.width, after.height);
+            const bool gone = close();
+            Report(picked && tempo_moved && dragged && turned && speed_note && sync_off && synced && held && gone,
+                   "the tempo in the window: a double click on TIME of band 5 opens the notes' list, 1/8 clicked - the band's TIME is that note (250 ms at 120, kept as a number too); the wheel over TEMPO: 130; the note dragged up: the next longer (9/64), the wheel down: 1/8 again; SPEED of band 6: 1/2; Sync to host on, kept in the project - and TEMPO then the host's, the wheel moves nothing");
+        }
+    }
+
+    // The sound. 011 from a project: band 5's TIME 1/8 at the patch's 130 - the bits of the pedal given 011 with band 5 at
+    // exactly that (230.77 ms).
+    Stereo in = TestSound(48000.0, 4.0);
+    in.Resize(5 * 48000);
+    std::vector<ud::Patch> table(ud::kPedalPatches.patch, ud::kPedalPatches.patch + kFactoryPlaces);
+    ud::Patch kept = table[place];
+    kept.band[4].time_ms = 250.0f;                  // as it was when the note was chosen at 120
+    std::vector<ud::Patch> expected = table;
+    expected[place].band[4].time_ms = NoteMsAt(0.125, 130.0);
+    Instance timed;
+    bool timed_ok = false, timed_kept = false;
+    Difference to_note = {}, to_number = {};
+    const std::vector<unsigned char> timed_state = StateBytes(11, false, 0, std::vector<ControlBytes>(8), {{11, kept}}, 6, 404, {}, false,
+                                                              {TempoBytes(130.0f, 4, kEighth)});
+    if (timed.Make(module, host, nullptr) && timed.RecallState(timed_state) && timed.Start(48000.0)) {
+        const Stereo out = Through(timed, in, {512}, {});
+        timed_kept = timed.State() == timed_state;
+        timed.Stop();
+        to_note = Compare(out, Reference(48000.0, place, in, {}, true, true, kLevelZeroStep, expected.data()));
+        std::vector<ud::Patch> as_number = table;
+        as_number[place] = kept;
+        to_number = Compare(out, Reference(48000.0, place, in, {}, true, true, kLevelZeroStep, as_number.data()));
+        timed_ok = AllNumbers(out);
+    }
+    timed.Free();
+
+    // SPEED of band 6 a quarter note at 120: a turn in 0.5 s - the bits of the pedal asked for 2 Hz on that band (the
+    // engine's own pace, not one of SPEED's steps).
+    Instance paced;
+    bool paced_ok = false;
+    Difference to_pace = {}, to_speed = {};
+    if (paced.Make(module, host, nullptr)
+        && paced.RecallState(StateBytes(11, false, 0, std::vector<ControlBytes>(8), {{11, table[place]}}, 6, 404, {}, false,
+                                        {TempoBytes(120.0f, -1, 0, 5, kQuarter)}))
+        && paced.Start(48000.0)) {
+        const Stereo out = Through(paced, in, {512}, {});
+        paced.Stop();
+        ud::Request rate;
+        rate.kind = ud::Request::Kind::SetRate;
+        rate.number = 5;
+        rate.value = 2.0f;
+        Event at_start{0, -1};
+        at_start.asks = {rate};
+        to_pace = Compare(out, Reference(48000.0, place, in, {at_start}, true, true, kLevelZeroStep, table.data()));
+        to_speed = Compare(out, Reference(48000.0, place, in, {}, true, true, kLevelZeroStep, table.data()));
+        paced_ok = AllNumbers(out);
+    }
+    paced.Free();
+    Report(timed_ok && timed_kept && to_note.samples == 0 && to_number.samples > 0 && paced_ok && to_pace.samples == 0 && to_speed.samples > 0,
+           "011 from a project, band 5's TIME 1/8 at the patch's tempo 130: the bits of the pedal given band 5 at 230.77 ms (%zu samples differ), not at the 250 kept as a number (%zu differ); the state comes back the same. SPEED of band 6 a quarter note at 120: the bits of the pedal asked for a turn every 0.5 s (%zu differ), not of SPEED 3.8 (%zu differ)",
+           to_note.samples, to_number.samples, to_pace.samples, to_speed.samples);
+
+    // Sync to host: band 5 alone, without modulation, its TIME 1/8; the host plays at 100, then at 120 from the second
+    // second. A click at 0.5 s comes back 300 ms later, one at 1.5 s 250 ms later - to the sample. (The patch's own 130
+    // would have it at 230.77 ms.)
+    ud::Patch alone = table[place];
+    for (int band = 0; band < ud::kBands; ++band) {
+        alone.band[band].on = band == 4;
+    }
+    alone.band[4].depth = 0.0f;
+    alone.band[4].feedback = 0.0f;
+    alone.band[4].pan = 0.0f;
+    alone.band[4].time_ms = 250.0f;
+    alone.direct_level = 0.0f;
+    Instance synced;
+    std::size_t first_echo = 0, second_echo = 0;
+    bool synced_ok = false;
+    if (synced.Make(module, host, nullptr)
+        && synced.RecallState(StateBytes(11, false, 0, std::vector<ControlBytes>(8), {{11, alone}}, 6, 404, {}, true,
+                                         {TempoBytes(130.0f, 4, kEighth)}))
+        && synced.Start(48000.0)) {
+        const std::size_t frames = 3 * 48000;
+        Stereo click, out;
+        click.Resize(frames);
+        out.Resize(frames);
+        click.left[24000] = click.right[24000] = 0.5f;
+        click.left[72000] = click.right[72000] = 0.5f;
+        Steinberg_Vst_ProcessContext context = {};
+        context.state = Steinberg_Vst_ProcessContext_StatesAndFlags_kTempoValid;
+        context.sampleRate = 48000.0;
+        bool all_ok = true;
+        for (std::size_t at = 0; at < frames; at += 512) {
+            const int count = static_cast<int>(frames - at < 512 ? frames - at : 512);
+            context.tempo = at < 48000 ? 100.0 : 120.0;
+            all_ok = all_ok && synced.Play(click.left.data() + at, click.right.data() + at, out.left.data() + at, out.right.data() + at, count,
+                                           nullptr, nullptr, &context) == Steinberg_kResultOk;
+        }
+        const auto loudest = [&](std::size_t from, std::size_t to) {
+            std::size_t where = from;
+            for (std::size_t n = from; n < to; ++n) {
+                where = std::fabs(out.left[n]) > std::fabs(out.left[where]) ? n : where;
+            }
+            return where;
+        };
+        first_echo = loudest(24001, 72000);
+        second_echo = loudest(72001, frames);
+        synced_ok = all_ok && AllNumbers(out);
+        synced.Stop();
+    }
+    synced.Free();
+    Report(synced_ok && first_echo == 24000 + 300 * 48 && second_echo == 72000 + 250 * 48,
+           "Sync to host, band 5's TIME 1/8: at the host's 100 a click comes back %.2f ms later (300), after the host went to 120 %.2f ms later (250) - not at the patch's own 130 (230.77)",
+           (static_cast<double>(first_echo) - 24000.0) / 48.0, (static_cast<double>(second_echo) - 72000.0) / 48.0);
+}
+
+
+// ---- checks: the patch's LEVEL ---------------------------------------------------------------------------------------------
+// The pedal's LEVEL, -20 .. +6 dB, kept with the patch (0.6.1): to even out the patches' loudness. In the window the cell
+// in the row under the grid; the wheel moves it 0.5 dB a notch.
+
+void CheckPatchLevel(Module& module, HostContext& host, const Paths& paths) {
+    const int place = PlaceOfName("011");
+    std::vector<ud::Patch> table(ud::kPedalPatches.patch, ud::kPedalPatches.patch + kFactoryPlaces);
+    Stereo in = TestSound(48000.0, 2.0);
+    in.Resize(3 * 48000);
+
+    // The window: 12 notches down over LEVEL - the patch's LEVEL at -6 dB, the patch edited, kept in the project. The
+    // sound meanwhile: the window's edit reaches the processor with the next block - the bits of the pedal asked for
+    // LEVEL -6 dB at that sample (SetLevel), as the firmware's menu would ask.
+    bool window_ok = false, live_ok = false, skipped = false;
+    Difference live = {}, unmoved = {};
+    {
+        Handler handler;
+        Instance plugin;
+        if (!plugin.Make(module, host, &handler) || !plugin.Recall(place) || !plugin.Start(48000.0)) {
+            Report(false, "the patch's LEVEL: the plug-in starts");
+            return;
+        }
+        Steinberg_Vst_IEditController* controller = plugin.controller;
+        LoadCompact(controller);
+        Steinberg_IPlugView* view = controller->lpVtbl->createView(controller, "editor");
+        Steinberg_ViewRect size = {};
+        if (view == nullptr || view->lpVtbl->getSize(view, &size) != Steinberg_kResultOk) {
+            Report(false, "the patch's LEVEL: a view");
+            plugin.Stop();
+            plugin.Free();
+            return;
+        }
+        Frame frame;
+        frame.window = MakeHostWindow(size.right, size.bottom);
+        view->lpVtbl->setFrame(view, frame.AsFrame());
+        view->lpVtbl->attached(view, frame.window, "HWND");
+        HWND child = GetWindow(frame.window, GW_CHILD);
+        if (child != nullptr && size.right == kViewWidth) {
+            Pump(200);
+            const std::size_t split = 48000;
+            Stereo first, second;
+            first.Resize(split);
+            second.Resize(in.size() - split);
+            for (std::size_t n = 0; n < in.size(); ++n) {
+                (n < split ? first.left[n] : second.left[n - split]) = in.left[n];
+                (n < split ? first.right[n] : second.right[n - split]) = in.right[n];
+            }
+            const Stereo before = Through(plugin, first, {512}, {});
+            TurnWheelAt(child, kPatchLevelX, kWholeY, -12);
+            Pump(50);
+            const Stereo after = Through(plugin, second, {512}, {});
+            std::vector<std::pair<int, ud::Patch>> edited;
+            EditedIn(plugin.State(), &edited);
+            window_ok = edited.size() == 1 && edited[0].first == 11 && edited[0].second.level_db == -6.0f;
+            Pump(100);
+            const Picture shown = PictureOf(frame.window, true);
+            png::WriteRgb(paths.folder + "\\window_patch_level.png", shown.rgb.data(), shown.width, shown.height);
+            Stereo out;
+            out.Resize(in.size());
+            for (std::size_t n = 0; n < in.size(); ++n) {
+                out.left[n] = n < split ? before.left[n] : after.left[n - split];
+                out.right[n] = n < split ? before.right[n] : after.right[n - split];
+            }
+            ud::Request level;
+            level.kind = ud::Request::Kind::SetLevel;
+            level.value = -6.0f;
+            Event at_split{split, -1};
+            at_split.asks = {level};
+            live = Compare(out, Reference(48000.0, place, in, {at_split}, true, true, kLevelZeroStep, table.data()));
+            unmoved = Compare(out, Reference(48000.0, place, in, {}, true, true, kLevelZeroStep, table.data()));
+            live_ok = AllNumbers(out);
+        } else {
+            Note("the screen is not at a scale of 1: the patch's LEVEL in the window is not checked here");
+            window_ok = live_ok = skipped = true;
+        }
+        view->lpVtbl->removed(view);
+        view->lpVtbl->setFrame(view, nullptr);
+        view->lpVtbl->release(view);
+        DestroyWindow(frame.window);
+        plugin.Stop();
+        plugin.Free();
+    }
+    Report(window_ok && live_ok && live.samples == 0 && (skipped || unmoved.samples > 0),
+           "the patch's LEVEL in the window: 12 notches of the wheel down - 011 at -6 dB, edited, kept in the project; heard from the next block on: the bits of the pedal asked for LEVEL -6 dB there (%zu samples differ), not of one left at 0 dB (%zu differ)",
+           live.samples, unmoved.samples);
+
+    // From a project: 011 with its LEVEL at +3.5 dB - the bits of the pedal given that patch, not the factory's 0 dB; the
+    // state comes back the same; the bypass still lets the input through to the bit.
+    ud::Patch louder = table[place];
+    louder.level_db = 3.5f;
+    std::vector<ud::Patch> expected = table;
+    expected[place] = louder;
+    const std::vector<unsigned char> state = StateBytes(11, false, 0, std::vector<ControlBytes>(8), {{11, louder}}, 6, 404, {}, false,
+                                                        {TempoBytes(120.0f)});
+    Instance kept;
+    bool kept_ok = false, state_same = false;
+    Difference to_patch = {}, to_factory = {};
+    if (kept.Make(module, host, nullptr) && kept.RecallState(state) && kept.Start(48000.0)) {
+        const Stereo out = Through(kept, in, {512}, {});
+        state_same = kept.State() == state;
+        kept.Stop();
+        to_patch = Compare(out, Reference(48000.0, place, in, {}, true, true, kLevelZeroStep, expected.data()));
+        to_factory = Compare(out, Reference(48000.0, place, in, {}, true, true, kLevelZeroStep, table.data()));
+        kept_ok = AllNumbers(out);
+    }
+    kept.Free();
+    Report(kept_ok && state_same && to_patch.samples == 0 && to_factory.samples > 0,
+           "011 from a project with its LEVEL at +3.5 dB: the bits of the pedal given that patch (%zu samples differ), not the factory's at 0 dB (%zu differ); the state comes back the same",
+           to_patch.samples, to_factory.samples);
+}
+
+// ---- checks: the time it takes ---------------------------------------------------------------------------------------------
+
+void CheckSpeed(Module& module, HostContext& host) {
+    // A burst of sound and then silence for a minute: the delays die away to numbers ever smaller.
+    const int place = PlaceOfName("611");
+    Stereo in = TestSound(48000.0, 4.0);
+    in.Resize(64 * 48000);
+    Instance plugin;
+    if (!plugin.Make(module, host, nullptr) || !plugin.Recall(place) || !plugin.Start(48000.0)) {
+        Report(false, "the time it takes: the plug-in starts");
+        return;
+    }
+    Stereo out;
+    out.Resize(in.size());
+    const int block = 512;
+    double first_seconds = 0.0, last_seconds = 0.0, slowest_block = 0.0;
+    const std::size_t part = 4 * 48000;
+    for (std::size_t at = 0; at + block <= in.size(); at += block) {
+        const auto started = std::chrono::steady_clock::now();
+        plugin.Play(in.left.data() + at, in.right.data() + at, out.left.data() + at, out.right.data() + at, block);
+        const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        first_seconds += at < part ? took : 0.0;
+        last_seconds += at >= in.size() - part ? took : 0.0;
+        slowest_block = took > slowest_block ? took : slowest_block;
+    }
+    plugin.Stop();
+    plugin.Free();
+    const double real_time = 4.0;
+    const double block_time = block / 48000.0;
+    Report(first_seconds < 0.25 * real_time && last_seconds < 0.25 * real_time && AllNumbers(out),
+           "patch 611 at 48 kHz takes %.2f %% of one processor core while the sound plays and %.2f %% after a minute of silence; the slowest block of 512: %.0f %% of its time",
+           100.0 * first_seconds / real_time, 100.0 * last_seconds / real_time, 100.0 * slowest_block / block_time);
+}
+
+// ---- another program, unseen -------------------------------------------------------------------------------------------
+
+/// Windows can have more desktops than the one on the screen. A program started on another one makes its windows
+/// there: they are created, sized and sent their messages like any, and no one sees them. `minutes`: after that
+/// long the program is stopped. Returns its exit code; -1 when it could not be started, -2 when it was stopped.
+int RunUnseen(const std::string& command_line, const std::string& output_path, int minutes) {
+    char desktop_name[] = "MultiTapCheck";
+    HDESK desktop = CreateDesktopA(desktop_name, nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+    if (desktop == nullptr) {
+        return -1;
+    }
+    SECURITY_ATTRIBUTES inherit = {sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    HANDLE output = CreateFileA(output_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherit, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOA start = {};
+    start.cb = sizeof(start);
+    start.lpDesktop = desktop_name;
+    start.dwFlags = STARTF_USESTDHANDLES;
+    start.hStdOutput = output;
+    start.hStdError = output;
+    PROCESS_INFORMATION process = {};
+    std::vector<char> line(command_line.begin(), command_line.end());
+    line.push_back('\0');
+    int code = -1;
+    if (CreateProcessA(nullptr, line.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &start, &process)) {
+        if (WaitForSingleObject(process.hProcess, static_cast<DWORD>(minutes) * 60000u) == WAIT_OBJECT_0) {
+            DWORD exit_code = 0;
+            GetExitCodeProcess(process.hProcess, &exit_code);
+            code = static_cast<int>(exit_code);
+        } else {
+            TerminateProcess(process.hProcess, 2);
+            WaitForSingleObject(process.hProcess, 5000);
+            code = -2;
+        }
+        CloseHandle(process.hProcess);
+        CloseHandle(process.hThread);
+    }
+    if (output != INVALID_HANDLE_VALUE) {
+        CloseHandle(output);
+    }
+    CloseDesktop(desktop);
+    return code;
+}
+
+}  // namespace
+
+int main(int count, char** arguments) {
+    if (count >= 4 && std::string(arguments[1]) == "unseen") {
+        std::string command_line;
+        for (int at = 3; at < count; ++at) {         // put together again as one line, each part in quotes that needs them
+            const std::string part = arguments[at];
+            const bool quoted = part.empty() || part.find(' ') != std::string::npos;
+            command_line += std::string(at > 3 ? " " : "") + (quoted ? "\"" + part + "\"" : part);
+        }
+        const int code = RunUnseen(command_line, arguments[2], 10);
+        if (code < 0) {
+            std::printf(code == -1 ? "could not start: %s\n" : "stopped after ten minutes: %s\n", command_line.c_str());
+        }
+        return code;
+    }
+    if (count < 3) {
+        std::printf("vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe> | --check-recall]\n"
+                    "vst3_check unseen <file for what it prints> <program> [its arguments ...]\n");
+        return 2;
+    }
+    Paths paths;
+    paths.folder = arguments[2];
+    for (int at = 3; at + 1 < count; at += 2) {
+        if (std::string(arguments[at]) == "--ud-host") {
+            paths.ud_host = arguments[at + 1];
+        }
+    }
+    CreateDirectoryA(paths.folder.c_str(), nullptr);
+    // The user's patches go to a bank of the check's own, empty at the start - never the user's real one.
+    paths.bank = paths.folder + "\\user.bank";
+    DeleteFileA(paths.bank.c_str());
+    DeleteFileA((paths.bank + ".new").c_str());
+    DeleteFileA((paths.bank + ".favorites").c_str());
+    SetEnvironmentVariableA("MULTITAP_USER_BANK", paths.bank.c_str());
+    const std::string narrow_path = arguments[1];
+    std::wstring path(narrow_path.size(), L' ');
+    path.resize(static_cast<std::size_t>(MultiByteToWideChar(CP_ACP, 0, narrow_path.c_str(), static_cast<int>(narrow_path.size()), &path[0],
+                                                            static_cast<int>(path.size()))));
+    Module module;
+    if (!module.Load(path)) {
+        Report(false, "%s is loaded and has a factory (Windows says: error %lu)", narrow_path.c_str(), GetLastError());
+        return 1;
+    }
+    Report(module.objects_alive != nullptr && module.objects_alive() == 0, "%s is loaded and gives its factory", narrow_path.c_str());
+    {
+        HostContext host;
+        if (count == 4 && std::string(arguments[3]) == "--check-recall") {
+            CheckCompare(module, host, paths, true);
+            return module.Unload() && !checks_failed ? 0 : 1;
+        }
+        CheckFactory(module);
+        CheckGraphSpread();
+        CheckFlow(module, host, paths);
+        CheckCompare(module, host, paths);
+        CheckVintage(module, host, paths);
+        CheckModern(module, host, paths);
+        CheckMatrix(module, host, paths);
+        CheckSolo(module, host, paths);
+        CheckMeters(module, host, paths);
+        CheckWide(module, host, paths);
+        CheckMapNodes(module, host, paths);
+        CheckMapBloom(module, host, paths);
+        CheckExpression(module, host, paths);
+        CheckSupport(module, host, paths);
+        CheckMatrixStates(module, host, paths);
+        CheckInterfaces(module, host);
+        CheckSound(module, host, paths);
+        CheckLevel(module, host);
+        CheckBlocks(module, host);
+        CheckChange(module, host);
+        CheckBypass(module, host);
+        CheckState(module, host);
+        CheckEdits(module, host);
+        CheckRates(module, host);
+        CheckOddCalls(module, host);
+        CheckWindow(module, host, paths);
+        CheckEditor(module, host, paths);
+        CheckUserPatches(module, host, paths);
+        CheckTempo(module, host, paths);
+    CheckPatchLevel(module, host, paths);
+        CheckSpeed(module, host);
+        CheckBankMove(module, host, paths);
+        Report(host.holds == 1 && module.objects_alive != nullptr && module.objects_alive() == 0,
+               "at the end nothing is left: no plug-in, no window, no hold on the host (%d objects alive)",
+               module.objects_alive != nullptr ? module.objects_alive() : -1);
+    }
+    Report(module.Unload(), "the file is unloaded");
+    std::printf("%d checks passed, %d failed\n", checks_passed, checks_failed);
+    return checks_failed == 0 ? 0 : 1;
+}
