@@ -41,11 +41,13 @@ the same eight-band delays and the same controls: test signals were played throu
 and both recordings were analysed by the same scripts. Of 116 compared lines of the two bench reports, three differ.
 The full description, with formulas, is in [`docs/ALGORITHMS.md`](docs/ALGORITHMS.md).
 
-The bench work also showed how good the original hardware is. The UD-Stomp came out in 2002 with 44.1 kHz sampling,
-20-bit converters and 5.9 seconds of delay memory shared by its eight lines, which was advanced for a stompbox of its
-time. On the bench the MagicStomp proved clean and precise: its controls follow exact, repeatable laws, and with the
-filters off its repeats matched those of an ideal digital delay. It does not sound dated today, and eight delay lines
-that can be connected to each other are still rare in software.
+The bench work also showed how good the original hardware is. The UD-Stomp grew out of Allan Holdsworth's request for
+eight delay lines in one box; it came out in 2002 and was discontinued in 2004
+([its story](https://blog.line6.com/2020/12/16/allan-holdsworths-baby-the-story-of-the-yamaha-ud-stomp-delay/)). With
+44.1 kHz sampling, 20-bit converters and 5.9 seconds of delay memory shared by its eight lines it was advanced for a
+stompbox of its time. On the bench the MagicStomp, which Holdsworth later used live, proved clean and precise: its
+controls follow exact, repeatable laws, and with the filters off its repeats matched those of an ideal digital delay.
+It does not sound dated today, and eight delay lines that can be connected to each other are still rare in software.
 
 ```
 input L+R / 2 --EFFECT LEVEL--+--> every line whose source is IN
