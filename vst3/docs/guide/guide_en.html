@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Atavachron 0.4.4 - User Guide</title>
+<title>Atavachron 0.4.5 - User Guide</title>
 <link rel="stylesheet" href="guide.css">
 </head>
 <body>
@@ -18,7 +18,7 @@
   <div class="title">User Guide</div>
   <div class="subtitle">Eight-line modulation delay · VST3 · Windows 64-bit</div>
   <img src="images/cover.png" alt="Atavachron in the Modern layout with the Atavachron palette">
-  <div class="meta"><span>Version 0.4.4</span><span>© 2026 Arcane Harmonics · free software</span></div>
+  <div class="meta"><span>Version 0.4.5</span><span>© 2026 Arcane Harmonics · free software</span></div>
 </section>
 
 <section class="contents">
@@ -312,6 +312,14 @@ true position. The group closes when the mouse leaves.</p>
 <div class="pair">
   <figure><img src="images/map-stack.png" alt="A stack of taps"><figcaption>Taps 5 and 6 at one point.</figcaption></figure>
   <figure><img src="images/map-bloom.png" alt="The stack opened"><figcaption>The same pair opened under the mouse.</figcaption></figure>
+</div>
+<p>A tap fed by another tap on the same spot &mdash; in <span class="ui">Stereo Flanger + Stereo Delay</span> tap 1
+listens to tap 3 and is heard 4 ms after it &mdash; has a link of no length. It is drawn as a small loop with an arrow,
+out of the circle and back: up where there is room, since the fed tap is heard later, otherwise wherever no other line
+leaves the circle. When the group opens, the loop joins the two circles.</p>
+<div class="pair">
+  <figure><img src="images/map-loop.png" alt="A loop on a stack"><figcaption>Tap 1 fed by tap 3: a loop on the stack 1&middot;3.</figcaption></figure>
+  <figure><img src="images/map-loop-open.png" alt="The loop opened"><figcaption>Opened: the loop runs from 3 to 1.</figcaption></figure>
 </div>
 <h3>The inspector</h3>
 <p>The number buttons 1–8 select a tap; double-click one to switch the tap on or off. <span class="ui">Solo</span> and the

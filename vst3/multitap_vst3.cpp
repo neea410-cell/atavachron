@@ -133,7 +133,7 @@ constexpr std::uint32_t kSupportCode[kSupportCodeSize] = {
     0x0B123D7Fu,
 };
 // Public releases start at 0.1.0. Keep the VST class ID and state schema independent.
-constexpr char kVersion[] = "0.4.4";
+constexpr char kVersion[] = "0.4.5";
 // Historical development numbers before the public baseline:
                                            // 0.1.0: the first, without the bypass; 0.2.0: 100 places, the board's model;
                                            // 0.3.0: the original, LEVEL; 0.4.0: the window edits, the controls;
@@ -5689,6 +5689,8 @@ class VectorCanvas {
         b.y2 += ny * push;
         return b;
     }
+    /// A loop between circles that touch (graph::LoopPath), as a path to draw along.
+    static Bent LoopOf(const graph::Cubic& c) { return Bent{c.x0, c.y0, c.x1, c.y1, c.x2, c.y2, c.x3, c.y3}; }
     /// An arrow at `t` along a bent path, pointing along it.
     void BentArrow(const Bent& b, double t, unsigned rgb, double back, double wing, double ahead, float weight) {
         double ax = 0, ay = 0, ux = 0, uy = 0;
@@ -5711,14 +5713,27 @@ class VectorCanvas {
     }
     // Place both the core and its short, fading tail on the actual route. The symmetric cubic has
     // x control points at 34% and 66%, and y control points at the endpoint heights (see Route).
+    // A loop between touching circles (`along`) carries its pulse along the loop instead.
     void Signal(double x, double y, double tx, double ty, float phase, float strength, float brightness, bool selected, bool straight, bool dusk,
-                double bend = 0) {
-        const double dx = tx - x, dy = ty - y, length = std::hypot(dx, dy);
+                double bend = 0, const Bent* along = nullptr) {
+        const double dx = tx - x, dy = ty - y;
+        double length = std::hypot(dx, dy);
+        if (along) {
+            length = 0;
+            double px = along->x0, py = along->y0;
+            for (int k = 1; k <= 16; ++k) {
+                double qx = 0, qy = 0;
+                along->At(k / 16.0, qx, qy);
+                length += std::hypot(qx - px, qy - py);
+                px = qx;
+                py = qy;
+            }
+        }
         if (length < 38 * scale_ || strength <= 0) {
             return;
         }
-        const bool curve = !straight && length >= 56 * scale_;
-        const Bent path = BentPath(x, y, tx, ty, curve, bend);
+        const bool curve = !along && !straight && length >= 56 * scale_;
+        const Bent path = along ? *along : BentPath(x, y, tx, ty, curve, bend);
         const double tail = std::fmin(0.18, 33.0 * scale_ / length);
         const float opacity = (0.38f + 0.62f * strength) * (selected ? 1.0f : 0.72f);
         const unsigned glow = dusk ? (selected ? 0xff8052 : 0xbcb9ff) : (selected ? 0x55ffda : 0x82ceff);
@@ -5734,7 +5749,7 @@ class VectorCanvas {
             }
             double a = x + dx * (curve ? t * (1.02 + t * (-0.06 + 0.04 * t)) : t);
             double b = y + dy * (curve ? t * t * (3 - 2 * t) : t);
-            if (bend != 0) {
+            if (along || bend != 0) {
                 path.At(t, a, b);
             }
             const float weight = 1.0f - i / 13.0f;
@@ -5804,6 +5819,22 @@ class VectorCanvas {
             for (int side : {-1, 1}) {
                 Stroke(ax, ay, ax - (7 * ux + side * 4 * uy) * scale_, ay - (7 * uy - side * 4 * ux) * scale_, rgb, 1.8f);
             }
+        }
+    }
+    /// A link along a loop between touching circles (LoopOf); its arrow at the loop's middle, where it runs across.
+    void LoopLink(const Bent& path, unsigned rgb, float weight, bool dotted, bool directed) {
+        if (!Curve(path.x0, path.y0, path.x1, path.y1, path.x2, path.y2, path.x3, path.y3, rgb, weight, dotted ? Dashed : Solid)) {
+            double px = path.x0, py = path.y0;
+            for (int k = 1; k <= 24; ++k) {
+                double qx = 0, qy = 0;
+                path.At(k / 24.0, qx, qy);
+                Stroke(px, py, qx, qy, rgb, weight);
+                px = qx;
+                py = qy;
+            }
+        }
+        if (directed) {
+            BentArrow(path, 0.5, rgb, 7, 4, 3, 1.8f);
         }
     }
 
@@ -7513,6 +7544,80 @@ class TapView final : public EditorSurface {
         }
         const double spacing = (Modern ? 10.0 : Wide ? 8.0 : 6.0) * host_.Scale();
         return count < 2 ? 0.0 : (rank - (count - 1) / 2.0) * spacing * (1.0 - nodes.bloom[band]);
+    }
+    /// The link into `band` when the circles at its ends touch - a tap fed by another of its own stack (no line at all),
+    /// or by a neighbour a small sector away, or open beside it under the mouse: a straight line would lie under them, so
+    /// it loops out through free space and back (graph::LoopPath) - inside the frame, clear of the names of pan and time
+    /// and of the other lines at its ends. Loops out of one source part in a fan. False for every other link: it goes
+    /// straight or bows (LinkBend).
+    bool LinkLoop(const GraphFrame& frame, const GraphNodes& nodes, int band, VectorCanvas::Bent& path) const {
+        const int parent = nodes.parent[band];
+        if (parent < 0 || nodes.tray[parent] || nodes.tray[band]) {
+            return false;
+        }
+        const double least = 0.8 * NodeRadius();
+        const auto looped = [&](int from, int i) {
+            return from >= 0 && !nodes.tray[from] && !nodes.tray[i]
+                && graph::HiddenLink(nodes.x[from], nodes.y[from], ReachOf(nodes, from), nodes.x[i], nodes.y[i], ReachOf(nodes, i), least);
+        };
+        if (!looped(parent, band)) {
+            return false;
+        }
+        int count = 0, rank = 0;
+        for (int i = 0; i < ud::kBands; ++i) {
+            if (nodes.parent[i] == parent && looped(parent, i)) {
+                rank += i < band ? 1 : 0;
+                ++count;
+            }
+        }
+        // The names of pan over the frame end 19 above it in Modern, 10 in Wide, on its top line in Compact; those of
+        // time end 23, 18 and 14 left of it; on the right the box ends 38 beyond it in Modern, 52 in Compact. Below the
+        // frame: IN and the tray.
+        graph::LoopRoom room;
+        room.left = frame.left - Px(Modern ? 18 : Wide ? 14 : 13);
+        room.right = frame.right + Px(Modern ? 30 : Wide ? 20 : 30);
+        room.top = frame.top - (Modern ? Px(17) : Wide ? Px(8) : 0);
+        room.bottom = frame.bottom - Px(2);
+        // The other lines at the loop's ends, each the way it leaves there: a route in Modern leaves level; a circle open
+        // under the mouse has a dotted line back to its true point.
+        const double sx = nodes.x[parent], sy = nodes.y[parent], tx = nodes.x[band], ty = nodes.y[band];
+        const double close_by = 1.5 * host_.Scale();
+        const auto here = [&](double x, double y) { return std::hypot(x - sx, y - sy) <= close_by || std::hypot(x - tx, y - ty) <= close_by; };
+        const auto line = [&](double x0, double y0, double x1, double y1, bool curved, double bend) {
+            const bool from_here = here(x0, y0), to_here = here(x1, y1);
+            if (from_here == to_here) {
+                return;
+            }
+            const VectorCanvas::Bent b = VectorCanvas::BentPath(x0, y0, x1, y1, curved, bend);
+            double ux = from_here ? b.x1 - b.x0 : b.x2 - b.x3, uy = from_here ? b.y1 - b.y0 : b.y2 - b.y3;
+            if (std::hypot(ux, uy) < 1e-6) {
+                ux = from_here ? x1 - x0 : x0 - x1;
+                uy = from_here ? y1 - y0 : y0 - y1;
+            }
+            room.Busy(ux, uy);
+        };
+        const auto& patch = state_.seen.patch;
+        for (int i = 0; i < ud::kBands; ++i) {
+            if (nodes.tray[i]) {
+                continue;
+            }
+            const int from = nodes.parent[i];
+            if (!looped(from, i)) {
+                const double fx = from < 0 ? frame.in_x() : nodes.x[from], fy = from < 0 ? frame.in_y() : nodes.y[from];
+                const bool curved = Modern && patch.band[i].on && !nodes.opened[i] && std::hypot(nodes.x[i] - fx, nodes.y[i] - fy) >= 56 * host_.Scale();
+                line(fx, fy, nodes.x[i], nodes.y[i], curved, LinkBend(nodes, i));
+            }
+            const int head = ud::GroupHead(patch, i);
+            if (head != i && !nodes.tray[head]) {
+                line(nodes.x[head], nodes.y[head], nodes.x[i], nodes.y[i], false, 0.0);
+            }
+            if (nodes.bloom[i] > 0.0) {
+                line(nodes.x[i], nodes.y[i], nodes.tx[i], nodes.ty[i], false, 0.0);
+            }
+        }
+        path = VectorCanvas::LoopOf(graph::LoopPath(sx, sy, ReachOf(nodes, parent), tx, ty, ReachOf(nodes, band), 1.2 * NodeRadius(),
+                                                    (rank - (count - 1) / 2.0) * 0.7, room));
+        return true;
     }
 
     /// The tap whose circle is at (x, y). Circles may overlap by a small sector: the selected tap, drawn on top,
@@ -10306,8 +10411,13 @@ class TapView final : public EditorSurface {
                 const int head = ud::GroupHead(state_.seen.patch, i);
                 const auto& band = state_.seen.patch.band[i];
                 const unsigned ink = nodes.opened[i] ? WideFinish::link_opened : route[i] ? Colours().accent : band.on ? WideFinish::link : Colours().quiet;
-                g.Link(p < 0 ? frame.in_x() : nodes.x[p], p < 0 ? frame.in_y() : nodes.y[p], nodes.x[i], nodes.y[i],
-                       ink, route[i] ? 2.2f : 1.35f, nodes.opened[i] || !band.on, true, LinkBend(nodes, i));
+                VectorCanvas::Bent loop{};
+                if (LinkLoop(frame, nodes, i, loop)) {
+                    g.LoopLink(loop, ink, route[i] ? 2.2f : 1.35f, nodes.opened[i] || !band.on, true);
+                } else {
+                    g.Link(p < 0 ? frame.in_x() : nodes.x[p], p < 0 ? frame.in_y() : nodes.y[p], nodes.x[i], nodes.y[i],
+                           ink, route[i] ? 2.2f : 1.35f, nodes.opened[i] || !band.on, true, LinkBend(nodes, i));
+                }
                 if (i != head && !nodes.tray[head]) {
                     g.Link(nodes.x[head], nodes.y[head], nodes.x[i], nodes.y[i], WideFinish::group_link, 1.3f, true, false);
                 }
@@ -10872,7 +10982,12 @@ class TapView final : public EditorSurface {
                 const double y = parent < 0 ? frame.in_y() : nodes.y[parent];
                 const unsigned ink = nodes.opened[i] ? Toned(Mod::link_opened) : route[i] ? Colours().accent : i == under_node_ ? Toned(Mod::link_hot) : Toned(Mod::link);
                 const double bend = LinkBend(nodes, i);
-                if (!patch.band[i].on || nodes.opened[i]) {
+                VectorCanvas::Bent loop{};
+                const bool looped = LinkLoop(frame, nodes, i, loop);
+                if (looped) {
+                    const bool dotted = !patch.band[i].on || nodes.opened[i];
+                    g.LoopLink(loop, ink, dotted ? 1.6f : route[i] ? 2.55f : 1.45f, dotted, true);
+                } else if (!patch.band[i].on || nodes.opened[i]) {
                     g.Link(x, y, nodes.x[i], nodes.y[i], ink, 1.6f, true, true, bend);
                 } else {
                     g.Route(x, y, nodes.x[i], nodes.y[i], ink, route[i] ? 2.55f : 1.45f, bend);
@@ -10881,7 +10996,7 @@ class TapView final : public EditorSurface {
                 if (moving_ && pulse.duration && patch.band[i].on && patch.band[head].input_on && pulse.head == head
                     && pulse.source == patch.band[head].connect && !wiring_ && drag_ != Drag::Connect) {
                     g.Signal(x, y, nodes.x[i], nodes.y[i], pulse.phase, pulse.strength,
-                             plugin_.motion().brightness * 0.01f, route[i], nodes.opened[i], Dusk() || Cover(), bend);
+                             plugin_.motion().brightness * 0.01f, route[i], nodes.opened[i], Dusk() || Cover(), bend, looped ? &loop : nullptr);
                 }
                 if (head != i && !nodes.tray[head]) {
                     g.Link(nodes.x[head], nodes.y[head], nodes.x[i], nodes.y[i], Toned(Mod::group_link), 1.4f, true, false);
@@ -13103,6 +13218,16 @@ class TapView final : public EditorSurface {
         graphics_.Curve(path.x0, path.y0, path.x1, path.y1, path.x2, path.y2, path.x3, path.y3, pen_.colour,
                         pen_.width / static_cast<float>(host_.Scale()), pen_.style);
     }
+    /// A line with the current pen along a loop between touching circles (LinkLoop), or bowed as VBentLine.
+    void VLinkLine(const GraphFrame& frame, const GraphNodes& nodes, int band, double from_x, double from_y, double bend) {
+        VectorCanvas::Bent loop{};
+        if (!LinkLoop(frame, nodes, band, loop)) {
+            VBentLine(from_x, from_y, nodes.x[band], nodes.y[band], bend);
+            return;
+        }
+        graphics_.Curve(loop.x0, loop.y0, loop.x1, loop.y1, loop.x2, loop.y2, loop.x3, loop.y3, pen_.colour,
+                        pen_.width / static_cast<float>(host_.Scale()), pen_.style);
+    }
     /// A line with the current pen, from and to whole pixels as GDI drew it.
     void VLine(double from_x, double from_y, double to_x, double to_y) {
         graphics_.Line(std::floor(from_x + 0.5), std::floor(from_y + 0.5), std::floor(to_x + 0.5), std::floor(to_y + 0.5),
@@ -13170,13 +13295,13 @@ class TapView final : public EditorSurface {
             const double bend = LinkBend(nodes, band);
             if (nodes.opened[band]) {
                 pen_ = VPen{kHues[3], static_cast<float>(1), V::Dashed};
-                VBentLine(from_x, from_y, nodes.x[band], nodes.y[band], bend);
+                VLinkLine(frame, nodes, band, from_x, from_y, bend);
             } else if (!params.on) {
                 pen_ = VPen{DimInkColour(), static_cast<float>(1), V::Dotted};
-                VBentLine(from_x, from_y, nodes.x[band], nodes.y[band], bend);
+                VLinkLine(frame, nodes, band, from_x, from_y, bend);
             } else {
                 pen_ = VPen{Mix(kHues[head], 0.55), static_cast<float>(Px(2)), V::Solid};
-                VBentLine(from_x, from_y, nodes.x[band], nodes.y[band], bend);
+                VLinkLine(frame, nodes, band, from_x, from_y, bend);
             }
         }
         // The bands of a group: one delay line, read at each band's TAP - a dotted line from the head to each.

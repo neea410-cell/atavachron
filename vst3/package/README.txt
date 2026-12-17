@@ -1,4 +1,4 @@
-Atavachron 0.4.4 - eight-line modulation delay
+Atavachron 0.4.5 - eight-line modulation delay
 VST3 plug-in for Windows, 64-bit - by Arcane Harmonics
 
 Atavachron is a free delay with eight independent delay lines. Each line has its own time,

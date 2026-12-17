@@ -9,6 +9,8 @@
 // A dragged circle (`fixed`) never moves; whatever it touches gives way to it.
 // Hovered, a group of touching circles opens for a moment (Bloom): each tap a circle of its own, a dotted line back
 // to its true point - so that the one wanted can be picked.
+// A link between circles that touch would lie under them - one from a tap into another of its own stack has no length at
+// all. Such a link loops out through free space and back (LoopPath).
 //
 // Plain C++ without the plug-in: vst3_check.cpp tests the geometry directly.
 #pragma once
@@ -24,6 +26,133 @@ constexpr double kShare = 0.77;
 
 /// A stack of `count` taps on one point: one circle, larger for three and more so that all numbers fit.
 inline double StackRadius(double radius, int count) { return count > 2 ? radius * (1.0 + 0.28 * (count - 2)) : radius; }
+
+/// A cubic Bezier from (x0, y0) to (x3, y3).
+struct Cubic {
+    double x0, y0, x1, y1, x2, y2, x3, y3;
+    void At(double t, double& x, double& y) const {
+        const double mt = 1.0 - t;
+        x = mt * mt * mt * x0 + 3.0 * mt * mt * t * x1 + 3.0 * mt * t * t * x2 + t * t * t * x3;
+        y = mt * mt * mt * y0 + 3.0 * mt * mt * t * y1 + 3.0 * mt * t * t * y2 + t * t * t * y3;
+    }
+};
+
+/// Whether a straight link from the circle at (sx, sy) of radius `rs` to the one at (tx, ty) of radius `rt` shows less
+/// than `least` between their edges: the circles touch, or nearly - or they are one stack.
+inline bool HiddenLink(double sx, double sy, double rs, double tx, double ty, double rt, double least) {
+    return std::hypot(tx - sx, ty - sy) - rs - rt < least;
+}
+
+/// Where a loop may go: the part of the map it must stay in (the names of pan and time lie outside), and the ways the
+/// other lines leave the place it starts from (unit vectors, any length given) - a loop does not lie along them.
+struct LoopRoom {
+    static constexpr int kMostBusy = 24;
+    double left = -1e9, right = 1e9, top = -1e9, bottom = 1e9;
+    int busy = 0;
+    double bx[kMostBusy] = {}, by[kMostBusy] = {};
+    void Busy(double dx, double dy) {
+        const double length = std::hypot(dx, dy);
+        if (length > 1e-9 && busy < kMostBusy) {
+            bx[busy] = dx / length;
+            by[busy] = dy / length;
+            ++busy;
+        }
+    }
+};
+
+/// Such a link as a loop: out of the source circle, round through free space and into the target, its middle `clearance`
+/// beyond the edge of the larger circle. It goes the first way that stays in `room` and keeps 60 degrees from the other
+/// lines there:
+///   - out of a stack (a tap fed by another on its own point) up first - the way it really differs: later, by less than a
+///     pixel -, then up and to the left (the circle behind a stack peeks out up and to the right), up and to the right,
+///     to the side towards the middle of the map, the other side, down towards the middle, down away from it, down.
+///     Round, so that it leaves and enters the circle well apart.
+///   - between two circles apart it bows off the line that joins them: up where they stand side by side, towards the
+///     middle where one stands above the other - or the other way.
+/// Where no way is free it takes the one in the room farthest from the nearest line; where none stays in the room (the
+/// circles themselves stand past its edge), the one farthest from the nearest line. `fan` turns it then (radians), so
+/// that loops from one source part. It runs at its middle from the source's side to the target's - out of a stack going
+/// up, left to right.
+inline Cubic LoopPath(double sx, double sy, double rs, double tx, double ty, double rt, double clearance, double fan, const LoopRoom& room) {
+    const double dx = tx - sx, dy = ty - sy, length = std::hypot(dx, dy);
+    const double reach = (rs > rt ? rs : rt) + clearance;     // from the middle between the centres to the loop's middle
+    const double cx = (sx + tx) / 2.0, cy = (sy + ty) / 2.0;
+    const double middle = (room.left + room.right) / 2.0;
+    const bool stack = length <= 1.0;
+    const double width = stack ? 1.2 : 0.62;                  // control points apart, a share of how far out they stand
+    const double out = reach / 0.75;                          // a cubic's middle lies 3/4 of the way to its control points
+    const double side = out * width;
+    const auto path = [&](double nx, double ny, double turn) {
+        // the way it runs at its middle: from source to target, or for a stack a quarter turn on from the way out
+        double mx = stack ? -ny : dx / length, my = stack ? nx : dy / length;
+        const double c = std::cos(turn), s = std::sin(turn);
+        const double fx = nx * c - ny * s, fy = nx * s + ny * c;
+        const double gx = mx * c - my * s, gy = mx * s + my * c;
+        return Cubic{sx, sy, sx + out * fx - side * gx, sy + out * fy - side * gy, tx + out * fx + side * gx, ty + out * fy + side * gy, tx, ty};
+    };
+    const auto inside = [&](const Cubic& loop) {
+        for (int k = 1; k < 16; ++k) {
+            double x = 0.0, y = 0.0;
+            loop.At(k / 16.0, x, y);
+            if (x < room.left || x > room.right || y < room.top || y > room.bottom) {
+                return false;
+            }
+        }
+        return true;
+    };
+    // How close the nearest line comes: the cosine of the angle to it (-1 with none).
+    const auto nearest = [&](double nx, double ny) {
+        double most = -1.0;
+        for (int i = 0; i < room.busy; ++i) {
+            const double along = nx * room.bx[i] + ny * room.by[i];
+            most = along > most ? along : most;
+        }
+        return most;
+    };
+    double ways[8][2] = {};
+    int count = 0;
+    const double towards = middle >= cx ? 1.0 : -1.0;
+    if (stack) {
+        constexpr double k = 0.70710678118654752;
+        const double list[8][2] = {{0.0, -1.0}, {-k, -k}, {k, -k}, {towards, 0.0}, {-towards, 0.0}, {towards * k, k}, {-towards * k, k}, {0.0, 1.0}};
+        for (const auto& way : list) {
+            ways[count][0] = way[0];
+            ways[count][1] = way[1];
+            ++count;
+        }
+    } else {
+        double nx = dy / length, ny = -dx / length;
+        const bool flip = std::fabs(dx) >= std::fabs(dy) ? ny > 0.0 : nx * (middle - cx) < 0.0;
+        if (flip) {
+            nx = -nx;
+            ny = -ny;
+        }
+        ways[0][0] = nx;
+        ways[0][1] = ny;
+        ways[1][0] = -nx;
+        ways[1][1] = -ny;
+        count = 2;
+    }
+    int chosen = -1, roomy = -1, any = 0;
+    double roomy_nearest = 2.0, any_nearest = 2.0;
+    for (int i = 0; i < count && chosen < 0; ++i) {
+        const double close = nearest(ways[i][0], ways[i][1]);
+        if (close < any_nearest) {
+            any = i;
+            any_nearest = close;
+        }
+        if (inside(path(ways[i][0], ways[i][1], 0.0))) {
+            if (close <= 0.5) {                               // 60 degrees or more from every line
+                chosen = i;
+            } else if (close < roomy_nearest) {
+                roomy = i;
+                roomy_nearest = close;
+            }
+        }
+    }
+    const int way = chosen >= 0 ? chosen : roomy >= 0 ? roomy : any;
+    return path(ways[way][0], ways[way][1], fan);
+}
 
 /// The layout for `count` circles of `radius` (device pixels). `x`/`y` hold the true points and receive the drawn
 /// ones; `use[i]` false leaves a circle out (the tray of taps that are off). `stack[i]` receives the lowest tap of

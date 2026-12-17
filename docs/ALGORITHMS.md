@@ -429,6 +429,27 @@ A dotted line leads back to each true point.
 **Links** into one stack would lie on top of each other, so each bends to its own side: cubic Béziers whose control
 points are pushed by $`(k - (n-1)/2) \cdot 10`$ px for the $`k`$-th of $`n`$ links, which straightens as the group opens.
 
+**Loops.** A link whose two circles touch would lie under them: a line fed by another line in its own stack (a link of
+no length), a neighbour a small sector away, or the pair of an opened group. A link counts as hidden when less than
+$`0.8r`$ of a straight line would show between the circles. Such a link is drawn as a loop out of the source circle
+$`S`$ and back into the target $`T`$:
+
+```math
+P_1 = S + a\,\mathbf{n} - w\,\mathbf{m}, \qquad P_2 = T + a\,\mathbf{n} + w\,\mathbf{m}, \qquad a = \frac{r_{max} + 1.2r}{0.75}
+```
+
+$`\mathbf{n}`$ is the direction the loop goes out, and $`\mathbf{m}`$ the direction it runs at its middle (from source to target;
+for a stack, a quarter turn from $`\mathbf{n}`$). The middle of the curve lies $`r_{max} + 1.2r`$ from the midpoint of the
+centres along $`\mathbf{n}`$. For a stack $`w = 1.2a`$: a round loop whose legs leave about 50° to either side. Between two
+circles $`w = 0.62a`$. For a stack the candidate directions, in order, are: up (the fed line is heard later), up-left
+(the edge of the second circle behind a stack shows up and to the right), up-right, sideways towards the middle of the
+map, the other side, down-towards, down-away, down. Between two circles the candidates are the perpendicular pointing
+up (or towards the middle when one stands above the other) and its opposite. The first candidate wins whose curve
+stays inside the frame, clear of the pan and time labels, and keeps at least 60° from every other line at its ends:
+the links' end tangents (a route in Modern leaves level), group links, and the dotted lines of an opened group. If no
+candidate qualifies, the one in the frame farthest from the nearest line wins; if none fits, the one farthest from the
+nearest line. Loops from one source fan out by 0.7 rad steps, and the flow animation travels along the loop.
+
 **Signal-flow animation.** The audio thread records, per line, the block peak of the signal entering the line and
 publishes it through an atomic; it does no timing and no drawing. The UI turns a new peak into a pulse with strength
 $`\mathrm{clamp}(1 + \log_{10}(peak)/3,\ 0,\ 1)`$ (0 dB is 1, −60 dB is 0). A pulse travels along its link in

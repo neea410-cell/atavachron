@@ -2,7 +2,7 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<title>Atavachron 0.4.4 — руководство пользователя</title>
+<title>Atavachron 0.4.5 — руководство пользователя</title>
 <link rel="stylesheet" href="guide.css">
 </head>
 <body>
@@ -18,7 +18,7 @@
   <div class="title">Руководство пользователя</div>
   <div class="subtitle">Восьмилинейный модуляционный дилей · VST3 · Windows 64-bit</div>
   <img src="images/cover.png" alt="Atavachron в виде Modern с палитрой Atavachron">
-  <div class="meta"><span>Версия 0.4.4</span><span>© 2026 Arcane Harmonics · бесплатная программа</span></div>
+  <div class="meta"><span>Версия 0.4.5</span><span>© 2026 Arcane Harmonics · бесплатная программа</span></div>
 </section>
 
 <section class="contents">
@@ -315,6 +315,15 @@
 <div class="pair">
   <figure><img src="images/map-stack.png" alt="Стопка линий"><figcaption>Линии 5 и 6 в одной точке.</figcaption></figure>
   <figure><img src="images/map-bloom.png" alt="Раскрытая стопка"><figcaption>Та же пара раскрыта под мышью.</figcaption></figure>
+</div>
+<p>Линия, которую питает другая линия в той же точке, соединена с ней связью нулевой длины. Так, в
+<span class="ui">Stereo Flanger + Stereo Delay</span> линия 1 слушает линию 3 и звучит на 4 мс позже неё. Такая связь
+рисуется маленькой петлёй со стрелкой: она выходит из кружка и возвращается в него. Петля идёт вверх, если там есть
+место (питаемая линия звучит позже), иначе туда, где из кружка не выходят другие линии. В раскрытой группе петля
+соединяет два кружка.</p>
+<div class="pair">
+  <figure><img src="images/map-loop.png" alt="Петля на стопке"><figcaption>Линию 1 питает линия 3: петля на стопке 1&middot;3.</figcaption></figure>
+  <figure><img src="images/map-loop-open.png" alt="Раскрытая петля"><figcaption>Раскрыто: петля идёт от 3 к 1.</figcaption></figure>
 </div>
 <h3>Инспектор</h3>
 <p>Кнопки 1–8 выбирают линию; двойной щелчок по кнопке включает или выключает её. <span class="ui">Solo</span> и

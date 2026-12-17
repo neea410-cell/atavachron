@@ -4956,6 +4956,85 @@ void CheckGraphSpread() {
             && std::fabs(std::hypot(x[1] - x[0], y[1] - y[0]) - 32) < 1e-6 && x[3] == 300 && y[3] == 200;
         Report(arc, "Map bloom: three on one point open on an arc, the middle one above; others stay");
     }
+    // Links between touching circles loop out through free space (0.4.5).
+    {
+        const auto clear_of = [](const graph::Cubic& c, double x, double y, double r) {
+            double farthest = 0;
+            for (int k = 0; k <= 64; ++k) {
+                double px = 0, py = 0;
+                c.At(k / 64.0, px, py);
+                farthest = std::max(farthest, std::hypot(px - x, py - y) - r);
+            }
+            return farthest;
+        };
+        // a map from 0 to 600 (its middle at 300), from `top` down to 1000
+        const auto room_of = [](double top) {
+            graph::LoopRoom room;
+            room.left = 0;
+            room.right = 600;
+            room.top = top;
+            room.bottom = 1000;
+            return room;
+        };
+        const auto middle_of = [](const graph::Cubic& c, double& x, double& y) { c.At(0.5, x, y); };
+        const bool hidden = graph::HiddenLink(100, 200, 15, 100, 200, 15, 12) && graph::HiddenLink(100, 200, 15, 123, 200, 15, 12)
+            && graph::HiddenLink(100, 200, 15, 138, 200, 15, 12) && !graph::HiddenLink(100, 200, 15, 150, 200, 15, 12);
+        Report(hidden, "Map loop: a link is hidden in a stack, between touching circles and 8 apart; not 20 apart");
+        // out of a stack: from the centre back to it, its middle straight up 18 beyond the circle, the two legs apart
+        const graph::Cubic up = graph::LoopPath(100, 200, 15, 100, 200, 15, 18, 0, room_of(0));
+        double mx = 0, my = 0, ax = 0, ay = 0, bx = 0, by = 0;
+        middle_of(up, mx, my);
+        up.At(0.2, ax, ay);
+        up.At(0.8, bx, by);
+        const bool stack_up = up.x0 == 100 && up.y0 == 200 && up.x3 == 100 && up.y3 == 200 && std::fabs(mx - 100) < 1e-9
+            && std::fabs(my - 167) < 1e-9 && ax < 100 - 8 && bx > 100 + 8 && ay < 200 - 15 && by < 200 - 15;
+        Report(stack_up, "Map loop: out of a stack it rises straight up to %.1f, round (legs at x %.1f and %.1f)", my, ax, bx);
+        // a line up and to the right of the stack: the loop goes up and to the left; one up-left: up-right; one straight
+        // up: neither diagonal keeps 60 degrees from it - to the side towards the middle
+        graph::LoopRoom up_right_busy = room_of(0), up_left_busy = room_of(0), up_busy = room_of(0);
+        up_right_busy.Busy(1, -1);
+        up_left_busy.Busy(-1, -1);
+        up_busy.Busy(0, -40);
+        middle_of(graph::LoopPath(100, 200, 15, 100, 200, 15, 18, 0, up_right_busy), mx, my);
+        const bool up_left = std::fabs(mx - (100 - 33 * 0.70710678)) < 1e-6 && std::fabs(my - (200 - 33 * 0.70710678)) < 1e-6;
+        middle_of(graph::LoopPath(100, 200, 15, 100, 200, 15, 18, 0, up_left_busy), ax, ay);
+        const bool up_right = std::fabs(ax - (100 + 33 * 0.70710678)) < 1e-6 && ay < 200 - 20;
+        middle_of(graph::LoopPath(100, 200, 15, 100, 200, 15, 18, 0, up_busy), bx, by);
+        Report(up_left && up_right && std::fabs(bx - 133) < 1e-9 && std::fabs(by - 200) < 1e-9,
+               "Map loop: beside another line it goes the next free way: up-left (%.1f, %.1f), up-right, towards the middle (%.1f, %.1f)", mx, my, bx,
+               by);
+        // at the top of the map it leans towards the middle, from either side
+        middle_of(graph::LoopPath(100, 200, 15, 100, 200, 15, 18, 0, room_of(180)), mx, my);
+        const bool leans = std::fabs(mx - 133) < 1e-9 && std::fabs(my - 200) < 1e-9;
+        middle_of(graph::LoopPath(500, 200, 15, 500, 200, 15, 18, 0, room_of(180)), mx, my);
+        Report(leans && std::fabs(mx - 467) < 1e-9, "Map loop: at the top a stack's loop leans towards the middle, from either side");
+        // Expert Wide's hard-left stack at the top: no room above or to the left, its line to IN down and to the right -
+        // the loop goes down
+        graph::LoopRoom wall = room_of(190);
+        wall.left = 86;
+        wall.Busy(0.946, 0.324);
+        middle_of(graph::LoopPath(100, 200, 12, 100, 200, 12, 14.4, 0, wall), mx, my);
+        Report(std::fabs(mx - 100) < 1e-9 && std::fabs(my - 226.4) < 1e-9,
+               "Map loop: at the top beside the left edge, its line down to the right - the loop goes down (%.1f, %.1f)", mx, my);
+        // side by side: it bows up, clear of both circles; one above the other: towards the middle
+        const graph::Cubic beside = graph::LoopPath(88, 200, 15, 112, 200, 15, 18, 0, room_of(0));
+        middle_of(beside, mx, my);
+        const bool bows_up = std::fabs(mx - 100) < 1e-9 && std::fabs(my - 167) < 1e-9 && clear_of(beside, 88, 200, 15) >= 18
+            && clear_of(beside, 112, 200, 15) >= 18;
+        middle_of(graph::LoopPath(100, 212, 15, 100, 188, 15, 18, 0, room_of(0)), mx, my);
+        const bool towards = std::fabs(mx - 133) < 1e-9 && std::fabs(my - 200) < 1e-9;
+        middle_of(graph::LoopPath(500, 212, 15, 500, 188, 15, 18, 0, room_of(0)), mx, my);
+        Report(bows_up && towards && std::fabs(mx - 467) < 1e-9,
+               "Map loop: side by side it bows up clear of both; one above the other, towards the middle of the map");
+        // side by side at the top: down instead; two loops from one source into one stack part
+        middle_of(graph::LoopPath(88, 200, 15, 112, 200, 15, 18, 0, room_of(180)), mx, my);
+        const bool down = std::fabs(my - 233) < 1e-9;
+        double fx = 0, fy = 0, sx = 0, sy = 0;
+        middle_of(graph::LoopPath(100, 200, 15, 100, 200, 15, 18, -0.35, room_of(0)), fx, fy);
+        middle_of(graph::LoopPath(100, 200, 15, 100, 200, 15, 18, 0.35, room_of(0)), sx, sy);
+        Report(down && fx < 100 - 8 && sx > 100 + 8 && std::fabs(fy - sy) < 1e-9,
+               "Map loop: at the top two circles side by side loop down; two loops out of one stack fan out (x %.1f, %.1f)", fx, sx);
+    }
 }
 
 /// Where a colour shows as a filled circle: the centre of its densest patch of pixels in `area`.
@@ -5432,6 +5511,195 @@ void CheckMapBloom(Module& module, HostContext& host, const Paths& paths) {
     const double k_distance = std::hypot(kx2 - kx, ky2 - ky);
     Report(k_found && k_open && std::fabs(k_distance - 30) < 6 && kx2 > kx + 8,
            "Map bloom Compact: tap 6 opens %.1f from the point, to the right %d", k_distance, kx2 > kx + 8);
+    close();
+}
+
+/// Links between touching circles (0.4.5). In 332, Stereo Flanger + Stereo Delay, tap 1 listens to tap 3 and is heard
+/// 4 ms after it: the two are one stack, "1·3", and the link from 3 to 1 had no length - one line seemed to lead to both.
+/// It loops out of the stack now. In Expert Wide, Modern and Compact the map with tap 1 on and with tap 1 off (in the
+/// tray) differ round the stack, outside its circles, by the loop alone; in Modern it rises above the stack.
+void CheckMapLoops(Module& module, HostContext& host, const Paths& paths) {
+    Instance plugin;
+    if (!plugin.Make(module, host, nullptr) || !plugin.Recall(PlaceOfName("332")) || !plugin.Start(48000.0)) {
+        Report(false, "Map loops: create processor");
+        return;
+    }
+    auto* controller = plugin.controller;
+    auto* view = controller->lpVtbl->createView(controller, "editor");
+    Frame frame;
+    frame.window = MakeHostWindow(1120, 700);
+    const auto close = [&]() {
+        if (view) {
+            view->lpVtbl->removed(view);
+            view->lpVtbl->setFrame(view, nullptr);
+            view->lpVtbl->release(view);
+        }
+        DestroyWindow(frame.window);
+        plugin.Stop();
+        plugin.Free();
+    };
+    if (!view || !frame.window) {
+        Report(false, "Map loops: create window");
+        close();
+        return;
+    }
+    void* scale_face = nullptr;
+    if (view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &scale_face) == Steinberg_kResultOk) {
+        auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(scale_face);
+        dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
+        dpi->lpVtbl->release(dpi);
+    }
+    view->lpVtbl->setFrame(view, frame.AsFrame());
+    view->lpVtbl->attached(view, frame.window, "HWND");
+    HWND child = GetWindow(frame.window, GW_CHILD);
+    if (!child) {
+        Report(false, "Map loops: window");
+        close();
+        return;
+    }
+    const auto save = [&](const char* name) {
+        const Picture pic = PictureOf(child, false);
+        png::WriteRgb(paths.folder + "\\" + name, pic.rgb.data(), pic.width, pic.height);
+        return pic;
+    };
+    const auto feed = [&]() {
+        float in[512], left[512], right[512];
+        for (int i = 0; i < 512; ++i) in[i] = 0.0f;
+        for (int i = 0; i < 4; ++i) plugin.Play(in, in, left, right, 512);
+        SendMessageW(child, WM_TIMER, 1, 0);
+    };
+    Pump(100);
+    const auto first_on = [&]() {
+        std::vector<std::pair<int, ud::Patch>> edits;
+        EditedIn(plugin.State(), &edits);
+        for (const auto& edit : edits) {
+            if (edit.first == 332) return edit.second.band[0].on;
+        }
+        return ud::kPedalPatches.patch[PlaceOfName("332")].band[0].on;
+    };
+    // What differs between the two pictures in the ring from `inner` to `outer` round (cx, cy), left of `right` from
+    // the centre: how many pixels, and where they lie on average from the centre.
+    struct Ring {
+        int count = 0;
+        double dx = 0, dy = 0;
+    };
+    const auto ring_difference = [](const Picture& with, const Picture& without, double cx, double cy, double inner, double outer, double right) {
+        Ring ring;
+        for (int y = static_cast<int>(cy - outer); y <= static_cast<int>(cy + outer); ++y) {
+            for (int x = static_cast<int>(cx - outer); x <= static_cast<int>(cx + outer); ++x) {
+                const double d = std::hypot(x - cx, y - cy);
+                if (d < inner || d > outer || x - cx > right || x < 0 || y < 0 || x >= with.width || y >= with.height) {
+                    continue;
+                }
+                const std::uint8_t* a = with.rgb.data() + (static_cast<std::size_t>(y) * with.width + x) * 3;
+                const std::uint8_t* b = without.rgb.data() + (static_cast<std::size_t>(y) * without.width + x) * 3;
+                if (std::abs(a[0] - b[0]) + std::abs(a[1] - b[1]) + std::abs(a[2] - b[2]) > 60) {
+                    ++ring.count;
+                    ring.dx += x - cx;
+                    ring.dy += y - cy;
+                }
+            }
+        }
+        if (ring.count) {
+            ring.dx /= ring.count;
+            ring.dy /= ring.count;
+        }
+        return ring;
+    };
+    // One look: tap 3 picked (the stack's top), the picture; tap 1 off by a double click on its number, tap 3 picked
+    // again, the picture; tap 1 back on. The stack is found by the colour of its circle. Before each picture the mouse
+    // leaves the tap's number. Modern names the picked tap's time in a tag 20 to the right of its circle when no other
+    // tap is near - for tap 3 alone, not in the stack -, so there only what lies left of it is compared: the loop
+    // reaches 16 to either side.
+    const auto rest = [&]() {
+        SendMessageW(child, WM_MOUSEMOVE, 0, MAKELPARAM(600, 450));
+        for (int tick = 0; tick < 4; ++tick) {
+            Sleep(30);
+            SendMessageW(child, WM_TIMER, 1, 0);
+        }
+    };
+    const auto compare = [&](const char* name, const char* off_name, const auto& select, const auto& toggle, RECT area, COLORREF fill,
+                             int tolerance, double inner, double outer, double right, Ring& ring, bool& restored) {
+        select(2);
+        feed();
+        rest();
+        const Picture with = save(name);
+        double cx = 0, cy = 0;
+        const bool found = DiscAt(with, area, fill, tolerance, cx, cy);
+        toggle(0);
+        feed();
+        const bool off = !first_on();
+        select(2);
+        feed();
+        rest();
+        const Picture without = save(off_name);
+        toggle(0);
+        feed();
+        restored = first_on();
+        select(2);
+        feed();
+        ring = ring_difference(with, without, cx, cy, inner, outer, right);
+        return found && off;
+    };
+
+    // Expert Wide: circles of 11.6, the one behind 4 up and right; the loop reaches 12 + 14.4 from the centre
+    const auto wide_select = [&](int band) { ClickAt(child, 194 + 120 * band, 301); };
+    const auto wide_toggle = [&](int band) { DoubleClickAt(child, 194 + 120 * band, 301); };
+    Ring wide;
+    bool wide_back = false;
+    const bool wide_ok = compare("map_loop_wide.png", "map_loop_wide_off.png", wide_select, wide_toggle, RECT{20, 90, 800, 280},
+                                 RGB(106, 241, 207), 6, 19, 33, 99, wide, wide_back);
+    Report(wide_ok && wide.count >= 20 && wide_back, "Map loop Wide: 3 -> 1 in the stack shows as a loop, %d pixels (at %.1f, %.1f), tap 1 back on %d",
+           wide.count, wide.dx, wide.dy, wide_back);
+
+    // Modern: circles of 15, the one behind 5 up and right, the picked ring at 19; the loop reaches 15 + 18 straight up
+    ClickAt(child, 1040, 30);
+    ClickAt(child, 1040, 141);
+    Pump(50);
+    const auto modern_select = [&](int band) { ClickAt(child, 754 + 42 * band + 19, 133); };
+    const auto modern_toggle = [&](int band) { DoubleClickAt(child, 754 + 42 * band + 19, 133); };
+    modern_select(2);
+    const Picture keys = PictureOf(child, false);
+    const std::uint8_t* key = keys.rgb.data() + (static_cast<std::size_t>(122) * keys.width + 754 + 42 * 2 + 6) * 3;
+    Ring modern;
+    bool modern_back = false;
+    const bool modern_ok = compare("map_loop_modern.png", "map_loop_modern_off.png", modern_select, modern_toggle, RECT{80, 130, 715, 470},
+                                   RGB(key[0], key[1], key[2]), 8, 24, 39, 18, modern, modern_back);
+    Report(modern_ok && modern.count >= 30 && modern.dy < -14 && std::fabs(modern.dx) < 8 && modern_back,
+           "Map loop Modern: 3 -> 1 in the stack loops straight up, %d pixels (at %.1f, %.1f), tap 1 back on %d", modern.count, modern.dx,
+           modern.dy, modern_back);
+    // the stack opened under the mouse: 3 and 1 side by side, 8 apart - the loop bows over the pair
+    const COLORREF modern_accent = RGB(key[0], key[1], key[2]);
+    double ox = 0, oy = 0, px3 = 0, py3 = 0;
+    const bool stack_found = DiscAt(PictureOf(child, false), RECT{80, 130, 715, 470}, modern_accent, 8, ox, oy);
+    const auto settle = [&](int x, int y) {
+        SendMessageW(child, WM_MOUSEMOVE, 0, MAKELPARAM(x, y));
+        for (int tick = 0; tick < 10; ++tick) {
+            Sleep(45);
+            SendMessageW(child, WM_TIMER, 1, 0);
+        }
+    };
+    settle(static_cast<int>(ox + 0.5), static_cast<int>(oy + 0.5));
+    const Picture opened = save("map_loop_modern_open.png");
+    const bool moved = DiscAt(opened, RECT{80, 130, 715, 470}, modern_accent, 8, px3, py3) && std::hypot(px3 - ox, py3 - oy) > 10;
+    settle(600, 450);
+    Report(stack_found && moved, "Map loop Modern: the stack opens under the mouse (tap 3 from %.1f, %.1f to %.1f, %.1f)", ox, oy, px3, py3);
+
+    // Compact: circles of 9 in their tap's colour, the one behind 3 up and right; the loop reaches 11 + 13.2
+    ClickAt(child, 1040, 30);
+    ClickAt(child, 1040, 93);
+    Pump(50);
+    const auto compact_select = [&](int band) { ClickAt(child, 88 + 66 * band + 20, 285); };
+    const auto compact_toggle = [&](int band) { DoubleClickAt(child, 88 + 66 * band + 20, 285); };
+    const double share = 0.35 + 0.065 * ud::kPedalPatches.patch[PlaceOfName("332")].band[2].level;
+    const auto part = [share](int from, int to) { return static_cast<int>(from + (to - from) * share + 0.5); };
+    const COLORREF third = RGB(part(28, GetRValue(kBandHues[2])), part(28, GetGValue(kBandHues[2])), part(34, GetBValue(kBandHues[2])));
+    Ring compact;
+    bool compact_back = false;
+    const bool compact_ok = compare("map_loop_compact.png", "map_loop_compact_off.png", compact_select, compact_toggle, RECT{14, 60, 614, 262},
+                                    third, 3, 15, 30, 99, compact, compact_back);
+    Report(compact_ok && compact.count >= 15 && compact_back, "Map loop Compact: 3 -> 1 in the stack shows as a loop, %d pixels (at %.1f, %.1f), tap 1 back on %d",
+           compact.count, compact.dx, compact.dy, compact_back);
     close();
 }
 
@@ -7545,6 +7813,7 @@ int main(int count, char** arguments) {
         CheckWide(module, host, paths);
         CheckMapNodes(module, host, paths);
         CheckMapBloom(module, host, paths);
+        CheckMapLoops(module, host, paths);
         CheckExpression(module, host, paths);
         CheckSupport(module, host, paths);
         CheckMatrixStates(module, host, paths);
