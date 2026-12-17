@@ -81,9 +81,11 @@ input L / R --DIRECT LEVEL, DIRECT PAN
   arrives exactly: a bypass is the input bit for bit.
 - **The plug-in** ([§12](docs/ALGORITHMS.md#12-the-plug-in)). VST3 implemented directly on Steinberg's C API, without the
   SDK; the audio thread never waits and never allocates; undo keeps whole snapshots.
-- **Verification** ([§14](docs/ALGORITHMS.md#14-verification)). Compile-time tests of the engine, an independent Python
-  model (impulse responses within $`10^{-7}`$), a bit-exact PC build, mutation testing (193 deliberate faults, all
-  caught), and `vst3_check` with over 200 checks of audio, state and window, plus Steinberg's validator and pluginval.
+- **Verification** ([§14](docs/ALGORITHMS.md#14-verification)). The engine's own test suite lives with the pedal's
+  firmware and is not part of this repository: compile-time tests, an independent Python model (impulse responses
+  within $`10^{-7}`$), a bit-exact PC build, mutation testing (193 deliberate faults, all caught). Here is `vst3_check`,
+  a small VST3 host with over 200 checks of audio, state and window; each release also passes Steinberg's validator
+  and pluginval.
 
 ## Building
 

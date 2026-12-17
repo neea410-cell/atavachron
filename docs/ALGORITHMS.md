@@ -504,7 +504,7 @@ suite, which lives with the pedal's firmware and is not part of this repository;
    truncated, a relay that switches before the mute - and checks that the tests catch every one. All 193 are caught.
 6. **The plug-in.** `vst3/vst3_check.cpp` is a small VST3 host. It loads the built DLL as a host does, opens its window
    and drives it with real Win32 mouse and keyboard messages, then checks the rendered pixels, the saved state bytes and
-   the audio: 204 checks, including bit-identity of the output with a headless instance of the pedal, state round
+   the audio: 214 checks, including bit-identity of the output with a headless instance of the pedal, state round
    trips with earlier state formats, and every layout at several sizes. Each release also passes Steinberg's VST3
    validator (537 tests) and pluginval at strictness 10.
 
