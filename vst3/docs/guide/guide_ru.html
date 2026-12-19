@@ -2,7 +2,7 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<title>Atavachron 0.4.5 — руководство пользователя</title>
+<title>Atavachron 0.5.0 — руководство пользователя</title>
 <link rel="stylesheet" href="guide.css">
 </head>
 <body>
@@ -16,9 +16,9 @@
     </div>
   </div>
   <div class="title">Руководство пользователя</div>
-  <div class="subtitle">Восьмилинейный модуляционный дилей · VST3 · Windows 64-bit</div>
+  <div class="subtitle">Восьмилинейный модуляционный дилей · VST3 · Windows 64-bit · Linux x86-64 (альфа)</div>
   <img src="images/cover.png" alt="Atavachron в виде Modern с палитрой Atavachron">
-  <div class="meta"><span>Версия 0.4.5</span><span>© 2026 Arcane Harmonics · бесплатная программа</span></div>
+  <div class="meta"><span>Версия 0.5.0</span><span>© 2026 Arcane Harmonics · бесплатная программа</span></div>
 </section>
 
 <section class="contents">
@@ -80,6 +80,24 @@
 </ol>
 <p>Чтобы удалить плагин, удалите эту папку. Пресеты останутся на месте: в ваших проектах и в пользовательском банке
 <code>%APPDATA%\Arcane Harmonics\Atavachron\user.bank</code>.</p>
+<h3>Linux (альфа)</h3>
+<p>Версия для Linux — тот же плагин: тот же звук, пресеты и виды; она лежит в отдельном архиве. Это альфа: она проходит
+те же автоматические проверки, что и версия для Windows (валидатор Steinberg, pluginval, собственные тесты звука и окна),
+и опробована в REAPER для Linux, но на настоящих рабочих столах ею пока пользовались мало.</p>
+<ul>
+  <li>64-битный x86-компьютер с glibc 2.29 или новее: Ubuntu 20.04, Debian 11, Fedora 30 и новее.</li>
+  <li>libX11 и libcairo — они есть в любом рабочем окружении. Окно плагина — окно X11; на рабочих столах Wayland хосты
+      показывают его через XWayland.</li>
+  <li>Задуманный вид дают шрифты Noto; без них используются DejaVu или шрифты системы.</li>
+</ul>
+<ol>
+  <li>Закройте хост.</li>
+  <li>Скопируйте папку <code>Atavachron.vst3</code> из архива для Linux в <code>~/.vst3/</code> (для всех пользователей —
+      в <code>/usr/lib/vst3/</code>).</li>
+  <li>Запустите хост и пересканируйте плагины.</li>
+</ol>
+<p>Пользовательский банк: <code>~/.config/Arcane Harmonics/Atavachron/user.bank</code>. Пожалуйста, сообщайте, что не
+работает — хост, дистрибутив и что произошло, — чтобы версия для Linux вышла из альфы.</p>
 
 <h2 id="quick" class="keep"><span class="num">3</span>Быстрый старт</h2>
 <ol>
@@ -402,8 +420,9 @@ Host sync светодиод следует темпу хоста.</p>
       сохранении плагин попросит выбрать пользовательскую ячейку, как всегда делает <b>Save as</b>.</li>
   <li><b>Revert</b> отменяет правки; <b>Empty</b> удаляет пользовательский пресет из ячейки (после вопроса).</li>
 </ul>
-<p>Банк лежит в <code>%APPDATA%\Arcane Harmonics\Atavachron\user.bank</code>, избранное — рядом. Скопируйте эти файлы,
-чтобы сделать резервную копию пресетов или перенести их на другой компьютер.</p>
+<p>Банк лежит в <code>%APPDATA%\Arcane Harmonics\Atavachron\user.bank</code> (в Linux —
+<code>~/.config/Arcane Harmonics/Atavachron/user.bank</code>), избранное — рядом. Скопируйте эти файлы, чтобы сделать
+резервную копию пресетов или перенести их на другой компьютер — банк одинаков в обеих системах.</p>
 
 <h2 id="compare"><span class="num">10</span>Сравнение, история и Mix Lock</h2>
 <h3>Сравнение A/B</h3>
@@ -577,7 +596,8 @@ cut при любом значении добавляет постоянную �
 <h2 id="faq"><span class="num">15</span>Вопросы и ответы</h2>
 <h4>Atavachron не появляется в хосте.</h4>
 <p>Проверьте, что папка называется <code>C:\Program Files\Common Files\VST3\Atavachron.vst3</code> и внутри есть
-<code>Contents\x86_64-win\Atavachron.vst3</code>; пересканируйте плагины в хосте. Atavachron работает только в 64-битных хостах.</p>
+<code>Contents\x86_64-win\Atavachron.vst3</code>; пересканируйте плагины в хосте. Atavachron работает только в 64-битных хостах.
+В Linux файл плагина — <code>~/.vst3/Atavachron.vst3/Contents/x86_64-linux/Atavachron.so</code>.</p>
 <h4>После переключения пресетов мои правки пропали.</h4>
 <p>Загрузка пресета загружает его сохранённую версию. Нажмите <kbd>Ctrl</kbd>+<kbd>Z</kbd>, чтобы вернуть правки, и
 сохраните их через <span class="ui">Save as ...</span>.</p>
@@ -589,7 +609,7 @@ cut при любом значении добавляет постоянную �
 <h4>Добавляет ли Atavachron задержку? Нужна ли особая частота дискретизации?</h4>
 <p>Нет. Задержка нулевая, частота дискретизации любая.</p>
 <h4>Есть ли версия для Mac?</h4>
-<p>Пока нет. Сейчас Atavachron работает только в Windows.</p>
+<p>Пока нет. Atavachron работает в Windows, а в Linux — как альфа-версия.</p>
 <h4>Окно не помещается на экран.</h4>
 <p>Щёлкните правой кнопкой уголок в правом нижнем углу и выберите размер поменьше или переключитесь на Expert Compact.</p>
 

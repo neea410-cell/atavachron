@@ -65,6 +65,7 @@
 #pragma clang diagnostic pop
 #endif
 
+#if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -77,6 +78,20 @@
 #include <windows.h>
 #include <d2d1.h>
 #include <dwrite.h>
+#else
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
+#include <sched.h>
+#include <spawn.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "platform_posix.h"
+#include "platform_x11.h"
+extern char** environ;
+#endif
 #include <xmmintrin.h>
 
 namespace {
@@ -91,6 +106,314 @@ inline std::uint64_t NowMs() {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
 }
+
+// ---- what the plug-in asks of the operating system ------------------------------------------------------------------------
+// Files, folders and the environment, by wide names as Windows takes them (UTF-8 elsewhere); the time slice a waiting
+// thread gives away; small letters. Everything else of a platform is the window's (the View) and the canvas'.
+namespace os {
+
+enum class Read { Ok, Missing, Failed };
+
+#if defined(_WIN32)
+constexpr wchar_t kSeparator = L'\\';
+constexpr std::size_t kFirstFolder = 3;             // "C:\" is no folder to be made
+
+std::wstring Environment(const wchar_t* name) {
+    wchar_t value[MAX_PATH + 64] = {};
+    const DWORD length = GetEnvironmentVariableW(name, value, MAX_PATH);
+    return length > 0 && length < MAX_PATH ? std::wstring(value) : std::wstring();
+}
+/// Where a user's settings go: %APPDATA%.
+std::wstring ConfigFolder() { return Environment(L"APPDATA"); }
+bool Exists(const std::wstring& path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
+void MakeFolder(const std::wstring& path) { CreateDirectoryW(path.c_str(), nullptr); }      // there already: no matter
+void CopyIfAbsent(const std::wstring& from, const std::wstring& to) { CopyFileW(from.c_str(), to.c_str(), TRUE); }
+
+/// When the file was written last; zero when there is none.
+std::uint64_t Stamp(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA about = {};
+    if (path.empty() || !GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &about)) {
+        return 0;
+    }
+    return (static_cast<std::uint64_t>(about.ftLastWriteTime.dwHighDateTime) << 32) | about.ftLastWriteTime.dwLowDateTime;
+}
+
+/// A whole file, if it is shorter than `limit` bytes; others may read, write and delete it meanwhile.
+Read ReadWhole(const std::wstring& path, std::vector<unsigned char>& bytes, std::size_t limit) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? Read::Missing : Read::Failed;
+    }
+    LARGE_INTEGER size = {};
+    bool read = GetFileSizeEx(file, &size) && size.QuadPart >= 0 && static_cast<std::uint64_t>(size.QuadPart) < limit;
+    if (read) {
+        bytes.resize(static_cast<std::size_t>(size.QuadPart));
+        DWORD got = 0;
+        read = bytes.empty() || (ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &got, nullptr) && got == bytes.size());
+    }
+    CloseHandle(file);
+    return read ? Read::Ok : Read::Failed;
+}
+
+/// A file written whole beside its place and then put there, so that a reader finds the old one or the new one, never
+/// half of each. The file beside is held alone from Begin on: another writer of the same file fails meanwhile.
+class Replacement {
+  public:
+    ~Replacement() { Abandon(); }
+    bool Begin(const std::wstring& path) {
+        path_ = path;
+        beside_ = path + L".new";
+        file_ = CreateFileW(beside_.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        return file_ != INVALID_HANDLE_VALUE;
+    }
+    bool Commit(const unsigned char* bytes, std::size_t count) {
+        if (file_ == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        DWORD written = 0;
+        const bool whole = WriteFile(file_, bytes, static_cast<DWORD>(count), &written, nullptr) && written == count && FlushFileBuffers(file_);
+        CloseHandle(file_);
+        file_ = INVALID_HANDLE_VALUE;
+        if (!whole || !MoveFileExW(beside_.c_str(), path_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(beside_.c_str());
+            return false;
+        }
+        return true;
+    }
+    void Abandon() {
+        if (file_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(file_);
+            file_ = INVALID_HANDLE_VALUE;
+            DeleteFileW(beside_.c_str());
+        }
+    }
+
+  private:
+    std::wstring path_, beside_;
+    HANDLE file_ = INVALID_HANDLE_VALUE;
+};
+
+/// A line appended to a file (the checks' log of the links the window opens).
+void AppendLine(const std::wstring& path, const wchar_t* text) {
+    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    char line[256] = {};
+    const int length = WideCharToMultiByte(CP_UTF8, 0, text, -1, line, sizeof(line) - 2, nullptr, nullptr);
+    if (length > 0) {
+        line[length - 1] = '\n';
+        DWORD written = 0;
+        WriteFile(file, line, static_cast<DWORD>(length), &written, nullptr);
+    }
+    CloseHandle(file);
+}
+
+/// A text in small letters, as Windows lowers them.
+std::wstring Lower(std::wstring text) {
+    if (!text.empty()) CharLowerBuffW(text.data(), static_cast<DWORD>(text.size()));
+    return text;
+}
+
+/// The rest of this thread's time slice to another (a lock that is held for microseconds).
+void GiveTime() { SwitchToThread(); }
+
+#else
+constexpr wchar_t kSeparator = L'/';
+constexpr std::size_t kFirstFolder = 1;             // "/" is no folder to be made
+
+/// Wide (UTF-32) text as UTF-8, and back: file names and the environment are UTF-8 here.
+std::string Utf8(const std::wstring& text) {
+    std::string out;
+    for (const wchar_t wide : text) {
+        const std::uint32_t c = static_cast<std::uint32_t>(wide);
+        if (c < 0x80) {
+            out += static_cast<char>(c);
+        } else if (c < 0x800) {
+            out += static_cast<char>(0xC0 | (c >> 6));
+            out += static_cast<char>(0x80 | (c & 0x3F));
+        } else if (c < 0x10000) {
+            out += static_cast<char>(0xE0 | (c >> 12));
+            out += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (c & 0x3F));
+        } else {
+            out += static_cast<char>(0xF0 | (c >> 18));
+            out += static_cast<char>(0x80 | ((c >> 12) & 0x3F));
+            out += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (c & 0x3F));
+        }
+    }
+    return out;
+}
+std::wstring Wide(const char* text) {
+    std::wstring out;
+    for (const unsigned char* at = reinterpret_cast<const unsigned char*>(text); at != nullptr && *at != 0;) {
+        std::uint32_t c = *at++;
+        int more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+        c &= more == 3 ? 0x07 : more == 2 ? 0x0F : more == 1 ? 0x1F : 0x7F;
+        for (; more > 0 && (*at & 0xC0) == 0x80; --more) {
+            c = (c << 6) | (*at++ & 0x3F);
+        }
+        out += static_cast<wchar_t>(c);
+    }
+    return out;
+}
+
+std::wstring Environment(const wchar_t* name) {
+    const char* value = std::getenv(Utf8(name).c_str());
+    return value != nullptr && std::strlen(value) < static_cast<std::size_t>(MAX_PATH) ? Wide(value) : std::wstring();
+}
+/// Where a user's settings go: $XDG_CONFIG_HOME, else ~/.config.
+std::wstring ConfigFolder() {
+    const std::wstring config = Environment(L"XDG_CONFIG_HOME");
+    if (!config.empty() && config[0] == L'/') {
+        return config;
+    }
+    const std::wstring home = Environment(L"HOME");
+    return home.empty() ? std::wstring() : home + L"/.config";
+}
+bool Exists(const std::wstring& path) {
+    struct stat about = {};
+    return stat(Utf8(path).c_str(), &about) == 0;
+}
+void MakeFolder(const std::wstring& path) { mkdir(Utf8(path).c_str(), 0755); }                // there already: no matter
+
+/// When the file was written last; zero when there is none.
+std::uint64_t Stamp(const std::wstring& path) {
+    struct stat about = {};
+    if (path.empty() || stat(Utf8(path).c_str(), &about) != 0) {
+        return 0;
+    }
+    return static_cast<std::uint64_t>(about.st_mtim.tv_sec) * 1000000000ull + static_cast<std::uint64_t>(about.st_mtim.tv_nsec);
+}
+
+/// A whole file, if it is shorter than `limit` bytes.
+Read ReadWhole(const std::wstring& path, std::vector<unsigned char>& bytes, std::size_t limit) {
+    const int file = open(Utf8(path).c_str(), O_RDONLY | O_CLOEXEC);
+    if (file < 0) {
+        return errno == ENOENT || errno == ENOTDIR ? Read::Missing : Read::Failed;
+    }
+    struct stat about = {};
+    bool read_all = fstat(file, &about) == 0 && about.st_size >= 0 && static_cast<std::uint64_t>(about.st_size) < limit;
+    if (read_all) {
+        bytes.resize(static_cast<std::size_t>(about.st_size));
+        std::size_t got = 0;
+        while (got < bytes.size()) {
+            const ssize_t part = read(file, bytes.data() + got, bytes.size() - got);
+            if (part <= 0) {
+                if (part < 0 && errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            got += static_cast<std::size_t>(part);
+        }
+        read_all = got == bytes.size();
+    }
+    close(file);
+    return read_all ? Read::Ok : Read::Failed;
+}
+
+/// A file written whole beside its place and then put there (rename is atomic), so that a reader finds the old one or
+/// the new one, never half of each. The file beside is locked from Begin on: another writer of the same file fails
+/// meanwhile, as on Windows.
+class Replacement {
+  public:
+    ~Replacement() { Abandon(); }
+    bool Begin(const std::wstring& path) {
+        path_ = Utf8(path);
+        beside_ = path_ + ".new";
+        file_ = open(beside_.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+        if (file_ < 0) {
+            return false;
+        }
+        if (flock(file_, LOCK_EX | LOCK_NB) != 0 || ftruncate(file_, 0) != 0) {
+            close(file_);
+            file_ = -1;
+            return false;
+        }
+        return true;
+    }
+    bool Commit(const unsigned char* bytes, std::size_t count) {
+        if (file_ < 0) {
+            return false;
+        }
+        std::size_t done = 0;
+        while (done < count) {
+            const ssize_t part = write(file_, bytes + done, count - done);
+            if (part <= 0) {
+                if (part < 0 && errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            done += static_cast<std::size_t>(part);
+        }
+        const bool whole = done == count && fsync(file_) == 0 && rename(beside_.c_str(), path_.c_str()) == 0;
+        if (!whole) {
+            unlink(beside_.c_str());
+        }
+        close(file_);
+        file_ = -1;
+        return whole;
+    }
+    void Abandon() {
+        if (file_ >= 0) {
+            unlink(beside_.c_str());
+            close(file_);
+            file_ = -1;
+        }
+    }
+
+  private:
+    std::string path_, beside_;
+    int file_ = -1;
+};
+
+void CopyIfAbsent(const std::wstring& from, const std::wstring& to) {
+    std::vector<unsigned char> bytes;
+    if (Exists(to) || ReadWhole(from, bytes, 1u << 24) != Read::Ok) {
+        return;
+    }
+    Replacement copy;
+    if (copy.Begin(to)) {
+        copy.Commit(bytes.data(), bytes.size());
+    }
+}
+
+/// A line appended to a file (the checks' log of the links the window opens).
+void AppendLine(const std::wstring& path, const wchar_t* text) {
+    const int file = open(Utf8(path).c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (file < 0) {
+        return;
+    }
+    const std::string line = Utf8(text) + "\n";
+    const ssize_t written = write(file, line.data(), line.size());
+    (void)written;
+    close(file);
+}
+
+/// A text in small letters: Latin, Latin-1, Greek and Cyrillic capitals, as Windows lowers them.
+std::wstring Lower(std::wstring text) {
+    for (wchar_t& sign : text) {
+        const std::uint32_t c = static_cast<std::uint32_t>(sign);
+        if ((c >= L'A' && c <= L'Z') || (c >= 0xC0 && c <= 0xDE && c != 0xD7) || (c >= 0x391 && c <= 0x3AB && c != 0x3A2)
+            || (c >= 0x410 && c <= 0x42F)) {
+            sign = static_cast<wchar_t>(c + 0x20);
+        } else if (c >= 0x400 && c <= 0x40F) {
+            sign = static_cast<wchar_t>(c + 0x50);
+        }
+    }
+    return text;
+}
+
+/// The rest of this thread's time slice to another (a lock that is held for microseconds).
+void GiveTime() { sched_yield(); }
+#endif
+
+}  // namespace os
 
 // ---- what the plug-in is called ---------------------------------------------------------------------------------------
 
@@ -133,7 +456,7 @@ constexpr std::uint32_t kSupportCode[kSupportCodeSize] = {
     0x0B123D7Fu,
 };
 // Public releases start at 0.1.0. Keep the VST class ID and state schema independent.
-constexpr char kVersion[] = "0.4.5";
+constexpr char kVersion[] = "0.5.0";
 // Historical development numbers before the public baseline:
                                            // 0.1.0: the first, without the bypass; 0.2.0: 100 places, the board's model;
                                            // 0.3.0: the original, LEVEL; 0.4.0: the window edits, the controls;
@@ -183,7 +506,9 @@ constexpr host::BoardModel PluginBoard() {
     return model;
 }
 
+#if defined(_WIN32)
 HINSTANCE module_handle = nullptr;
+#endif
 std::atomic<int> objects_alive{0};          // plug-ins and windows that exist: the check program asks for it
 
 // ---- small things ---------------------------------------------------------------------------------------------------------
@@ -2210,47 +2535,39 @@ struct UserBank {
     UserSlot slot[kUserPlaces];
 };
 
-/// Every folder on the way to a file, from the top: Windows makes one level at a time.
+/// Every folder on the way to a file, from the top: folders are made one level at a time.
 void MakeFoldersFor(const std::wstring& file) {
-    for (std::size_t at = file.find_first_of(L"\\/", 3); at != std::wstring::npos; at = file.find_first_of(L"\\/", at + 1)) {
-        CreateDirectoryW(file.substr(0, at).c_str(), nullptr);      // there already: no matter
+    for (std::size_t at = file.find_first_of(L"\\/", os::kFirstFolder); at != std::wstring::npos; at = file.find_first_of(L"\\/", at + 1)) {
+        os::MakeFolder(file.substr(0, at));
     }
 }
 
-/// The bank lives under the maker's name, in %APPDATA%\Arcane Harmonics\Atavachron. The pedal's editor kept it in
-/// %APPDATA%\MultiTap Delay: the first time a plug-in finds no folder of the new name but a bank or favourites there, it
-/// copies them over - once, and leaves them where they were.
+/// The bank lives under the maker's name, in %APPDATA%\Arcane Harmonics\Atavachron (on Linux in ~/.config). The pedal's
+/// editor kept it in %APPDATA%\MultiTap Delay: the first time a plug-in finds no folder of the new name but a bank or
+/// favourites there, it copies them over - once, and leaves them where they were.
 std::wstring BankPath() {
-    wchar_t path[MAX_PATH + 64] = {};
-    const DWORD named = GetEnvironmentVariableW(L"MULTITAP_USER_BANK", path, MAX_PATH);
-    if (named > 0 && named < MAX_PATH) {
-        return path;
+    const std::wstring named = os::Environment(L"MULTITAP_USER_BANK");
+    if (!named.empty()) {
+        return named;
     }
-    const DWORD found = GetEnvironmentVariableW(L"APPDATA", path, MAX_PATH);
-    if (found == 0 || found >= MAX_PATH) {
+    const std::wstring config = os::ConfigFolder();
+    if (config.empty()) {
         return L"";
     }
-    const std::wstring appdata(path);
-    const std::wstring folder = appdata + L"\\Arcane Harmonics\\Atavachron";
-    const std::wstring bank = folder + L"\\user.bank";
-    const auto there = [](const std::wstring& file) { return GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES; };
-    const std::wstring before = appdata + L"\\MultiTap Delay\\user.bank";
-    if (!there(folder) && (there(before) || there(before + L".favorites"))) {
+    const std::wstring s(1, os::kSeparator);
+    const std::wstring folder = config + s + L"Arcane Harmonics" + s + L"Atavachron";
+    const std::wstring bank = folder + s + L"user.bank";
+    const std::wstring before = config + s + L"MultiTap Delay" + s + L"user.bank";
+    if (!os::Exists(folder) && (os::Exists(before) || os::Exists(before + L".favorites"))) {
         MakeFoldersFor(bank);
-        CopyFileW(before.c_str(), bank.c_str(), TRUE);
-        CopyFileW((before + L".favorites").c_str(), (bank + L".favorites").c_str(), TRUE);
+        os::CopyIfAbsent(before, bank);
+        os::CopyIfAbsent(before + L".favorites", bank + L".favorites");
     }
     return bank;
 }
 
 /// When the file was written last; zero when there is none.
-std::uint64_t BankStamp(const std::wstring& path) {
-    WIN32_FILE_ATTRIBUTE_DATA about = {};
-    if (path.empty() || !GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &about)) {
-        return 0;
-    }
-    return (static_cast<std::uint64_t>(about.ftLastWriteTime.dwHighDateTime) << 32) | about.ftLastWriteTime.dwLowDateTime;
-}
+std::uint64_t BankStamp(const std::wstring& path) { return os::Stamp(path); }
 
 /// The bank from its file. No file: an empty bank, and true. False: the file is there but cannot be read or is no bank
 /// - `bank` is then untouched.
@@ -2258,25 +2575,13 @@ bool LoadBank(const std::wstring& path, UserBank& bank) {
     if (path.empty()) {
         return false;
     }
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        if (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND) {
-            bank = UserBank{};
-            return true;
-        }
-        return false;
-    }
-    LARGE_INTEGER size = {};
     std::vector<unsigned char> bytes;
-    bool read = GetFileSizeEx(file, &size) && size.QuadPart >= 16 && size.QuadPart < (1 << 24);
-    if (read) {
-        bytes.resize(static_cast<std::size_t>(size.QuadPart));
-        DWORD got = 0;
-        read = ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &got, nullptr) && got == bytes.size();
+    const os::Read read = os::ReadWhole(path, bytes, 1u << 24);
+    if (read == os::Read::Missing) {
+        bank = UserBank{};
+        return true;
     }
-    CloseHandle(file);
-    if (!read || std::memcmp(bytes.data(), "UDUB", 4) != 0 || TakeNumber(bytes.data() + 4) < 1) {
+    if (read != os::Read::Ok || bytes.size() < 16 || std::memcmp(bytes.data(), "UDUB", 4) != 0 || TakeNumber(bytes.data() + 4) < 1) {
         return false;
     }
     const std::uint32_t count = TakeNumber(bytes.data() + 8), record = TakeNumber(bytes.data() + 12);
@@ -2319,20 +2624,8 @@ bool SaveBank(const std::wstring& path, const UserBank& bank) {
         PutPatch(at + 4 + 2 * kNameRoom, slot.used ? slot.patch : ud::BlankPatch());
         PutTempo(at + kSlotFirstBytes, slot.used ? slot.tempo : Tempo{});
     }
-    const std::wstring beside = path + L".new";
-    HANDLE file = CreateFileW(beside.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-    DWORD written = 0;
-    const bool whole = WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) && written == bytes.size()
-                       && FlushFileBuffers(file);
-    CloseHandle(file);
-    if (!whole || !MoveFileExW(beside.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(beside.c_str());
-        return false;
-    }
-    return true;
+    os::Replacement file;
+    return file.Begin(path) && file.Commit(bytes.data(), bytes.size());
 }
 
 /// A name as typed: spaces at its ends gone, at most kNameRoom - 1 characters.
@@ -2419,7 +2712,7 @@ class Latch {
     bool Try() { return !held_.exchange(true, std::memory_order_acquire); }
     void Take() {
         while (!Try()) {
-            SwitchToThread();
+            os::GiveTime();
         }
     }
     void Give() { held_.store(false, std::memory_order_release); }
@@ -5127,10 +5420,11 @@ Plugin::~Plugin() {
 constexpr int kKeyReturn = 4, kKeyEscape = 6, kKeyEnd = 9, kKeyHome = 10, kKeyUp = 12, kKeyDown = 14, kKeyPageUp = 15, kKeyPageDown = 16;
 constexpr int kKeyBack = 1, kKeyTab = 2, kKeySpace = 7, kKeyEnter = 19, kKeyDelete = 22;
 
-constexpr UINT_PTR kTimerId = 1;
 constexpr UINT kTimerMs = 40;
 constexpr int kQuietTicks = 8;                      // so many ticks without a block played: no sound runs
 
+#if defined(_WIN32)
+constexpr UINT_PTR kTimerId = 1;
 int windows_open = 0;                               // the user-interface thread's: the window class lives while > 0
 
 void ClassName(wchar_t* to) {
@@ -5155,13 +5449,14 @@ float ScaleOf(HWND window) {
     return dpi >= 48 ? static_cast<float>(dpi) / 96.0f : 1.0f;
 }
 
-bool Inside(const RECT& box, int x, int y) { return x >= box.left && x < box.right && y >= box.top && y < box.bottom; }
-
 void Fill(HDC canvas, const RECT& box, COLORREF colour) {
     HBRUSH brush = CreateSolidBrush(colour);
     FillRect(canvas, &box, brush);
     DeleteObject(brush);
 }
+#endif
+
+bool Inside(const RECT& box, int x, int y) { return x >= box.left && x < box.right && y >= box.top && y < box.bottom; }
 
 
 /// Text in a box, in a colour: `how` is DrawText's.
@@ -5415,10 +5710,7 @@ struct PresetLibrary {
         if (!IsUser(place) && NumberOf(place) == 832) result |= Mask(Mod); // Doppler
         return result ? result : Mask(Other);
     }
-    static std::wstring Lower(std::wstring text) {
-        if (!text.empty()) CharLowerBuffW(text.data(), static_cast<DWORD>(text.size()));
-        return text;
-    }
+    static std::wstring Lower(std::wstring text) { return os::Lower(std::move(text)); }
     bool Filtered() const { return only_stars || !query.empty() || bank != All || family != Any; }
     void Reset() {
         bank = All;
@@ -5477,22 +5769,17 @@ struct PresetLibrary {
     // Stable factory IDs and U-slot IDs in a sidecar. Never change the shared bank or
     // the processor chunk. Re-read before each mutation to merge other instances' edits.
     bool Load(const std::wstring& path) {
-        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
-                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE) {
-            const auto error = GetLastError();
-            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return false;
+        std::vector<unsigned char> data;
+        const os::Read read = os::ReadWhole(path, data, 5 + kPlaces * 4);
+        if (read == os::Read::Missing) {
             for (bool& flag : star) flag = false;
             return true;
         }
-        unsigned char data[5 + kPlaces * 4] = {};
-        DWORD length = 0;
-        const bool read = ReadFile(file, data, sizeof(data), &length, nullptr) != FALSE;
-        CloseHandle(file);
-        if (!read || length < 4 || length % 4 || std::memcmp(data, "AHF1", 4) != 0) return false;
+        const std::size_t length = data.size();
+        if (read != os::Read::Ok || length < 4 || length % 4 || std::memcmp(data.data(), "AHF1", 4) != 0) return false;
         for (bool& flag : star) flag = false;
-        for (DWORD i = 4; i < length; i += 4) {
-            const int p = PlaceOfNumber(static_cast<int>(TakeNumber(data + i)));
+        for (std::size_t i = 4; i < length; i += 4) {
+            const int p = PlaceOfNumber(static_cast<int>(TakeNumber(data.data() + i)));
             if (p >= 0) star[p] = true;
         }
         return true;
@@ -5504,26 +5791,17 @@ struct PresetLibrary {
         const auto path = PathFor(plugin);
         if (path.empty() || place < 0 || place >= kPlaces) return false;
         MakeFoldersFor(path);
-        const auto temp = path + L".new";
-        HANDLE out = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (out == INVALID_HANDLE_VALUE) return false;
-        bool ok = Load(path);
-        if (ok) {
-            unsigned char data[4 + kPlaces * 4] = {'A','H','F','1'};
-            DWORD size = 4, written = 0;
-            for (int i = 0; i < kPlaces; ++i) {
-                if (i == place ? wanted : star[i]) {
-                    PutNumber(data + size, NumberOf(i));
-                    size += 4;
-                }
+        os::Replacement out;                        // held alone: another copy of the plug-in starring meanwhile fails
+        if (!out.Begin(path) || !Load(path)) return false;
+        unsigned char data[4 + kPlaces * 4] = {'A','H','F','1'};
+        std::size_t size = 4;
+        for (int i = 0; i < kPlaces; ++i) {
+            if (i == place ? wanted : star[i]) {
+                PutNumber(data + size, NumberOf(i));
+                size += 4;
             }
-            ok = WriteFile(out, data, size, &written, nullptr) && written == size && FlushFileBuffers(out);
         }
-        CloseHandle(out);
-        if (!ok || !MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            DeleteFileW(temp.c_str());
-            return false;
-        }
+        if (!out.Commit(data, size)) return false;
         star[place] = wanted;
         return true;
     }
@@ -5844,6 +6122,7 @@ class VectorCanvas {
     bool compact_ = false;
 };
 
+#if defined(_WIN32)
 /// The canvas on Windows: Direct2D and DirectWrite, drawing into a GDI device context (a buffer the View shows).
 class Direct2DCanvas final : public VectorCanvas {
   public:
@@ -6129,6 +6408,447 @@ class Direct2DCanvas final : public VectorCanvas {
     ID2D1StrokeStyle* dot_ = nullptr;
     IDWriteTextFormat* fonts_[FaceCount] = {};
 };
+#else
+/// The canvas on Linux: Cairo, drawing into an image in memory that the View puts on its X window - the same
+/// primitives, sizes and rules as Direct2D's on Windows. The type is Noto's: Sans for Segoe UI, Serif for Constantia
+/// (the wordmark), Sans Mono for Consolas (the displays); where Noto is not there, fontconfig puts the system's in.
+class CairoCanvas final : public VectorCanvas {
+  public:
+    CairoCanvas() = default;
+    CairoCanvas(const CairoCanvas&) = delete;
+    CairoCanvas& operator=(const CairoCanvas&) = delete;
+    ~CairoCanvas() override { Release(); }
+
+    void Release() {
+        cairo::Api& c = cairo::Api::Get();
+        if (context_ != nullptr) {
+            c.destroy(context_);
+            context_ = nullptr;
+        }
+        if (frame_ != nullptr) {
+            c.surface_destroy(frame_);
+            frame_ = nullptr;
+        }
+        if (measure_ != nullptr) {
+            c.destroy(measure_);
+            measure_ = nullptr;
+        }
+        if (measure_frame_ != nullptr) {
+            c.surface_destroy(measure_frame_);
+            measure_frame_ = nullptr;
+        }
+        width_ = height_ = 0;
+    }
+
+    void Compact(bool compact) override { compact_ = compact; }
+    /// The frame, `width` by `height` device pixels, to draw in. `clear`: a frame of its own, on the paper; without it
+    /// what the frame holds stays, and only the parts drawn change (the tiles).
+    bool Begin(int width, int height, float scale, bool clear = true) {
+        cairo::Api& c = cairo::Api::Get();
+        if (!c.loaded || width <= 0 || height <= 0) {
+            return false;
+        }
+        scale_ = scale;
+        if (frame_ == nullptr || width != width_ || height != height_) {
+            if (frame_ != nullptr) {
+                c.surface_destroy(frame_);
+            }
+            frame_ = c.image_surface_create(cairo::FormatRgb24, width, height);
+            if (c.surface_status(frame_) != cairo::StatusSuccess) {
+                c.surface_destroy(frame_);
+                frame_ = nullptr;
+                return false;
+            }
+            width_ = width;
+            height_ = height;
+            clear = true;
+        }
+        context_ = c.create(frame_);
+        if (c.status(context_) != cairo::StatusSuccess) {
+            c.destroy(context_);
+            context_ = nullptr;
+            return false;
+        }
+        if (clear) {
+            c.set_source_rgba(context_, 0x0f / 255.0, 0x13 / 255.0, 0x19 / 255.0, 1.0);
+            c.paint(context_);
+        }
+        return true;
+    }
+    bool End() {
+        cairo::Api& c = cairo::Api::Get();
+        if (context_ == nullptr) {
+            return false;
+        }
+        const bool fine = c.status(context_) == cairo::StatusSuccess;
+        c.destroy(context_);
+        context_ = nullptr;
+        c.surface_flush(frame_);
+        return fine;
+    }
+    /// The frame's pixels: 32 bits each, blue in the lowest byte - what an X server's 24-bit visual takes.
+    const unsigned char* Pixels() const { return frame_ != nullptr ? cairo::Api::Get().image_surface_get_data(frame_) : nullptr; }
+    int Stride() const { return frame_ != nullptr ? cairo::Api::Get().image_surface_get_stride(frame_) : 0; }
+    int Width() const { return width_; }
+    int Height() const { return height_; }
+
+    void Origin(int x, int y) override {
+        cairo::Api& c = cairo::Api::Get();
+        c.identity_matrix(context_);
+        c.translate(context_, x, y);
+    }
+    void PushClip(const RECT& box) override {
+        cairo::Api& c = cairo::Api::Get();
+        c.save(context_);
+        c.new_path(context_);
+        c.rectangle(context_, box.left, box.top, box.right - box.left, box.bottom - box.top);
+        c.clip(context_);
+    }
+    void PopClip() override { cairo::Api::Get().restore(context_); }
+
+    void Block(const RECT& r, unsigned rgb, float radius) override {
+        cairo::Api& c = cairo::Api::Get();
+        Rounded(r.left, r.top, r.right, r.bottom, radius * scale_);
+        Ink(rgb);
+        c.fill(context_);
+    }
+    /// An outline inside `r`, on whole device pixels however thin.
+    void Frame(const RECT& r, unsigned rgb, float weight, float radius) override {
+        cairo::Api& c = cairo::Api::Get();
+        const double w = weight * scale_ >= 1 ? weight * scale_ : 1, inset = w / 2;
+        Rounded(r.left + inset, r.top + inset, r.right - inset, r.bottom - inset, radius * scale_);
+        Ink(rgb);
+        c.set_line_width(context_, w);
+        c.stroke(context_);
+    }
+    /// A filled polygon through device-pixel points (the small arrows of steps and drop-downs).
+    void Polygon(const POINT* points, int count, unsigned rgb) override {
+        cairo::Api& c = cairo::Api::Get();
+        if (count < 3) {
+            return;
+        }
+        c.new_path(context_);
+        c.move_to(context_, points[0].x + 0.5, points[0].y + 0.5);
+        for (int i = 1; i < count; ++i) {
+            c.line_to(context_, points[i].x + 0.5, points[i].y + 0.5);
+        }
+        c.close_path(context_);
+        Ink(rgb);
+        c.fill(context_);
+    }
+    /// A line `width` device pixels wide (as a GDI pen), solid, dashed or dotted; on pixel centres when thin.
+    void Line(double x, double y, double x1, double y1, unsigned rgb, float width, LineStyle style) override {
+        cairo::Api& c = cairo::Api::Get();
+        const double w = width >= 1 ? width : 1, offset = static_cast<int>(w + 0.5) % 2 ? 0.5 : 0.0;
+        c.new_path(context_);
+        c.move_to(context_, x + offset, y + offset);
+        c.line_to(context_, x1 + offset, y1 + offset);
+        Pen(w, style);
+        Ink(rgb);
+        c.stroke(context_);
+        Pen(1, Solid);
+    }
+    /// A circle of `radius` device pixels: filled with `fill` unless it is kNoFill, outlined `width` pixels wide.
+    void Circle(double x, double y, float radius, unsigned fill, unsigned outline, float width) override {
+        cairo::Api& c = cairo::Api::Get();
+        if (fill != kNoFill) {
+            c.new_path(context_);
+            c.arc(context_, x + 0.5, y + 0.5, radius, 0, 2 * kPi);
+            Ink(fill);
+            c.fill(context_);
+        }
+        c.new_path(context_);
+        c.arc(context_, x + 0.5, y + 0.5, radius, 0, 2 * kPi);
+        c.set_line_width(context_, width >= 1 ? width : 1);
+        Ink(outline);
+        c.stroke(context_);
+    }
+    /// The width of `text` set in `face`, in device pixels.
+    int Measure(const wchar_t* text, Face face) override {
+        cairo::Api& c = cairo::Api::Get();
+        if (!c.loaded) {
+            return 0;
+        }
+        return static_cast<int>(std::ceil(Advance(Measurer(), text, face)));
+    }
+    void Stroke(double x, double y, double x1, double y1, unsigned rgb, float weight) override {
+        cairo::Api& c = cairo::Api::Get();
+        c.new_path(context_);
+        c.move_to(context_, x, y);
+        c.line_to(context_, x1, y1);
+        c.set_line_width(context_, weight * scale_);
+        Ink(rgb);
+        c.stroke(context_);
+    }
+    void Disc(double x, double y, float radius, unsigned rgb, float thickness) override {
+        cairo::Api& c = cairo::Api::Get();
+        c.new_path(context_);
+        c.arc(context_, x, y, radius * scale_, 0, 2 * kPi);
+        Ink(rgb);
+        if (thickness > 0) {
+            c.set_line_width(context_, thickness * scale_);
+            c.stroke(context_);
+        } else {
+            c.fill(context_);
+        }
+    }
+    /// As Direct2D's: centred up and down; a UI face's text too long for the box ends in ... unless `ellipsis` is
+    /// false - then it is set whole; the other faces are cut at the box. The wordmark is set smaller instead: Noto
+    /// Serif is wider than Constantia, and the name is not to lose its last letter.
+    void Label(const RECT& box, const wchar_t* text, Face face, unsigned rgb, Align align, bool ellipsis) override {
+        cairo::Api& c = cairo::Api::Get();
+        std::wstring line(text);
+        const double room = box.right - box.left;
+        double width = Advance(context_, line, face);
+        const bool interface_face = face >= UiRow, wordmark = face == Brand || face == Logo || face == UiWordmark;
+        const bool whole = interface_face && !ellipsis;
+        if (wordmark && width > room && room > 0) {
+            fit_ = room / width;
+            width = Advance(context_, line, face);
+        } else if (interface_face && ellipsis && width > room) {
+            std::wstring shorter(text);
+            while (!shorter.empty() && Advance(context_, shorter + L"\u2026", face) > room) {
+                shorter.pop_back();
+            }
+            line = shorter + L"\u2026";
+            width = Advance(context_, line, face);
+        }
+        Type(context_, face);
+        cairo::FontExtents font{};
+        c.font_extents(context_, &font);
+        const double x = align == Left ? box.left : align == Right ? box.right - width : box.left + (room - width) / 2;
+        const double y = box.top + (box.bottom - box.top - (font.ascent + font.descent)) / 2 + font.ascent;
+        if (!whole) {
+            PushClip(box);
+        }
+        c.new_path(context_);
+        c.move_to(context_, x, y);
+        Ink(rgb);
+        for (const Run& run : Runs(line, face)) {
+            Type(context_, face, run.font);
+            c.show_text(context_, run.text.c_str());      // and the point moves on to where the next run begins
+        }
+        if (!whole) {
+            PopClip();
+        }
+        fit_ = 1.0;
+    }
+    // Soft elliptical light on the map, fading out before its edge.
+    void Bloom(float x, float y, float rx, float ry, unsigned colour, float opacity) override {
+        cairo::Api& c = cairo::Api::Get();
+        if (rx < 0.5f || ry < 0.5f) {
+            return;
+        }
+        cairo::Pattern* glow = c.pattern_create_radial(0, 0, 0, 0, 0, 1);
+        c.pattern_add_color_stop_rgba(glow, 0, Red(colour), Green(colour), Blue(colour), opacity);
+        c.pattern_add_color_stop_rgba(glow, 1, Red(colour), Green(colour), Blue(colour), 0);
+        c.save(context_);
+        c.translate(context_, x, y);
+        c.scale(context_, rx, ry);
+        c.new_path(context_);
+        c.arc(context_, 0, 0, 1, 0, 2 * kPi);
+        c.set_source(context_, glow);
+        c.fill(context_);
+        c.restore(context_);
+        c.pattern_destroy(glow);
+    }
+    // Metal and bakelite highlights.
+    void Shade(const RECT& r, unsigned top, unsigned bottom, float radius) override {
+        cairo::Api& c = cairo::Api::Get();
+        cairo::Pattern* gradient = c.pattern_create_linear(0, r.top, 0, r.bottom);
+        c.pattern_add_color_stop_rgba(gradient, 0, Red(top), Green(top), Blue(top), 1);
+        c.pattern_add_color_stop_rgba(gradient, 1, Red(bottom), Green(bottom), Blue(bottom), 1);
+        Rounded(r.left, r.top, r.right, r.bottom, radius * scale_);
+        c.set_source(context_, gradient);
+        c.fill(context_);
+        c.pattern_destroy(gradient);
+    }
+    bool Curve(double x, double y, double x1, double y1, double x2, double y2, double x3, double y3, unsigned rgb, float weight,
+               LineStyle style) override {
+        cairo::Api& c = cairo::Api::Get();
+        c.new_path(context_);
+        c.move_to(context_, x, y);
+        c.curve_to(context_, x1, y1, x2, y2, x3, y3);
+        Pen(weight * scale_, style);
+        Ink(rgb);
+        c.stroke(context_);
+        Pen(1, Solid);
+        return true;
+    }
+
+  private:
+    static constexpr double kPi = 3.14159265358979323846;
+    static double Red(unsigned rgb) { return ((rgb >> 16) & 0xff) / 255.0; }
+    static double Green(unsigned rgb) { return ((rgb >> 8) & 0xff) / 255.0; }
+    static double Blue(unsigned rgb) { return (rgb & 0xff) / 255.0; }
+    void Ink(unsigned rgb) { cairo::Api::Get().set_source_rgba(context_, Red(rgb), Green(rgb), Blue(rgb), opacity_); }
+    /// The line's width and its dashes: Direct2D's dash of 2 and gap of 2, its dot of 1 and gap of 2, in widths.
+    void Pen(double width, LineStyle style) {
+        cairo::Api& c = cairo::Api::Get();
+        c.set_line_width(context_, width);
+        c.set_line_cap(context_, cairo::LineCapButt);
+        c.set_line_join(context_, cairo::LineJoinMiter);
+        const double dash[2] = {2 * width, 2 * width}, dot[2] = {width, 2 * width};
+        c.set_dash(context_, style == Dashed ? dash : style == Dotted ? dot : nullptr, style == Solid ? 0 : 2, 0);
+    }
+    /// A rectangle with corners of `radius` as the path (no corners at 0).
+    void Rounded(double left, double top, double right, double bottom, double radius) {
+        cairo::Api& c = cairo::Api::Get();
+        c.new_path(context_);
+        const double most = std::fmin(right - left, bottom - top) / 2;
+        const double r = radius < most ? radius : most;
+        if (r <= 0) {
+            c.rectangle(context_, left, top, right - left, bottom - top);
+            return;
+        }
+        c.new_sub_path(context_);
+        c.arc(context_, right - r, top + r, r, -kPi / 2, 0);
+        c.arc(context_, right - r, bottom - r, r, 0, kPi / 2);
+        c.arc(context_, left + r, bottom - r, r, kPi / 2, kPi);
+        c.arc(context_, left + r, top + r, r, kPi, 3 * kPi / 2);
+        c.close_path(context_);
+    }
+    /// The face's type: Direct2D's sizes and weights, Noto's families - or, for `font` above 0, the fallback of that
+    /// number, for the characters the face's own font does not have.
+    void Type(cairo::Context* context, Face face, int font = 0) {
+        cairo::Api& c = cairo::Api::Get();
+        const float sizes[FaceCount] = {12, 14, 14, 16, 20, 26, 20, 34, 26, 22, 43, 10,
+                                        compact_ ? 13.0f : 15.0f, compact_ ? 13.0f : 16.0f, compact_ ? 12.0f : 14.0f,
+                                        compact_ ? 11.0f : 13.0f, compact_ ? 11.0f : 14.0f, 22, 40};
+        const bool wordmark = face == Brand || face == Logo || face == UiWordmark;
+        const bool plain = face == UiRow || face == UiCell || face == UiSmall;
+        const bool bold = face == UiNode;
+        const bool normal = face == Regular || plain || (wordmark && face != UiWordmark);
+        const int kind = wordmark ? (normal ? SerifKind : SerifStrongKind) : face == Lcd || face == Digits ? MonoKind
+                         : bold ? BoldKind : normal ? SansKind : SemiBoldKind;
+        const char* family = font > 0 ? kFallbacks[font - 1] : kFamilies[kind];
+        const double size = sizes[face] * scale_ * fit_ * Matched(kind);     // first: it measures with the measuring context
+        c.select_font_face(context, family, cairo::SlantNormal, bold ? cairo::WeightBold : cairo::WeightNormal);
+        c.set_font_size(context, size);
+    }
+
+    // Noto is wider than Segoe UI, Consolas and Constantia (Sans by 6 %, Mono by 9 %), and Windows' sizes are what the
+    // layouts were drawn for: each kind of type is set as much smaller as makes a line of it as long as in Windows' font
+    // - measured once on the font fontconfig gives, Noto or another; never larger than the size asked for.
+    enum Kind { SansKind, SemiBoldKind, BoldKind, MonoKind, SerifKind, SerifStrongKind, KindCount };
+    static constexpr const char* kFamilies[KindCount] = {"Noto Sans", "Noto Sans SemiBold", "Noto Sans", "Noto Sans Mono SemiBold",
+                                                         "Noto Serif", "Noto Serif SemiBold"};
+    static constexpr const char* kMatchLine = "Feedback EFFECT LEVEL 0123456789 Reverb";
+    // the line's length in ems in Segoe UI, its Semibold and Bold, Consolas Bold, Constantia and its Bold
+    static constexpr double kWindowsEms[KindCount] = {19.4293, 19.8253, 20.6334, 21.4500, 19.4671, 20.4001};
+    double Matched(int kind) {
+        cairo::Api& c = cairo::Api::Get();
+        if (matched_[kind] > 0) {
+            return matched_[kind];
+        }
+        cairo::Context* context = Measurer();
+        c.select_font_face(context, kFamilies[kind], cairo::SlantNormal, kind == BoldKind ? cairo::WeightBold : cairo::WeightNormal);
+        c.set_font_size(context, 100);
+        cairo::TextExtents extents{};
+        c.text_extents(context, kMatchLine, &extents);
+        const double ratio = extents.x_advance > 0 ? kWindowsEms[kind] * 100 / extents.x_advance : 1.0;
+        matched_[kind] = ratio < 0.8 ? 0.8 : ratio > 1.0 ? 1.0 : ratio;
+        return matched_[kind];
+    }
+
+    // Noto Sans has no arrows, stars, check marks or the drop-downs' triangles, and Cairo's simple text takes every
+    // character from one font: the text is set in runs, each in the first font that has its characters.
+    static constexpr const char* kFallbacks[] = {"DejaVu Sans", "Noto Sans Symbols2", "Noto Sans Symbols", "Noto Sans Math",
+                                                 "FreeSerif", "Symbola"};
+    static constexpr int kFallbackCount = static_cast<int>(sizeof(kFallbacks) / sizeof(kFallbacks[0]));
+    struct Run {
+        std::string text;      // UTF-8
+        int font;              // 0: the face's own, n: kFallbacks[n - 1]
+    };
+    cairo::Context* Measurer() {
+        cairo::Api& c = cairo::Api::Get();
+        if (measure_ == nullptr) {
+            measure_frame_ = c.image_surface_create(cairo::FormatRgb24, 1, 1);
+            measure_ = c.create(measure_frame_);
+        }
+        return measure_;
+    }
+    /// Whether `font` (0 the face's own) has a glyph for `character`.
+    bool Has(Face face, int font, wchar_t character) {
+        cairo::Api& c = cairo::Api::Get();
+        cairo::Context* context = Measurer();
+        const float fit = fit_;
+        fit_ = 1.0;
+        Type(context, face, font);
+        fit_ = fit;
+        const std::string one = os::Utf8(std::wstring(1, character));
+        cairo::Glyph* glyphs = nullptr;
+        int count = 0;
+        const int status = c.scaled_font_text_to_glyphs(c.get_scaled_font(context), 0, 0, one.c_str(), static_cast<int>(one.size()), &glyphs,
+                                                        &count, nullptr, nullptr, nullptr);
+        const bool has = status == cairo::StatusSuccess && count == 1 && glyphs != nullptr && glyphs[0].index != 0;
+        if (glyphs != nullptr) {
+            c.glyph_free(glyphs);
+        }
+        return has;
+    }
+    /// The font a character is set in: the face's own if it has it, else the first fallback that does (remembered).
+    int FontFor(Face face, wchar_t character) {
+        if (character < 0x80 || !cairo::Api::Get().glyphs) {
+            return 0;
+        }
+        const std::uint64_t key = static_cast<std::uint64_t>(face) << 32 | static_cast<std::uint32_t>(character);
+        for (const auto& known : fonts_for_) {
+            if (known.first == key) {
+                return known.second;
+            }
+        }
+        int chosen = 0;
+        for (int font = 0; font <= kFallbackCount; ++font) {
+            if (Has(face, font, character)) {
+                chosen = font;
+                break;
+            }
+        }
+        fonts_for_.push_back({key, chosen});
+        return chosen;
+    }
+    std::vector<Run> Runs(const std::wstring& text, Face face) {
+        std::vector<Run> runs;
+        std::wstring part;
+        int font = -1;
+        for (const wchar_t character : text) {
+            const int its = FontFor(face, character);
+            if (its != font && !part.empty()) {
+                runs.push_back({os::Utf8(part), font});
+                part.clear();
+            }
+            font = its;
+            part += character;
+        }
+        if (!part.empty()) {
+            runs.push_back({os::Utf8(part), font});
+        }
+        return runs;
+    }
+    /// The width of `text` in `face`, run by run.
+    double Advance(cairo::Context* context, const std::wstring& text, Face face) {
+        cairo::Api& c = cairo::Api::Get();
+        double width = 0;
+        for (const Run& run : Runs(text, face)) {
+            Type(context, face, run.font);
+            cairo::TextExtents extents{};
+            c.text_extents(context, run.text.c_str(), &extents);
+            width += extents.x_advance;
+        }
+        return width;
+    }
+
+    cairo::Surface* frame_ = nullptr;
+    cairo::Context* context_ = nullptr;
+    cairo::Surface* measure_frame_ = nullptr;      // a pixel to measure text with between frames
+    cairo::Context* measure_ = nullptr;
+    std::vector<std::pair<std::uint64_t, int>> fonts_for_;   // face and character: the font found to have it
+    double fit_ = 1.0;                              // the wordmark set smaller to fit its box
+    double matched_[KindCount] = {};                // each kind's size against Windows' font, once measured
+    int width_ = 0, height_ = 0;
+};
+#endif
 
 class EditorSurface {
   public:
@@ -8711,10 +9431,7 @@ class TapView final : public EditorSurface {
     }
 
     static double EditorSeconds() {
-        LARGE_INTEGER now, rate;
-        QueryPerformanceCounter(&now);
-        QueryPerformanceFrequency(&rate);
-        return static_cast<double>(now.QuadPart) / static_cast<double>(rate.QuadPart);
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
     static double Fraction(double turns) { return turns - std::floor(turns); }
 
@@ -12405,7 +13122,11 @@ class TapView final : public EditorSurface {
         wchar_t version[24], line[96];
         wide_text(kVersion, version, 24);
         VText(L"Eight-line modulation delay", at(30, 92, 520, 112), FaintInkColour(), V::UiCell);
+#if defined(_WIN32)
         std::swprintf(line, 96, L"Version %ls   \u00b7   VST3   \u00b7   Windows 64-bit", version);
+#else
+        std::swprintf(line, 96, L"Version %ls   \u00b7   VST3   \u00b7   Linux x86-64 (alpha)", version);
+#endif
         VText(line, at(30, 114, 520, 136), InkColour(), V::UiName);
         VText(L"Stereo in and out   \u00b7   zero latency   \u00b7   any sample rate", at(30, 136, 520, 154), DimInkColour(), V::UiSmall);
 
@@ -13911,7 +14632,7 @@ class TapView final : public EditorSurface {
 
 }  // namespace expert
 
-// ---- VST3 and Win32 window lifetime, independent of the active editor -----------------------------------------------------
+// ---- the VST3 view and its window's lifetime (Win32 or X11), independent of the active editor ----------------------------
 
 class View final : private EditorHost {
   public:
@@ -13921,7 +14642,13 @@ class View final : private EditorHost {
         view_ = Face{&kViewTable, this};
         scaling_ = Face{&kScalingTable, this};
         plugin_.Keep();
+#if defined(_WIN32)
         base_scale_ = ScaleOf(nullptr);
+#else
+        timer_ = Face{&kTimerTable, this};
+        events_ = Face{&kEventTable, this};
+        base_scale_ = 1.0f;                         // the screen's, read from the X server when the window opens
+#endif
         surface_ = Surface(plugin_.mode());
         zoom_ = plugin_.view_zoom(plugin_.mode());
         scale_ = base_scale_ * zoom_;
@@ -13971,14 +14698,23 @@ class View final : private EditorHost {
 
     // ---- IPlugView --------------------------------------------------------------------------------------------------------
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE IsPlatformTypeSupported(void*, Steinberg_FIDString type) {
-        return type != nullptr && std::strcmp(type, Steinberg_kPlatformTypeHWND) == 0 ? Steinberg_kResultTrue : Steinberg_kResultFalse;
+#if defined(_WIN32)
+        const char* ours = Steinberg_kPlatformTypeHWND;
+#else
+        const char* ours = Steinberg_kPlatformTypeX11EmbedWindowID;
+#endif
+        return type != nullptr && std::strcmp(type, ours) == 0 ? Steinberg_kResultTrue : Steinberg_kResultFalse;
     }
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE Attached(void* face, void* parent, Steinberg_FIDString type) {
         View& view = Of<View>(face);
         if (parent == nullptr || IsPlatformTypeSupported(face, type) != Steinberg_kResultTrue || view.open_) {
             return Steinberg_kResultFalse;
         }
+#if defined(_WIN32)
         return view.Open(static_cast<HWND>(parent)) ? Steinberg_kResultOk : Steinberg_kResultFalse;
+#else
+        return view.Open(static_cast<x11::Window>(reinterpret_cast<std::uintptr_t>(parent))) ? Steinberg_kResultOk : Steinberg_kResultFalse;
+#endif
     }
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE Removed(void* face) {
         Of<View>(face).Close();
@@ -13987,11 +14723,19 @@ class View final : private EditorHost {
     /// The wheel, when the host has it and passes it on: `distance` in notches, away from the user counted up.
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE OnWheel(void* face, float distance) {
         View& view = Of<View>(face);
+#if defined(_WIN32)
         POINT mouse;
         if (view.window_ == nullptr || !GetCursorPos(&mouse) || !ScreenToClient(view.window_, &mouse)) {
             return Steinberg_kResultFalse;
         }
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+#else
+        if (!view.Shown()) {
+            return Steinberg_kResultFalse;
+        }
+        const POINT mouse = view.PointerAt();
+        const bool shift = view.Held().shift;
+#endif
         return view.surface_->Wheel(mouse.x, mouse.y, static_cast<int>(distance * WHEEL_DELTA), shift) ? Steinberg_kResultTrue : Steinberg_kResultFalse;
     }
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE OnKeyDown(void* face, Steinberg_char16 key, Steinberg_int16 code, Steinberg_int16 modifiers) {
@@ -14019,9 +14763,7 @@ class View final : private EditorHost {
         // The host's size - after checkSizeConstraint() one of the window's own - says the zoom.
         const int width = size->right - size->left, height = size->bottom - size->top;
         view.ApplyZoom(view.ZoomFor(width, height, view.zoom_));
-        if (view.window_ != nullptr) {
-            SetWindowPos(view.window_, nullptr, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
+        view.ResizeWindow(width, height);
         return Steinberg_kResultOk;
     }
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE OnFocus(void*, Steinberg_TBool) { return Steinberg_kResultOk; }
@@ -14075,6 +14817,7 @@ class View final : private EditorHost {
     }
 
     // ---- opening and closing ---------------------------------------------------------------------------------------------
+#if defined(_WIN32)
     bool Open(HWND parent) {
         if (!scale_named_) {
             base_scale_ = ScaleOf(parent);
@@ -14142,6 +14885,127 @@ class View final : private EditorHost {
             UnregisterClassW(name, module_handle);  // Windows does not do that by itself when the file is unloaded
         }
     }
+#else
+    /// A child of the host's window on a connection of its own to the X server; its events and the 40 ms tick come
+    /// through the host's run loop (IRunLoop, which a Linux host gives with the frame).
+    bool Open(x11::Window parent) {
+        x11::Api& X = x11::Api::Get();
+        if (!X.loaded || !cairo::Api::Get().loaded) {
+            return false;
+        }
+        display_ = X.XOpenDisplay(nullptr);
+        if (display_ == nullptr) {
+            return false;
+        }
+        if (!scale_named_) {
+            base_scale_ = ScreenScale();
+        }
+        surface_ = Surface(plugin_.mode());
+        zoom_ = plugin_.view_zoom(plugin_.mode());
+        scale_ = base_scale_ * zoom_;
+        open_ = true;
+        plugin_.EditorOpened();
+        plugin_.meters().Attach();
+        state_.Attached();
+        surface_->Prepare();
+        plugin_.Look(state_.seen);
+        Steinberg_ViewRect size = Size();
+        width_ = size.right;
+        height_ = size.bottom;
+        window_ = X.XCreateSimpleWindow(display_, parent, 0, 0, static_cast<unsigned>(width_), static_cast<unsigned>(height_), 0, 0,
+                                        surface_->PaperRgb());
+        if (window_ == 0) {
+            Close();
+            return false;
+        }
+        X.XSelectInput(display_, window_, x11::ExposureMask | x11::ButtonPressMask | x11::ButtonReleaseMask | x11::PointerMotionMask
+                                              | x11::LeaveWindowMask | x11::EnterWindowMask | x11::KeyPressMask | x11::KeyReleaseMask
+                                              | x11::FocusChangeMask | x11::StructureNotifyMask);
+        // XEmbed: version 0, mapped - for the hosts that embed by that protocol
+        const long embed[2] = {0, 1};
+        const x11::Atom info = X.XInternAtom(display_, "_XEMBED_INFO", 0);
+        X.XChangeProperty(display_, window_, info, info, 32, x11::PropModeReplace, reinterpret_cast<const unsigned char*>(embed), 2);
+        gc_ = X.XCreateGC(display_, window_, 0, nullptr);
+        X.XMapWindow(display_, window_);
+        X.XFlush(display_);
+        if (frame_ != nullptr && run_loop_ == nullptr) {
+            void* loop = nullptr;
+            if (frame_->lpVtbl->queryInterface(frame_, Steinberg_Linux_IRunLoop_iid, &loop) == Steinberg_kResultOk && loop != nullptr) {
+                run_loop_ = static_cast<Steinberg_Linux_IRunLoop*>(loop);
+            }
+        }
+        if (run_loop_ != nullptr) {
+            run_loop_->lpVtbl->registerEventHandler(run_loop_, reinterpret_cast<Steinberg_Linux_IEventHandler*>(&events_),
+                                                    X.XConnectionNumber(display_));
+            run_loop_->lpVtbl->registerTimer(run_loop_, reinterpret_cast<Steinberg_Linux_ITimerHandler*>(&timer_), kTimerMs);
+        }
+        surface_->Tick();
+        RepaintAll();
+        Paint();
+        // The host was given a size for the screen's scale, and the window turns out to have another: it is told.
+        if (frame_ != nullptr && told_width_ != 0 && (size.right != told_width_ || size.bottom != told_height_)) {
+            told_width_ = size.right;
+            told_height_ = size.bottom;
+            frame_->lpVtbl->resizeView(frame_, AsPlugView(), &size);
+        }
+        return true;
+    }
+
+    void Close() {
+        x11::Api& X = x11::Api::Get();
+        if (run_loop_ != nullptr) {
+            run_loop_->lpVtbl->unregisterTimer(run_loop_, reinterpret_cast<Steinberg_Linux_ITimerHandler*>(&timer_));
+            run_loop_->lpVtbl->unregisterEventHandler(run_loop_, reinterpret_cast<Steinberg_Linux_IEventHandler*>(&events_));
+            run_loop_->lpVtbl->release(run_loop_);
+            run_loop_ = nullptr;
+        }
+        if (display_ != nullptr) {
+            // The host may have taken its window away first, and ours with it: what the server says then is let pass.
+            const x11::ErrorHandler before = X.XSetErrorHandler(&View::IgnoreError);
+            X.XSync(display_, 0);
+            Events();                               // a DestroyNotify of ours forgets the window
+            if (window_ != 0) {
+                X.XDestroyWindow(display_, window_);
+            }
+            for (x11::CursorId& cursor : cursors_) {
+                if (cursor != 0) {
+                    X.XFreeCursor(display_, cursor);
+                    cursor = 0;
+                }
+            }
+            if (gc_ != nullptr) {
+                X.XFreeGC(display_, gc_);
+                gc_ = nullptr;
+            }
+            X.XSync(display_, 0);
+            X.XSetErrorHandler(before);
+            X.XCloseDisplay(display_);
+            display_ = nullptr;
+        }
+        window_ = 0;
+        cursor_shown_ = -1;
+        if (!open_) {
+            return;
+        }
+        open_ = false;
+        plugin_.EditorClosed();
+        plugin_.meters().Detach();
+        surface_->Finish();
+        canvas_.Release();
+    }
+    static int IgnoreError(x11::Display*, x11::XErrorEvent*) { return 0; }
+
+    /// The screen's scale: Xft.dpi of the X server's resources (what desktops set when they scale), over 96.
+    float ScreenScale() const {
+        const char* resources = x11::Api::Get().XResourceManagerString(display_);
+        const char* at = resources != nullptr ? std::strstr(resources, "Xft.dpi:") : nullptr;
+        if (at == nullptr) {
+            return 1.0f;
+        }
+        const double dpi = std::strtod(at + 8, nullptr);
+        return dpi >= 48 && dpi <= 960 ? static_cast<float>(dpi / 96.0) : 1.0f;
+    }
+#endif
 
     /// The window drawn at another zoom: everything laid out again, the plug-in told for the project. The host has
     EditorSurface* Surface(UiMode mode) {
@@ -14161,7 +15025,7 @@ class View final : private EditorHost {
         if (next == surface_) {
             return true;
         }
-        if (switching_ || !window_ || GetCapture() == window_) {
+        if (switching_ || !Shown() || Dragging()) {
             return false;
         }
         switching_ = true;
@@ -14177,7 +15041,7 @@ class View final : private EditorHost {
         const Steinberg_ViewRect original = old->Layout().SizeAt(old_zoom * base_scale_);
         const bool same_size = original.right == size.right && original.bottom == size.bottom;
         const bool accepted = same_size || !frame_ || frame_->lpVtbl->resizeView(frame_, AsPlugView(), &size) == Steinberg_kResultTrue;
-        if (accepted && window_) {
+        if (accepted && Shown()) {
             old->Finish();
             plugin_.RememberView(mode, old->Mode());
             plugin_.set_view_zoom(mode, zoom_);
@@ -14197,11 +15061,11 @@ class View final : private EditorHost {
             }
         }
         switching_ = false;
-        if (window_) {
-            SetWindowPos(window_, nullptr, 0, 0, size.right, size.bottom, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-            InvalidateRect(window_, nullptr, FALSE);
+        if (Shown()) {
+            ResizeWindow(size.right, size.bottom);
+            RepaintAll();
         }
-        return accepted && window_;
+        return accepted && Shown();
     }
 
     /// already given the room, or is not to be asked.
@@ -14214,21 +15078,21 @@ class View final : private EditorHost {
         if (!switching_) {
             plugin_.set_view_zoom(surface_->Mode(), zoom_);
         }
-        if (!open_ || window_ == nullptr) {
+        if (!open_ || !Shown()) {
             return;
         }
         surface_->ScaleChanged();
         const Steinberg_ViewRect size = Size();
         told_width_ = size.right;
         told_height_ = size.bottom;
-        InvalidateRect(window_, nullptr, FALSE);
+        RepaintAll();
     }
 
     /// The grip or its menu asks for a zoom: the host is asked for the room - it may refuse it, and then nothing
     /// changes; most hosts answer by onSize() before they return.
     void AskZoom(float wanted) override {
         const float zoom = ZoomWithin(wanted);
-        if (zoom == zoom_ || window_ == nullptr) {
+        if (zoom == zoom_ || !Shown()) {
             return;
         }
         Steinberg_ViewRect size = SizeAt(zoom);
@@ -14236,9 +15100,7 @@ class View final : private EditorHost {
             return;
         }
         ApplyZoom(zoom);
-        if (window_ != nullptr) {
-            SetWindowPos(window_, nullptr, 0, 0, size.right, size.bottom, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
+        ResizeWindow(size.right, size.bottom);
     }
 
     /// Another scale of the screen, or named by the host: everything is laid out again at the same zoom, and the host
@@ -14249,13 +15111,13 @@ class View final : private EditorHost {
         }
         base_scale_ = scale;
         scale_ = base_scale_ * zoom_;
-        if (!open_ || window_ == nullptr) {
+        if (!open_ || !Shown()) {
             return;
         }
         surface_->ScaleChanged();
         Steinberg_ViewRect size = Size();
-        SetWindowPos(window_, nullptr, 0, 0, size.right, size.bottom, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        InvalidateRect(window_, nullptr, FALSE);
+        ResizeWindow(size.right, size.bottom);
+        RepaintAll();
         told_width_ = size.right;
         told_height_ = size.bottom;
         if (frame_ != nullptr) {
@@ -14264,6 +15126,19 @@ class View final : private EditorHost {
     }
 
     // ---- messages -----------------------------------------------------------------------------------------------------------
+#if defined(_WIN32)
+    void ResizeWindow(int width, int height) {
+        if (window_ != nullptr) {
+            SetWindowPos(window_, nullptr, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+    void RepaintAll() {
+        if (window_ != nullptr) {
+            InvalidateRect(window_, nullptr, FALSE);
+        }
+    }
+    bool Dragging() const { return window_ != nullptr && GetCapture() == window_; }
+
     static LRESULT CALLBACK Messages(HWND window, UINT message, WPARAM wide, LPARAM value) {
         if (message == WM_NCCREATE) {
             SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(value)->lpCreateParams));
@@ -14518,20 +15393,9 @@ class View final : private EditorHost {
     /// The browser opens the page - through the shell, loaded only now: no plug-in that is never asked pays for it.
     /// For the checks, MULTITAP_LINK_LOG names a file the link is written to instead.
     void OpenLink(const wchar_t* url) override {
-        wchar_t log[MAX_PATH] = {};
-        const DWORD named = GetEnvironmentVariableW(L"MULTITAP_LINK_LOG", log, MAX_PATH);
-        if (named > 0 && named < MAX_PATH) {
-            HANDLE file = CreateFileW(log, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (file != INVALID_HANDLE_VALUE) {
-                char line[256] = {};
-                const int length = WideCharToMultiByte(CP_UTF8, 0, url, -1, line, sizeof(line) - 2, nullptr, nullptr);
-                if (length > 0) {
-                    line[length - 1] = '\n';
-                    DWORD written = 0;
-                    WriteFile(file, line, static_cast<DWORD>(length), &written, nullptr);
-                }
-                CloseHandle(file);
-            }
+        const std::wstring log = os::Environment(L"MULTITAP_LINK_LOG");
+        if (!log.empty()) {
+            os::AppendLine(log, url);
             return;
         }
         using Execute = HINSTANCE(WINAPI*)(HWND, const wchar_t*, const wchar_t*, const wchar_t*, const wchar_t*, int);
@@ -14545,6 +15409,363 @@ class View final : private EditorHost {
         }
         FreeLibrary(shell);
     }
+#else
+    // ---- X11: the window's size, its events, its frame -------------------------------------------------------------------
+    void ResizeWindow(int width, int height) {
+        if (window_ != 0 && width > 0 && height > 0 && (width != width_ || height != height_)) {
+            width_ = width;
+            height_ = height;
+            x11::Api::Get().XResizeWindow(display_, window_, static_cast<unsigned>(width), static_cast<unsigned>(height));
+            x11::Api::Get().XFlush(display_);
+        }
+    }
+    void RepaintAll() { Invalidate(nullptr); }
+    bool Dragging() const { return window_ != 0 && captured_; }
+
+    // The host's run loop: the X connection has something to read, and the 40 ms tick.
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE HandlerQuery(void* face, const Steinberg_TUID iid, void** object) {
+        if (object == nullptr) {
+            return Steinberg_kInvalidArgument;
+        }
+        View& view = Of<View>(face);
+        Face* found = nullptr;
+        if (SameId(iid, Steinberg_FUnknown_iid)) {
+            found = static_cast<Face*>(face);
+        } else if (SameId(iid, Steinberg_Linux_ITimerHandler_iid)) {
+            found = &view.timer_;
+        } else if (SameId(iid, Steinberg_Linux_IEventHandler_iid)) {
+            found = &view.events_;
+        }
+        *object = found;
+        return found != nullptr ? Steinberg_kResultOk : Steinberg_kNoInterface;
+    }
+    static Steinberg_uint32 SMTG_STDMETHODCALLTYPE HandlerHold(void*) { return 1; }      // they live as long as the View
+    static void SMTG_STDMETHODCALLTYPE OnTimer(void* face) {
+        View& view = Of<View>(face);
+        if (view.window_ == 0) {
+            return;
+        }
+        view.Events();                              // also where a run loop is slow to say the connection has some
+        view.surface_->Tick();
+        view.Paint();
+    }
+    static void SMTG_STDMETHODCALLTYPE OnFdIsSet(void* face, Steinberg_Linux_FileDescriptor) {
+        View& view = Of<View>(face);
+        view.Events();
+        view.Paint();
+    }
+
+    /// What the X server has sent, handled in its order.
+    void Events() {
+        x11::Api& X = x11::Api::Get();
+        while (display_ != nullptr && X.XPending(display_) > 0) {
+            x11::XEvent event;
+            X.XNextEvent(display_, &event);
+            if (window_ != 0 && event.xany.window == window_) {
+                Handle(event);
+            }
+        }
+    }
+
+    /// One event as the surface's: the same calls the Win32 messages make.
+    void Handle(const x11::XEvent& event) {
+        EditorSurface& surface = *surface_;
+        switch (event.type) {
+            case x11::Expose: {
+                const RECT area = {event.xexpose.x, event.xexpose.y, event.xexpose.x + event.xexpose.width, event.xexpose.y + event.xexpose.height};
+                Invalidate(&area);
+                break;
+            }
+            case x11::ConfigureNotify:
+                width_ = event.xconfigure.width;
+                height_ = event.xconfigure.height;
+                break;
+            case x11::DestroyNotify:
+                if (event.xdestroywindow.window == window_) {
+                    window_ = 0;                    // gone with the host's window
+                }
+                break;
+            case x11::ButtonPress: {
+                const x11::XButtonEvent& press = event.xbutton;
+                held_ = press.state;
+                const bool shift = (press.state & x11::ShiftMask) != 0, control = (press.state & x11::ControlMask) != 0;
+                if (press.button == x11::Button1) {
+                    // X has no double click: a second press soon and near the first is one, as Windows makes it
+                    const std::uint64_t now = NowMs();
+                    const bool twice = now - last_press_ms_ <= kDoubleClickMs && std::abs(press.x - last_press_x_) <= 4
+                                       && std::abs(press.y - last_press_y_) <= 4;
+                    last_press_ms_ = twice ? 0 : now;
+                    last_press_x_ = press.x;
+                    last_press_y_ = press.y;
+                    pressed_ = true;
+                    surface.PointerDown(press.x, press.y, twice, shift, control);
+                } else if (press.button == x11::Button3) {
+                    surface.PointerRight(press.x, press.y);
+                } else if (press.button == x11::Button4 || press.button == x11::Button5) {
+                    surface.Wheel(press.x, press.y, press.button == x11::Button4 ? WHEEL_DELTA : -WHEEL_DELTA, shift);
+                }
+                break;
+            }
+            case x11::ButtonRelease:
+                held_ = event.xbutton.state;
+                if (event.xbutton.button == x11::Button1 && pressed_) {
+                    pressed_ = false;
+                    surface.PointerUp(event.xbutton.x, event.xbutton.y);
+                    captured_ = false;          // the implicit grab ends with the button
+                }
+                break;
+            case x11::MotionNotify: {
+                held_ = event.xmotion.state;
+                surface.PointerMoved(event.xmotion.x, event.xmotion.y, (event.xmotion.state & x11::ShiftMask) != 0);
+                ShowCursor(surface.CursorAt(event.xmotion.x, event.xmotion.y));
+                break;
+            }
+            case x11::LeaveNotify:
+                if (event.xcrossing.mode == x11::NotifyNormal && !pressed_) {
+                    surface.PointerLeft();
+                }
+                break;
+            case x11::FocusOut: {
+                // Not lost: the focus the pointer gave (PointerRoot) turning into this window's own when it takes the
+                // keyboard for a value typed, a grab's coming and going, or a focus back here by the time this is read.
+                const x11::XFocusChangeEvent& change = event.xfocus;
+                x11::Window focus = 0;
+                int revert = 0;
+                x11::Api::Get().XGetInputFocus(display_, &focus, &revert);
+                if (change.detail != x11::NotifyPointer && change.mode != x11::NotifyGrab && change.mode != x11::NotifyUngrab
+                    && focus != window_) {
+                    surface.FocusLost();
+                }
+                break;
+            }
+            case x11::KeyPress: {
+                x11::XKeyEvent key = event.xkey;
+                held_ = key.state;
+                char typed[16] = {};
+                x11::KeySym symbol = 0;
+                const int length = x11::Api::Get().XLookupString(&key, typed, sizeof(typed) - 1, &symbol, nullptr);
+                const int code = symbol == x11::XK_Return || symbol == x11::XK_KP_Enter ? kKeyReturn : symbol == x11::XK_Escape ? kKeyEscape
+                               : symbol == x11::XK_BackSpace ? kKeyBack : symbol == x11::XK_Delete ? kKeyDelete : symbol == x11::XK_Up ? kKeyUp
+                               : symbol == x11::XK_Down ? kKeyDown : symbol == x11::XK_Page_Up ? kKeyPageUp
+                               : symbol == x11::XK_Page_Down ? kKeyPageDown : symbol == x11::XK_Home ? kKeyHome : symbol == x11::XK_End ? kKeyEnd
+                               : symbol == x11::XK_Tab || symbol == x11::XK_ISO_Left_Tab ? kKeyTab : 0;
+                // as Windows' virtual keys: a letter in capitals, a digit as it is
+                wchar_t letter = 0;
+                if (symbol >= 'a' && symbol <= 'z') {
+                    letter = static_cast<wchar_t>(symbol - 'a' + 'A');
+                } else if ((symbol >= 'A' && symbol <= 'Z') || (symbol >= '0' && symbol <= '9')) {
+                    letter = static_cast<wchar_t>(symbol);
+                }
+                surface.WindowKey(code, letter, Held());
+                const wchar_t sign = Character(symbol, typed, length);
+                if (sign >= 32 && sign != 127) {
+                    surface.WindowChar(sign);
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    /// The character a key typed: Latin-1 as XLookupString gives it, Cyrillic and the rest by their key symbols.
+    static wchar_t Character(x11::KeySym symbol, const char* typed, int length) {
+        if (symbol >= 0x01000100 && symbol <= 0x0110FFFF) {
+            return static_cast<wchar_t>(symbol - 0x01000000);           // Unicode key symbols
+        }
+        if (symbol >= 0x6a1 && symbol <= 0x6ff) {                     // Cyrillic (keysymdef.h, 0x6a1 to 0x6ff)
+            static const char16_t cyrillic[] =
+                u"\u0452\u0453\u0451\u0454\u0455\u0456\u0457\u0458\u0459\u045a\u045b\u045c\u0491\u045e\u045f\u2116"
+                u"\u0402\u0403\u0401\u0404\u0405\u0406\u0407\u0408\u0409\u040a\u040b\u040c\u0490\u040e\u040f"
+                u"\u044e\u0430\u0431\u0446\u0434\u0435\u0444\u0433\u0445\u0438\u0439\u043a\u043b\u043c\u043d\u043e"
+                u"\u043f\u044f\u0440\u0441\u0442\u0443\u0436\u0432\u044c\u044b\u0437\u0448\u044d\u0449\u0447\u044a"
+                u"\u042e\u0410\u0411\u0426\u0414\u0415\u0424\u0413\u0425\u0418\u0419\u041a\u041b\u041c\u041d\u041e"
+                u"\u041f\u042f\u0420\u0421\u0422\u0423\u0416\u0412\u042c\u042b\u0417\u0428\u042d\u0429\u0427\u042a";
+            return static_cast<wchar_t>(cyrillic[symbol - 0x6a1]);
+        }
+        if (length == 1) {
+            return static_cast<wchar_t>(static_cast<unsigned char>(typed[0]));
+        }
+        return 0;
+    }
+
+    /// The cursor's shape over the window, changed only when it changes.
+    void ShowCursor(Cursor shape) {
+        x11::Api& X = x11::Api::Get();
+        const int index = static_cast<int>(shape);
+        if (index == cursor_shown_ || window_ == 0 || index < 0 || index >= 7) {
+            return;
+        }
+        static const unsigned shapes[7] = {x11::XC_left_ptr, x11::XC_left_ptr, x11::XC_hand2, x11::XC_xterm, x11::XC_X_cursor,
+                                           x11::XC_fleur, x11::XC_bottom_right_corner};
+        if (cursors_[index] == 0) {
+            cursors_[index] = X.XCreateFontCursor(display_, shapes[index]);
+        }
+        X.XDefineCursor(display_, window_, cursors_[index]);
+        cursor_shown_ = index;
+    }
+
+    // ---- drawing --------------------------------------------------------------------------------------------------------
+
+    /// What is to be drawn again, if anything: only the parts that moved when nothing else is (the tiles: meters, scope,
+    /// lamp), else the whole frame; then put on the window.
+    void Paint() {
+        if (window_ == 0 || dirty_count_ == 0) {
+            return;
+        }
+        RECT tiles[3];
+        const int count = surface_->Tiles(tiles, 3);
+        bool local = count > 0 && !dirty_all_;
+        for (int d = 0; local && d < dirty_count_; ++d) {
+            bool within = false;
+            for (int t = 0; t < count && !within; ++t) {
+                within = dirty_[d].left >= tiles[t].left && dirty_[d].top >= tiles[t].top && dirty_[d].right <= tiles[t].right
+                         && dirty_[d].bottom <= tiles[t].bottom;
+            }
+            local = within;
+        }
+        dirty_count_ = 0;
+        dirty_all_ = false;
+        CairoCanvas& g = canvas_;
+        if (local && g.Width() == width_ && g.Height() == height_ && g.Begin(width_, height_, scale_, false)) {
+            for (int t = 0; t < count; ++t) {
+                g.PushClip(tiles[t]);
+                surface_->RenderTile(tiles[t]);
+                g.PopClip();
+            }
+            if (g.End()) {
+                for (int t = 0; t < count; ++t) {
+                    Show(tiles[t]);
+                }
+                return;
+            }
+        }
+        const RECT client = {0, 0, width_, height_};
+        bool drawn = g.Begin(width_, height_, scale_);
+        if (drawn) {
+            surface_->Render(client);
+            drawn = g.End();
+        }
+        if (!drawn) {
+            surface_->LostFrame();                  // the whole frame again at the next tick
+            return;
+        }
+        Show(client);
+    }
+
+    /// A part of the frame put on the window.
+    void Show(const RECT& part) {
+        x11::Api& X = x11::Api::Get();
+        const unsigned char* pixels = canvas_.Pixels();
+        if (pixels == nullptr || window_ == 0) {
+            return;
+        }
+        const int screen = X.XDefaultScreen(display_);
+        const x11::Visual* visual = X.XDefaultVisual(display_, screen);
+        x11::XImage image = {};
+        image.width = canvas_.Width();
+        image.height = canvas_.Height();
+        image.format = x11::ZPixmap;
+        image.data = reinterpret_cast<char*>(const_cast<unsigned char*>(pixels));
+        image.byte_order = x11::LSBFirst;
+        image.bitmap_unit = 32;
+        image.bitmap_bit_order = x11::LSBFirst;
+        image.bitmap_pad = 32;
+        image.depth = X.XDefaultDepth(display_, screen);
+        image.bytes_per_line = canvas_.Stride();
+        image.bits_per_pixel = 32;
+        image.red_mask = visual->red_mask;
+        image.green_mask = visual->green_mask;
+        image.blue_mask = visual->blue_mask;
+        if (X.XInitImage(&image) == 0) {
+            return;
+        }
+        const int left = part.left > 0 ? part.left : 0, top = part.top > 0 ? part.top : 0;
+        const int right = part.right < image.width ? part.right : image.width, bottom = part.bottom < image.height ? part.bottom : image.height;
+        if (right > left && bottom > top) {
+            X.XPutImage(display_, window_, gc_, &image, left, top, left, top, static_cast<unsigned>(right - left), static_cast<unsigned>(bottom - top));
+            X.XFlush(display_);
+        }
+    }
+
+    // ---- the platform's services to the surface (EditorHost) ------------------------------------------------------
+
+    bool Shown() const override { return window_ != 0; }
+    /// Drawn again at the end of this batch of events or at the next tick: a few parts, or all.
+    void Invalidate(const RECT* area) override {
+        if (window_ == 0) {
+            return;
+        }
+        if (area == nullptr || dirty_count_ == kDirtyRoom) {
+            dirty_all_ = true;
+            dirty_[0] = RECT{0, 0, width_, height_};
+            dirty_count_ = 1;
+            return;
+        }
+        if (!dirty_all_) {
+            dirty_[dirty_count_++] = *area;
+        }
+    }
+    // While a button is held, X sends the pointer's events to the window it was pressed in (an implicit grab); what
+    // is kept is only that a drag holds the pointer, as Windows' capture says - a click on a menu is no drag.
+    void CapturePointer() override { captured_ = window_ != 0; }
+    void ReleasePointer() override { captured_ = false; }
+    bool WatchPointerLeaving() override { return window_ != 0; }       // LeaveNotify comes by itself
+    POINT PointerAt() const override {
+        POINT point = {};
+        if (window_ != 0) {
+            x11::Window root = 0, child = 0;
+            int root_x = 0, root_y = 0, x = 0, y = 0;
+            unsigned mask = 0;
+            x11::Api::Get().XQueryPointer(display_, window_, &root, &child, &root_x, &root_y, &x, &y, &mask);
+            point.x = x;
+            point.y = y;
+        }
+        return point;
+    }
+    HeldKeys Held() const override {
+        unsigned mask = held_;
+        if (window_ != 0) {
+            x11::Window root = 0, child = 0;
+            int root_x = 0, root_y = 0, x = 0, y = 0;
+            x11::Api::Get().XQueryPointer(display_, window_, &root, &child, &root_x, &root_y, &x, &y, &mask);
+        }
+        HeldKeys held;
+        held.shift = (mask & x11::ShiftMask) != 0;
+        held.control = (mask & x11::ControlMask) != 0;
+        held.alt = (mask & x11::Mod1Mask) != 0;
+        return held;
+    }
+    void TakeFocus() override {
+        if (window_ != 0) {
+            x11::Api::Get().XSetInputFocus(display_, window_, x11::RevertToParent, x11::CurrentTime);
+            x11::Api::Get().XFlush(display_);
+        }
+    }
+    // The keyboard goes back by itself when the user clicks elsewhere; another program's window is not ours to name.
+    void ReturnFocus() override {}
+    void SetTitle(const wchar_t*) override {}         // a child window has no title of its own
+    RECT Client() const override { return RECT{0, 0, window_ != 0 ? width_ : 0, window_ != 0 ? height_ : 0}; }
+    /// The browser opens the page (xdg-open, in the background). For the checks, MULTITAP_LINK_LOG names a file the
+    /// link is written to instead.
+    void OpenLink(const wchar_t* url) override {
+        const std::wstring log = os::Environment(L"MULTITAP_LINK_LOG");
+        if (!log.empty()) {
+            os::AppendLine(log, url);
+            return;
+        }
+        const std::string address = os::Utf8(url);
+        char shell[] = "/bin/sh", option[] = "-c", program[] = "xdg-open \"$1\" > /dev/null 2>&1 &", name[] = "sh";
+        std::vector<char> argument(address.begin(), address.end());
+        argument.push_back('\0');
+        char* arguments[] = {shell, option, program, name, argument.data(), nullptr};
+        pid_t child = 0;
+        if (posix_spawn(&child, "/bin/sh", nullptr, nullptr, arguments, environ) == 0) {
+            int status = 0;
+            waitpid(child, &status, 0);             // the shell returns at once; xdg-open goes on alone
+        }
+    }
+#endif
 
     Face view_, scaling_;
     std::atomic<std::uint32_t> references_{1};
@@ -14556,7 +15777,11 @@ class View final : private EditorHost {
     int told_width_ = 0, told_height_ = 0;          // the size the host was given last
 
     EditorState state_;
+#if defined(_WIN32)
     Direct2DCanvas canvas_;                         // before the layouts, which draw in it
+#else
+    CairoCanvas canvas_;                            // before the layouts, which draw in it
+#endif
     expert::TapView<UiMode::Compact> compact_;
     expert::TapView<UiMode::Wide> wide_;
     expert::TapView<UiMode::Matrix> matrix_;
@@ -14564,8 +15789,33 @@ class View final : private EditorHost {
     expert::TapView<UiMode::Vintage> vintage_;
     EditorSurface* surface_ = nullptr;
     bool switching_ = false;
+#if defined(_WIN32)
     HWND window_ = nullptr;                         // the window the host gave us a child in
     HWND focus_before_ = nullptr;                   // where the keyboard was before a typed value took it
+#else
+    static constexpr std::uint64_t kDoubleClickMs = 400;
+    static constexpr int kDirtyRoom = 8;            // parts to be drawn again kept apart; more: all of it
+    x11::Display* display_ = nullptr;               // the window's own connection to the X server
+    x11::Window window_ = 0;                        // ours, a child of the host's
+    x11::GC gc_ = nullptr;
+    Steinberg_Linux_IRunLoop* run_loop_ = nullptr;  // the host's, from its frame
+    Face timer_, events_;                           // ITimerHandler and IEventHandler, for the run loop
+    int width_ = 0, height_ = 0;
+    RECT dirty_[kDirtyRoom] = {};
+    int dirty_count_ = 0;
+    bool dirty_all_ = false;
+    bool pressed_ = false;                          // the left button is down in the window
+    bool captured_ = false;                         // and a drag holds the pointer (CapturePointer)
+    unsigned held_ = 0;                             // the modifier keys of the last event
+    std::uint64_t last_press_ms_ = 0;               // the last press, for a double click
+    int last_press_x_ = 0, last_press_y_ = 0;
+    x11::CursorId cursors_[7] = {};
+    int cursor_shown_ = -1;
+
+  public:
+    static const Steinberg_Linux_ITimerHandlerVtbl kTimerTable;
+    static const Steinberg_Linux_IEventHandlerVtbl kEventTable;
+#endif
 };
 
 const Steinberg_IPlugViewVtbl View::kViewTable = {
@@ -14578,6 +15828,17 @@ const Steinberg_IPlugViewContentScaleSupportVtbl View::kScalingTable = {
     &View::Query, &View::AddRef, &View::Release,
     &View::SetContentScaleFactor,
 };
+
+#if !defined(_WIN32)
+const Steinberg_Linux_ITimerHandlerVtbl View::kTimerTable = {
+    &View::HandlerQuery, &View::HandlerHold, &View::HandlerHold,
+    &View::OnTimer,
+};
+const Steinberg_Linux_IEventHandlerVtbl View::kEventTable = {
+    &View::HandlerQuery, &View::HandlerHold, &View::HandlerHold,
+    &View::OnFdIsSet,
+};
+#endif
 
 Steinberg_IPlugView* SMTG_STDMETHODCALLTYPE Plugin::CreateView(void* face, Steinberg_FIDString name) {
     if (name == nullptr || std::strcmp(name, Steinberg_Vst_ViewType_kEditor) != 0) {
@@ -14693,6 +15954,7 @@ Face factory = Face{&kFactoryTable, nullptr};
 
 extern "C" {
 
+#if defined(_WIN32)
 __declspec(dllexport) bool InitDll() { return true; }
 __declspec(dllexport) bool ExitDll() { return true; }
 
@@ -14710,5 +15972,18 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     }
     return TRUE;
 }
+#else
+// Linux: the host calls ModuleEntry with the file's handle once it is loaded and ModuleExit before it lets it go.
+#define ATAVACHRON_EXPORT __attribute__((visibility("default")))
+ATAVACHRON_EXPORT bool ModuleEntry(void*) { return true; }
+ATAVACHRON_EXPORT bool ModuleExit() { return true; }
+
+ATAVACHRON_EXPORT Steinberg_IPluginFactory* GetPluginFactory() {
+    return reinterpret_cast<Steinberg_IPluginFactory*>(&factory);
+}
+
+/// Not VST3's, the check program's: plug-ins and windows that have been made and not yet let go of.
+ATAVACHRON_EXPORT int MultiTapObjectsAlive() { return objects_alive.load(std::memory_order_relaxed); }
+#endif
 
 }  // extern "C"

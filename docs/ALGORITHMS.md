@@ -3,7 +3,7 @@
 Atavachron is an eight-line modulation delay. Its sound engine is a re-implementation of the eight-band delay of the
 Yamaha UD-Stomp, written from the owner's manual and from measurements of a Yamaha MagicStomp, which has the same
 eight-band delays and the same controls. The engine was written for a hardware pedal (Electrosmith Daisy Seed);
-this repository holds the VST3 plug-in for Windows that is built around it. The pedal's firmware is not part of it.
+this repository holds the VST3 plug-in for Windows and Linux that is built around it. The pedal's firmware is not part of it.
 
 This document explains the algorithms: what the engine computes, why it computes it that way, how the laws of the
 controls were found, and how the plug-in around the engine is built. The user guide
@@ -41,7 +41,8 @@ Contents
 | `host/wav.h`, `host/png.h` | Small WAV and PNG writers used by the checks |
 | `vst3/multitap_vst3.cpp` | The VST3 plug-in and its editor, one translation unit |
 | `vst3/graph_spread.h` | Layout of overlapping circles on the arrival map |
-| `vst3/vst3_check.cpp` | A minimal VST3 host that loads the built plug-in and tests it |
+| `vst3/platform_posix.h`, `vst3/platform_x11.h` | What Linux needs of Windows' types, and the few Xlib and Cairo functions the window calls |
+| `vst3/vst3_check.cpp`, `vst3/vst3_check_x11.h` | A minimal VST3 host that loads the built plug-in and tests it; on Linux it drives the window through X |
 | `vst3/build.ps1` | Build, checks and validation |
 | `vst3/package/` | The texts of the release archive |
 | `vst3/docs/guide/` | The user guide: HTML source, pictures, PDF build script |
@@ -311,9 +312,11 @@ The bench recordings themselves are not part of this repository.
 ## 12. The plug-in
 
 **Structure.** VST3 is a set of COM-like interfaces. The plug-in implements them directly against Steinberg's C API
-header, not with the C++ SDK: there is nothing to build first, no VSTGUI, and the window is plain Win32 drawn with
-Direct2D and DirectWrite. One object is component, processor and controller at once (a single-component effect). It is
-built with the zig toolchain into one DLL.
+header, not with the C++ SDK: there is nothing to build first and no VSTGUI. On Windows the window is plain Win32 drawn
+with Direct2D and DirectWrite; on Linux it is a plain X11 window drawn with Cairo, both libraries opened at run time
+(`dlopen`) rather than linked, and called back by the host's run loop (`IRunLoop`). One object is component, processor
+and controller at once (a single-component effect). The same zig toolchain builds it, on Windows, into one DLL and, for
+Linux, into one shared object (x86-64, glibc 2.29 and later).
 
 **What plays.** The plug-in runs the firmware's own pedal logic (`ud::Pedal`) in its Live mode, without the board: the dry
 sound goes through the engine at the patch's DIRECT LEVEL and PAN, as on the original, and there is no converter latency
@@ -399,8 +402,9 @@ middle or the end, as the user chooses. A sweep follows a smoothstep curve, $`u^
 ## 13. The editor
 
 **Drawing.** All five layouts are one editor template instantiated per layout, drawing through one vector canvas
-(Direct2D, DirectWrite) behind a small platform layer. Colours are named roles in palettes, not literals in the drawing
-code.
+(Direct2D and DirectWrite on Windows, Cairo on Linux) behind a small platform layer. Colours are named roles in palettes,
+not literals in the drawing code. On Linux the type is Noto, each kind set just small enough that a line of it is as long
+as in the Windows font the layouts were drawn with; characters a font lacks come from the first fallback that has them.
 
 **The arrival map** places each line at its pan (across) and its arrival time (up). The arrival is the sum of heard times
 along the line's chain of sources. The vertical scale is linear near zero and logarithmic above about 10 ms:
@@ -505,8 +509,10 @@ suite, which lives with the pedal's firmware and is not part of this repository;
 6. **The plug-in.** `vst3/vst3_check.cpp` is a small VST3 host. It loads the built DLL as a host does, opens its window
    and drives it with real Win32 mouse and keyboard messages, then checks the rendered pixels, the saved state bytes and
    the audio: 214 checks, including bit-identity of the output with a headless instance of the pedal, state round
-   trips with earlier state formats, and every layout at several sizes. Each release also passes Steinberg's VST3
-   validator (537 tests) and pluginval at strictness 10.
+   trips with earlier state formats, and every layout at several sizes. Built for Linux, the same program runs on a
+   virtual X display: the sound, state and edits as on Windows, and the window driven by X events and by the server's
+   own input (XTEST) - 59 checks. Each release also passes Steinberg's VST3 validator (537 tests) and pluginval at
+   strictness 10, on both systems.
 
 ## 15. Building
 
@@ -517,6 +523,9 @@ Requirements: Windows 10 or 11 (64-bit), Windows PowerShell, git, and the zig to
 - `-Check` also builds and runs `vst3_check`; its pictures go to `vst3\build\check`.
 - `-Validate` also runs Steinberg's VST3 validator, built from the SDK's sources, and pluginval; both are fetched on
   first use.
+- `-Linux` also builds the Linux version, `vst3\build\linux\Atavachron.vst3`, with the same zig; with `-Check` and
+  `-Validate` its checks, Steinberg's validator for Linux and pluginval for Linux run in WSL (Ubuntu 24.04 with Xvfb,
+  Cairo and fonts; `-Distribution` names another).
 - `vst3\docs\guide\build_guide.ps1` prints the user guide to PDF with Microsoft Edge.
 
 ---

@@ -37,5 +37,9 @@ Runtime libraries
 ------------------------------------------------------------------------------------------
 Atavachron is compiled with Zig / Clang. Its C++ runtime comes from the LLVM project
 (libc++, libunwind; Apache License 2.0 with LLVM Exceptions - https://llvm.org/LICENSE.txt)
-and from MinGW-w64 (https://www.mingw-w64.org; see its COPYING files for the licenses of
-the runtime).
+and, on Windows, from MinGW-w64 (https://www.mingw-w64.org; see its COPYING files for the
+licenses of the runtime).
+
+On Linux the plug-in uses the system's own C library (glibc), Xlib (libX11) and Cairo
+(libcairo) and the fonts installed on the computer; none of them is included in the
+archive - they are loaded from the system when the plug-in runs.

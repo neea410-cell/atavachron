@@ -43,6 +43,7 @@
 #pragma clang diagnostic pop
 #endif
 
+#if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -53,6 +54,21 @@
 #define UNICODE
 #endif
 #include <windows.h>
+#else
+// Linux: the audio, state and pattern checks; the window has its own checks (vst3_check_x11.h)
+#include <cstdlib>
+#include <dlfcn.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+
+#include "platform_x11.h"
+extern char** environ;
+#endif
 #include <xmmintrin.h>
 
 namespace {
@@ -288,7 +304,7 @@ int EditedIn(const std::vector<unsigned char>& state, std::vector<std::pair<int,
 }
 
 /// A control of a state of version 4.
-ControlBytes ControlIn(const std::vector<unsigned char>& state, int control) {
+[[maybe_unused]] ControlBytes ControlIn(const std::vector<unsigned char>& state, int control) {
     ControlBytes read;
     const std::size_t at = 28 + static_cast<std::size_t>(control) * 20;
     if (state.size() >= at + 20) {
@@ -643,6 +659,7 @@ const Steinberg_Vst_IParamValueQueueVtbl Changes::kQueueTable = {
     &Changes::QueueAdd,
 };
 
+#if defined(_WIN32)
 /// The frame a window sits in: asked for another size, it gives the room and says so - as hosts do.
 struct Frame : Counted {
     Face face;
@@ -680,15 +697,21 @@ struct Frame : Counted {
 const Steinberg_IPlugFrameVtbl Frame::kTable = {
     &Frame::Query, &Hold<Frame>, &LetGo<Frame>, &Frame::Resize,
 };
+#endif  // _WIN32: the checks that drive a Win32 window
 
 // ---- the plug-in file ------------------------------------------------------------------------------------------------------
 
 struct Module {
+#if defined(_WIN32)
     HMODULE library = nullptr;
+#else
+    void* library = nullptr;
+#endif
     Steinberg_IPluginFactory* factory = nullptr;
     int (*objects_alive)() = nullptr;
     bool (*exit_dll)() = nullptr;
 
+#if defined(_WIN32)
     bool Load(const std::wstring& path) {
         library = LoadLibraryW(path.c_str());
         if (library == nullptr) {
@@ -714,6 +737,35 @@ struct Module {
         const bool left_well = exit_dll == nullptr || exit_dll();
         return FreeLibrary(library) != 0 && left_well;
     }
+#else
+    /// Linux: the host calls ModuleEntry with the file's handle before anything else, ModuleExit last.
+    bool Load(const std::string& path) {
+        library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (library == nullptr) {
+            return false;
+        }
+        using Enter = bool (*)(void*);
+        using Leave = bool (*)();
+        using GetFactory = Steinberg_IPluginFactory* (*)();
+        const Enter enter = reinterpret_cast<Enter>(dlsym(library, "ModuleEntry"));
+        exit_dll = reinterpret_cast<Leave>(dlsym(library, "ModuleExit"));
+        const GetFactory get_factory = reinterpret_cast<GetFactory>(dlsym(library, "GetPluginFactory"));
+        objects_alive = reinterpret_cast<int (*)()>(dlsym(library, "MultiTapObjectsAlive"));
+        if (get_factory == nullptr || enter == nullptr || exit_dll == nullptr || !enter(library)) {
+            return false;
+        }
+        factory = get_factory();
+        return factory != nullptr;
+    }
+    bool Unload() {
+        if (factory != nullptr) {
+            factory->lpVtbl->release(factory);
+            factory = nullptr;
+        }
+        const bool left_well = exit_dll == nullptr || exit_dll();
+        return dlclose(library) == 0 && left_well;
+    }
+#endif
 };
 
 // ---- one plug-in, as a host holds it ----------------------------------------------------------------------------------------
@@ -1071,6 +1123,7 @@ std::vector<unsigned char> FileBytes(const std::string& path) {
 
 /// Runs a program and waits for it; what it prints is thrown away. Returns its exit code, -1 when it did not start.
 int RunProgram(const std::string& command_line) {
+#if defined(_WIN32)
     SECURITY_ATTRIBUTES inherit = {sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
     HANDLE nowhere = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr);
     STARTUPINFOA start = {};
@@ -1091,6 +1144,22 @@ int RunProgram(const std::string& command_line) {
     }
     CloseHandle(nowhere);
     return static_cast<int>(code);
+#else
+    const std::string quiet = command_line + " > /dev/null 2>&1";
+    char shell[] = "/bin/sh", option[] = "-c";
+    std::vector<char> line(quiet.begin(), quiet.end());
+    line.push_back('\0');
+    char* arguments[] = {shell, option, line.data(), nullptr};
+    pid_t child = 0;
+    if (posix_spawn(&child, "/bin/sh", nullptr, nullptr, arguments, environ) != 0) {
+        return -1;
+    }
+    int status = 0;
+    if (waitpid(child, &status, 0) < 0 || !WIFEXITED(status)) {
+        return -1;
+    }
+    return WEXITSTATUS(status);
+#endif
 }
 
 // ---- checks: the factory, the interfaces, the parameter ------------------------------------------------------------------
@@ -1392,6 +1461,12 @@ void CheckInterfaces(Module& module, HostContext& host) {
 
 // ---- checks: the sound ------------------------------------------------------------------------------------------------------
 
+#if defined(_WIN32)
+constexpr char kSeparator[] = "\\";
+#else
+constexpr char kSeparator[] = "/";
+#endif
+
 struct Paths {
     std::string folder;
     std::string ud_host;
@@ -1406,7 +1481,7 @@ void CheckSound(Module& module, HostContext& host, const Paths& paths) {
     wav::Sound file;
     file.left = made.left;
     file.right = made.right;
-    const std::string in_path = paths.folder + "\\check_in.wav";
+    const std::string in_path = paths.folder + kSeparator + "check_in.wav";
     std::string error;
     wav::Sound read;
     if (!wav::Write(in_path, file) || !wav::Read(in_path, read, error)) {
@@ -1453,10 +1528,10 @@ void CheckSound(Module& module, HostContext& host, const Paths& paths) {
         wav::Sound written;
         written.left = out.left;
         written.right = out.right;
-        const std::string plugin_path = paths.folder + "\\plugin_" + patch + ".wav";
+        const std::string plugin_path = paths.folder + kSeparator + "plugin_" + patch + ".wav";
         wav::Write(plugin_path, written);
         if (!paths.ud_host.empty()) {
-            const std::string host_path = paths.folder + "\\ud_host_" + patch + ".wav";
+            const std::string host_path = paths.folder + kSeparator + "ud_host_" + patch + ".wav";
             const std::string command = "\"" + paths.ud_host + "\" render " + patch + " --board none --in \"" + in_path + "\" --out \"" + host_path + "\" --seconds 7";
             const int code = RunProgram(command);
             const std::vector<unsigned char> mine = FileBytes(plugin_path), theirs = FileBytes(host_path);
@@ -2114,6 +2189,7 @@ void CheckOddCalls(Module& module, HostContext& host) {
 
 // ---- checks: the window ----------------------------------------------------------------------------------------------------
 
+#if defined(_WIN32)
 struct Picture {
     int width = 0, height = 0;
     std::vector<std::uint8_t> rgb;
@@ -4592,9 +4668,11 @@ void CheckEditor(Module& module, HostContext& host, const Paths& paths) {
            "1500 edits in the window and moves of a control by the host while the audio thread plays (%u blocks): every sample out is a number; then the plug-in is let go of and holds nothing of the host's",
            blocks_played);
 }
+#endif  // _WIN32: the checks that drive a Win32 window
 
 // ---- checks: the user's patches ------------------------------------------------------------------------------------------
 
+#if defined(_WIN32)
 /// One slot of the user's bank, read from its file as the description has it (multitap_vst3.cpp, "the user's patches").
 struct BankSlot {
     bool read = false;
@@ -4861,6 +4939,7 @@ std::vector<unsigned char> TempoIn(const std::vector<unsigned char>& state, int 
     }
     return {};
 }
+#endif  // _WIN32: the checks that drive a Win32 window
 
 // ---- the arrival map's honest layout -------------------------------------------------------------------------------------
 
@@ -5037,6 +5116,7 @@ void CheckGraphSpread() {
     }
 }
 
+#if defined(_WIN32)
 /// Where a colour shows as a filled circle: the centre of its densest patch of pixels in `area`.
 bool DiscAt(const Picture& picture, RECT area, COLORREF colour, int tolerance, double& cx, double& cy) {
     const auto matches = [&](int x, int y) {
@@ -7672,6 +7752,7 @@ void CheckPatchLevel(Module& module, HostContext& host, const Paths& paths) {
            "011 from a project with its LEVEL at +3.5 dB: the bits of the pedal given that patch (%zu samples differ), not the factory's at 0 dB (%zu differ); the state comes back the same",
            to_patch.samples, to_factory.samples);
 }
+#endif  // _WIN32: the checks that drive a Win32 window
 
 // ---- checks: the time it takes ---------------------------------------------------------------------------------------------
 
@@ -7709,6 +7790,7 @@ void CheckSpeed(Module& module, HostContext& host) {
 
 // ---- another program, unseen -------------------------------------------------------------------------------------------
 
+#if defined(_WIN32)
 /// Windows can have more desktops than the one on the screen. A program started on another one makes its windows
 /// there: they are created, sized and sent their messages like any, and no one sees them. `minutes`: after that
 /// long the program is stopped. Returns its exit code; -1 when it could not be started, -2 when it was stopped.
@@ -7749,10 +7831,16 @@ int RunUnseen(const std::string& command_line, const std::string& output_path, i
     CloseDesktop(desktop);
     return code;
 }
+#endif  // _WIN32: the checks that drive a Win32 window
+
+#if !defined(_WIN32)
+#include "vst3_check_x11.h"
+#endif
 
 }  // namespace
 
 int main(int count, char** arguments) {
+#if defined(_WIN32)
     if (count >= 4 && std::string(arguments[1]) == "unseen") {
         std::string command_line;
         for (int at = 3; at < count; ++at) {         // put together again as one line, each part in quotes that needs them
@@ -7766,6 +7854,7 @@ int main(int count, char** arguments) {
         }
         return code;
     }
+#endif
     if (count < 3) {
         std::printf("vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe> | --check-recall]\n"
                     "vst3_check unseen <file for what it prints> <program> [its arguments ...]\n");
@@ -7778,14 +7867,23 @@ int main(int count, char** arguments) {
             paths.ud_host = arguments[at + 1];
         }
     }
+#if defined(_WIN32)
     CreateDirectoryA(paths.folder.c_str(), nullptr);
+#else
+    mkdir(paths.folder.c_str(), 0755);
+#endif
     // The user's patches go to a bank of the check's own, empty at the start - never the user's real one.
-    paths.bank = paths.folder + "\\user.bank";
-    DeleteFileA(paths.bank.c_str());
-    DeleteFileA((paths.bank + ".new").c_str());
-    DeleteFileA((paths.bank + ".favorites").c_str());
+    paths.bank = paths.folder + kSeparator + "user.bank";
+    std::remove(paths.bank.c_str());
+    std::remove((paths.bank + ".new").c_str());
+    std::remove((paths.bank + ".favorites").c_str());
+#if defined(_WIN32)
     SetEnvironmentVariableA("MULTITAP_USER_BANK", paths.bank.c_str());
+#else
+    setenv("MULTITAP_USER_BANK", paths.bank.c_str(), 1);
+#endif
     const std::string narrow_path = arguments[1];
+#if defined(_WIN32)
     std::wstring path(narrow_path.size(), L' ');
     path.resize(static_cast<std::size_t>(MultiByteToWideChar(CP_ACP, 0, narrow_path.c_str(), static_cast<int>(narrow_path.size()), &path[0],
                                                             static_cast<int>(path.size()))));
@@ -7794,9 +7892,18 @@ int main(int count, char** arguments) {
         Report(false, "%s is loaded and has a factory (Windows says: error %lu)", narrow_path.c_str(), GetLastError());
         return 1;
     }
+#else
+    Module module;
+    if (!module.Load(narrow_path)) {
+        const char* why = dlerror();
+        Report(false, "%s is loaded and has a factory (%s)", narrow_path.c_str(), why != nullptr ? why : "no factory");
+        return 1;
+    }
+#endif
     Report(module.objects_alive != nullptr && module.objects_alive() == 0, "%s is loaded and gives its factory", narrow_path.c_str());
     {
         HostContext host;
+#if defined(_WIN32)
         if (count == 4 && std::string(arguments[3]) == "--check-recall") {
             CheckCompare(module, host, paths, true);
             return module.Unload() && !checks_failed ? 0 : 1;
@@ -7834,6 +7941,23 @@ int main(int count, char** arguments) {
     CheckPatchLevel(module, host, paths);
         CheckSpeed(module, host);
         CheckBankMove(module, host, paths);
+#else
+        // Linux: everything that does not drive the Win32 window
+        CheckFactory(module);
+        CheckGraphSpread();
+        CheckInterfaces(module, host);
+        CheckSound(module, host, paths);
+        CheckLevel(module, host);
+        CheckBlocks(module, host);
+        CheckChange(module, host);
+        CheckBypass(module, host);
+        CheckState(module, host);
+        CheckEdits(module, host);
+        CheckRates(module, host);
+        CheckOddCalls(module, host);
+        CheckSpeed(module, host);
+        CheckLinuxWindow(module, host, paths);
+#endif
         Report(host.holds == 1 && module.objects_alive != nullptr && module.objects_alive() == 0,
                "at the end nothing is left: no plug-in, no window, no hold on the host (%d objects alive)",
                module.objects_alive != nullptr ? module.objects_alive() : -1);

@@ -13,6 +13,12 @@
 #                                                                   user's own VST3 folder: no administrator needed, and Cubase
 #                                                                   (11 and later) looks there. Close the host first.
 #   powershell -ExecutionPolicy Bypass -File build.ps1 -Uninstall   takes it away from there again
+#   powershell -ExecutionPolicy Bypass -File build.ps1 -Linux       ... and builds it for Linux too (x86-64, glibc 2.29 and later):
+#                                                                   build\linux\Atavachron.vst3, the same zig from here. With
+#                                                                   -Check and -Validate its checks run in WSL (-Distribution,
+#                                                                   Ubuntu 24.04 with Xvfb, Cairo and fonts): vst3_check built
+#                                                                   for Linux - its window driven on Xvfb too -, Steinberg's
+#                                                                   validator built for Linux, and pluginval for Linux
 #
 # Nothing of this shows a window: the plug-in's own is opened where it cannot be seen - by vst3_check in a window
 # that lets everything through, by pluginval on a desktop of its own (vst3_check unseen).
@@ -26,7 +32,9 @@ param(
     [ValidateRange(1, 10)]
     [int]$Strictness = 10,
     [switch]$Install,
-    [switch]$Uninstall
+    [switch]$Uninstall,
+    [switch]$Linux,
+    [string]$Distribution = 'Ubuntu-24.04'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -98,6 +106,34 @@ try {
 }
 Write-Output ("built: {0}  ({1:N0} bytes)" -f $bundle, (Get-Item $plugin).Length)
 
+# Linux: the same source, the same zig; glibc 2.29 at least (Ubuntu 20.04, Debian 11), libc++ inside the file, and only
+# the four functions a host and the checks call are exported.
+$linux_build = Join-Path $build 'linux'
+$linux_bundle = Join-Path $linux_build "$name.vst3"
+$linux_plugin = Join-Path $linux_bundle "Contents\x86_64-linux\$name.so"
+if ($Linux) {
+    New-Item -ItemType Directory -Force -Path (Split-Path $linux_plugin) | Out-Null
+    & $zig.FullName c++ -std=c++17 -O2 -ffp-contract=off -Wall -Wextra -shared -fPIC -fvisibility=hidden -target x86_64-linux-gnu.2.31 `
+        -mcpu=baseline -s (Join-Path $here 'multitap_vst3.cpp') -o $linux_plugin
+    if ($LASTEXITCODE -ne 0) { Write-Output 'the Linux build failed'; exit 1 }
+    Write-Output ("built: {0}  ({1:N0} bytes)" -f $linux_bundle, (Get-Item $linux_plugin).Length)
+}
+
+# A path of this PC as WSL sees it: C:\a\b -> /mnt/c/a/b
+function ConvertTo-WslPath([string]$path) {
+    $full = [IO.Path]::GetFullPath($path)
+    return '/mnt/' + $full.Substring(0, 1).ToLower() + ($full.Substring(2) -replace '\\', '/')
+}
+
+# Runs a bash script in the Linux distribution, as root, and returns its exit code; what it prints is shown.
+function Invoke-Linux([string]$script_name, [string]$script) {
+    $file = Join-Path $linux_build $script_name
+    [IO.File]::WriteAllText($file, ($script -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding($false)))
+    $env:WSL_UTF8 = '1'
+    & wsl.exe -d $Distribution -u root -- bash (ConvertTo-WslPath $file)
+    return $LASTEXITCODE
+}
+
 $failures = 0
 $checker = Join-Path $objects 'vst3_check.exe'
 if ($Check -or $Validate) {
@@ -120,6 +156,31 @@ if ($Check) {
     }
     & $checker $plugin (Join-Path $build 'check') @compare
     if ($LASTEXITCODE -ne 0) { $failures += 1 }
+
+    if ($Linux) {
+        # vst3_check for Linux: the sound, the state and the patterns, compared with the pedal played directly; it
+        # works in a folder of the Linux file system, where the plug-in is copied - not through the drive of this PC.
+        $linux_checker = Join-Path $linux_build 'vst3_check'
+        & $zig.FullName c++ -std=c++17 -O2 -ffp-contract=off -Wall -Wextra -target x86_64-linux-gnu.2.31 -mcpu=baseline `
+            (Join-Path $here 'vst3_check.cpp') -o $linux_checker -ldl
+        if ($LASTEXITCODE -ne 0) { Write-Output 'vst3_check for Linux: the build failed'; exit 1 }
+        $report = Join-Path $linux_build 'check.txt'
+        $code = Invoke-Linux 'check.sh' @"
+set -u
+work=/root/atavachron-check
+rm -rf `$work && mkdir -p `$work/vst3 `$work/check
+cp -r '$(ConvertTo-WslPath $linux_bundle)' `$work/vst3/
+cp '$(ConvertTo-WslPath $linux_checker)' `$work/vst3_check && chmod +x `$work/vst3_check
+xvfb-run -a -s '-screen 0 1920x1200x24' `$work/vst3_check `$work/vst3/$name.vst3/Contents/x86_64-linux/$name.so `$work/check > '$(ConvertTo-WslPath $report)' 2>&1
+code=`$?
+rm -rf '$(ConvertTo-WslPath (Join-Path $build 'check_linux'))' && cp -r `$work/check '$(ConvertTo-WslPath (Join-Path $build 'check_linux'))'
+exit `$code
+"@
+        Get-Content $report | Where-Object { $_ -match '^FAIL' } | ForEach-Object { Write-Output ("Linux: " + $_) }
+        $summary = Get-Content $report | Select-Object -Last 1
+        Write-Output ("Linux ({0}): {1}" -f $Distribution, $summary)
+        if ($code -ne 0) { $failures += 1 }
+    }
 }
 
 if ($Validate) {
@@ -186,6 +247,66 @@ if ($Validate) {
         Write-Output ("pluginval: FAILED (exit code {0}) - see {1}" -f $code, $report)
         $lines | Where-Object { $_ -match '!!!|FAILED|failed' } | Select-Object -First 20 | ForEach-Object { Write-Output ("    " + $_) }
         $failures += 1
+    }
+
+    if ($Linux) {
+        # Steinberg's validator for Linux: the same sources with the SDK's Linux module loader, built by the same zig.
+        $linux_validator = Join-Path $linux_build 'validator'
+        if (-not (Test-Path $linux_validator)) {
+            $sample = Join-Path $sdk 'public.sdk\samples\vst-hosting\validator'
+            $sources = @(Select-String -Path (Join-Path $sample 'CMakeLists.txt') -Pattern '\$\{SDK_ROOT\}/(\S+\.cpp)' -AllMatches |
+                ForEach-Object { $_.Matches } | ForEach-Object { $_.Groups[1].Value } |
+                Where-Object { $_ -notmatch 'module_win32|module_mac' } | ForEach-Object { Join-Path $sdk $_ })
+            $sources += 'main.cpp', 'usediids.cpp', 'validator.cpp' | ForEach-Object { Join-Path $sample "source\$_" }
+            $sources += 'connectionproxy.cpp', 'eventlist.cpp', 'hostclasses.cpp', 'module.cpp', 'module_linux.cpp', 'parameterchanges.cpp',
+                'pluginterfacesupport.cpp', 'processdata.cpp' | ForEach-Object { Join-Path $sdk "public.sdk\source\vst\hosting\$_" }
+            $sources += 'commoniids.cpp', 'commonstringconvert.cpp', 'openurl.cpp', 'readfile.cpp', 'threadchecker_linux.cpp' |
+                ForEach-Object { Join-Path $sdk "public.sdk\source\common\$_" }
+            $sources += 'utility\stringconvert.cpp', 'vstinitiids.cpp', 'vstpresetfile.cpp' | ForEach-Object { Join-Path $sdk "public.sdk\source\vst\$_" }
+            $sources += Get-ChildItem (Join-Path $sdk 'base\source'), (Join-Path $sdk 'base\thread\source'), (Join-Path $sdk 'pluginterfaces\base') -Filter *.cpp |
+                ForEach-Object { $_.FullName }
+            $sources = @($sources | Select-Object -Unique)
+            & $zig.FullName c++ -std=c++17 -O1 -w -DNDEBUG -DRELEASE=1 -target x86_64-linux-gnu.2.31 -mcpu=baseline -I $sdk @sources `
+                -o $linux_validator -ldl -lpthread
+            if ($LASTEXITCODE -ne 0) { Write-Output "Steinberg's validator for Linux: the build failed"; exit 1 }
+        }
+        $report = Join-Path $linux_build 'steinberg_validator.txt'
+        $code = Invoke-Linux 'validator.sh' @"
+set -u
+work=/root/atavachron-validator
+rm -rf `$work && mkdir -p `$work && cp -r '$(ConvertTo-WslPath $linux_bundle)' `$work/
+cp '$(ConvertTo-WslPath $linux_validator)' `$work/validator && chmod +x `$work/validator
+`$work/validator -e `$work/$name.vst3 > '$(ConvertTo-WslPath $report)' 2>&1
+"@
+        $result = Select-String -Path $report -Pattern 'Result: (\d+) tests passed, (\d+) tests failed' | Select-Object -Last 1
+        if ($code -eq 0 -and $result -and $result.Matches[0].Groups[2].Value -eq '0') {
+            Write-Output ("Steinberg's validator for Linux ({0}): {1} passed, 0 failed  ({2})" -f $Distribution, $result.Matches[0].Groups[1].Value, $report)
+        } else {
+            Write-Output ("Steinberg's validator for Linux: FAILED (exit code {0}) - see {1}" -f $code, $report)
+            $failures += 1
+        }
+
+        # pluginval for Linux, fetched into the distribution the first time; under a display of its own (Xvfb).
+        $report = Join-Path $linux_build 'pluginval.txt'
+        $code = Invoke-Linux 'pluginval.sh' @"
+set -u
+if [ ! -x /opt/pluginval/pluginval ]; then
+    mkdir -p /opt/pluginval && cd /opt/pluginval
+    wget -q https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Linux.zip -O p.zip && unzip -o -q p.zip && rm p.zip
+fi
+work=/root/atavachron-pluginval
+rm -rf `$work && mkdir -p `$work && cp -r '$(ConvertTo-WslPath $linux_bundle)' `$work/
+xvfb-run -a -s '-screen 0 1920x1200x24' /opt/pluginval/pluginval --strictness-level $Strictness --timeout-ms 120000 --validate `$work/$name.vst3 > '$(ConvertTo-WslPath $report)' 2>&1
+"@
+        $lines = @(Get-Content $report)
+        $tests = @($lines | Where-Object { $_ -match '^Starting tests in: ' }).Count
+        if ($code -eq 0 -and ($lines -contains 'SUCCESS')) {
+            Write-Output ("pluginval for Linux ({0}), strictness {1}: {2} groups of tests, all passed  ({3})" -f $Distribution, $Strictness, $tests, $report)
+        } else {
+            Write-Output ("pluginval for Linux: FAILED (exit code {0}) - see {1}" -f $code, $report)
+            $lines | Where-Object { $_ -match '!!!|FAILED|failed' } | Select-Object -First 20 | ForEach-Object { Write-Output ("    " + $_) }
+            $failures += 1
+        }
     }
 }
 

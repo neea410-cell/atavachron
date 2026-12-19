@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Atavachron 0.4.5 - User Guide</title>
+<title>Atavachron 0.5.0 - User Guide</title>
 <link rel="stylesheet" href="guide.css">
 </head>
 <body>
@@ -16,9 +16,9 @@
     </div>
   </div>
   <div class="title">User Guide</div>
-  <div class="subtitle">Eight-line modulation delay · VST3 · Windows 64-bit</div>
+  <div class="subtitle">Eight-line modulation delay · VST3 · Windows 64-bit · Linux x86-64 (alpha)</div>
   <img src="images/cover.png" alt="Atavachron in the Modern layout with the Atavachron palette">
-  <div class="meta"><span>Version 0.4.5</span><span>© 2026 Arcane Harmonics · free software</span></div>
+  <div class="meta"><span>Version 0.5.0</span><span>© 2026 Arcane Harmonics · free software</span></div>
 </section>
 
 <section class="contents">
@@ -79,6 +79,24 @@ endorsed by Allan Holdsworth or his estate.</p>
 </ol>
 <p>To uninstall, delete that folder. Your presets stay where they are: in your projects and in the user bank,
 <code>%APPDATA%\Arcane Harmonics\Atavachron\user.bank</code>.</p>
+<h3>Linux (alpha)</h3>
+<p>The Linux version is the same plug-in - the same sound, presets and views - from a separate archive. It is an alpha:
+it passes the same automated checks as the Windows version (Steinberg's validator, pluginval, its own tests of the sound
+and the window) and was tried in REAPER for Linux, but it has not yet been used much on real desktops.</p>
+<ul>
+  <li>A 64-bit x86 PC with glibc 2.29 or later: Ubuntu 20.04, Debian 11, Fedora 30 or newer.</li>
+  <li>libX11 and libcairo - present on every desktop. The window is an X11 window; on Wayland desktops hosts show it
+      through XWayland.</li>
+  <li>Noto fonts give the intended look; DejaVu or the desktop's own fonts are used otherwise.</li>
+</ul>
+<ol>
+  <li>Close your host.</li>
+  <li>Copy the folder <code>Atavachron.vst3</code> from the Linux archive to <code>~/.vst3/</code> (for all users:
+      <code>/usr/lib/vst3/</code>).</li>
+  <li>Start the host and rescan plug-ins.</li>
+</ol>
+<p>The user bank is <code>~/.config/Arcane Harmonics/Atavachron/user.bank</code>. Please report what does not work - the
+host, the distribution and what happened - so that the Linux version can leave alpha.</p>
 
 <h2 id="quick" class="keep"><span class="num">3</span>Quick start</h2>
 <ol>
@@ -399,8 +417,9 @@ opens the same on another machine.</p>
       user slot, as <b>Save as</b> always does.</li>
   <li><b>Revert</b> discards the edits; <b>Empty</b> deletes a user preset from its slot (after asking).</li>
 </ul>
-<p>The bank lives in <code>%APPDATA%\Arcane Harmonics\Atavachron\user.bank</code>, the favourites beside it. Copy these
-files to back up your presets or move them to another computer.</p>
+<p>The bank lives in <code>%APPDATA%\Arcane Harmonics\Atavachron\user.bank</code> (on Linux
+<code>~/.config/Arcane Harmonics/Atavachron/user.bank</code>), the favourites beside it. Copy these files to back up your
+presets or move them to another computer - the bank is the same on both systems.</p>
 
 <h2 id="compare"><span class="num">10</span>Compare, history and Mix Lock</h2>
 <h3>A/B compare</h3>
@@ -572,7 +591,8 @@ about 1 kHz at 10. Low cut follows its scale. Both filters stand at these freque
 <h2 id="faq"><span class="num">15</span>Questions and answers</h2>
 <h4>Atavachron does not appear in my host.</h4>
 <p>Check that the folder is <code>C:\Program Files\Common Files\VST3\Atavachron.vst3</code> and contains
-<code>Contents\x86_64-win\Atavachron.vst3</code>; rescan plug-ins in the host. Atavachron is 64-bit only.</p>
+<code>Contents\x86_64-win\Atavachron.vst3</code>; rescan plug-ins in the host. Atavachron is 64-bit only. On Linux
+the file is <code>~/.vst3/Atavachron.vst3/Contents/x86_64-linux/Atavachron.so</code>.</p>
 <h4>My preset changed back after I switched presets.</h4>
 <p>Loading a preset loads its saved version. Press <kbd>Ctrl</kbd>+<kbd>Z</kbd> to get your edits back, then save them
 with <span class="ui">Save as ...</span>.</p>
@@ -584,7 +604,7 @@ or take the tap out of the group in Routing.</p>
 <h4>Does Atavachron add latency or need a particular sample rate?</h4>
 <p>No. It has zero latency and runs at any sample rate.</p>
 <h4>Is there a Mac version?</h4>
-<p>Not yet. Atavachron is Windows only for now.</p>
+<p>Not yet. Atavachron runs on Windows, and on Linux as an alpha.</p>
 <h4>The window does not fit my screen.</h4>
 <p>Right-click the grip in the bottom right corner and choose a smaller size, or try Expert Compact.</p>
 

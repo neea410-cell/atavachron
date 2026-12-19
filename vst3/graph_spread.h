@@ -76,7 +76,7 @@ struct LoopRoom {
 inline Cubic LoopPath(double sx, double sy, double rs, double tx, double ty, double rt, double clearance, double fan, const LoopRoom& room) {
     const double dx = tx - sx, dy = ty - sy, length = std::hypot(dx, dy);
     const double reach = (rs > rt ? rs : rt) + clearance;     // from the middle between the centres to the loop's middle
-    const double cx = (sx + tx) / 2.0, cy = (sy + ty) / 2.0;
+    const double cx = (sx + tx) / 2.0;
     const double middle = (room.left + room.right) / 2.0;
     const bool stack = length <= 1.0;
     const double width = stack ? 1.2 : 0.62;                  // control points apart, a share of how far out they stand

@@ -1,6 +1,6 @@
 # Atavachron
 
-Eight-line modulation delay. VST3 plug-in for Windows, 64-bit, by Arcane Harmonics.
+Eight-line modulation delay. VST3 plug-in for Windows (64-bit) and Linux (x86-64, alpha), by Arcane Harmonics.
 
 ![Atavachron in the Modern layout](vst3/docs/guide/images/modern-atavachron.png)
 
@@ -23,9 +23,17 @@ written from the owner's manual and from measurements of a related unit.
 
 ## Download
 
-Get the latest build from [Releases](https://github.com/neea410-cell/atavachron/releases). Close your host, copy the
-folder `Atavachron.vst3` to `C:\Program Files\Common Files\VST3\` and let the host scan for new plug-ins. Atavachron
-appears under Arcane Harmonics, in the Delay category. Each release also carries the user guide in English and Russian.
+Get the latest build from [Releases](https://github.com/neea410-cell/atavachron/releases).
+
+- **Windows** (`Atavachron-<version>-win64.zip`): close your host, copy the folder `Atavachron.vst3` to
+  `C:\Program Files\Common Files\VST3\` and let the host scan for new plug-ins. Atavachron appears under Arcane
+  Harmonics, in the Delay category.
+- **Linux, alpha** (`Atavachron-<version>-linux-x86_64-alpha.tar.gz`): x86-64 with glibc 2.29 or later (Ubuntu 20.04,
+  Debian 11, Fedora 30 and newer) and the system's libX11 and libcairo. Copy `Atavachron.vst3` to `~/.vst3/` and rescan.
+  The same plug-in, sound and presets; it passes the same automated checks and was tried in REAPER for Linux, but has
+  not been used much on real desktops yet - reports of what works and what does not are welcome.
+
+Each release also carries the user guide in English and Russian.
 
 ## Documentation
 
@@ -88,12 +96,13 @@ input L / R --DIRECT LEVEL, DIRECT PAN
 - **Smoothing** ([§10](docs/ALGORITHMS.md#10-smoothing-and-switching)). One-pole glides with a minimum step, so every value
   arrives exactly: a bypass is the input bit for bit.
 - **The plug-in** ([§12](docs/ALGORITHMS.md#12-the-plug-in)). VST3 implemented directly on Steinberg's C API, without the
-  SDK; the audio thread never waits and never allocates; undo keeps whole snapshots.
+  SDK; the audio thread never waits and never allocates; undo keeps whole snapshots. The window is Win32 with Direct2D
+  on Windows and plain X11 with Cairo on Linux, both opened at run time - no UI framework.
 - **Verification** ([§14](docs/ALGORITHMS.md#14-verification)). The engine's own test suite lives with the pedal's
   firmware and is not part of this repository: compile-time tests, an independent Python model (impulse responses
   within $`10^{-7}`$), a bit-exact PC build, mutation testing (193 deliberate faults, all caught). Here is `vst3_check`,
-  a small VST3 host with over 200 checks of audio, state and window; each release also passes Steinberg's validator
-  and pluginval.
+  a small VST3 host with over 200 checks of audio, state and window (on Linux it drives the window through X); each
+  release also passes Steinberg's validator and pluginval on both systems.
 
 ## Building
 
@@ -105,7 +114,11 @@ repository.
 powershell -ExecutionPolicy Bypass -File vst3\build.ps1            # builds vst3\build\Atavachron.vst3
 powershell -ExecutionPolicy Bypass -File vst3\build.ps1 -Check     # ... and runs vst3_check against it
 powershell -ExecutionPolicy Bypass -File vst3\build.ps1 -Validate  # ... and Steinberg's validator and pluginval
+powershell -ExecutionPolicy Bypass -File vst3\build.ps1 -Linux     # ... and the Linux version, vst3\build\linux
 ```
+
+The Linux version is built by the same zig on Windows. With `-Check` or `-Validate`, `-Linux` also runs its checks in
+WSL (Ubuntu 24.04 with Xvfb, Cairo and fonts).
 
 `vst3_check` is a small VST3 host: it loads the plug-in, plays sound through it, opens its window, clicks in it and
 checks the pixels, the saved state and the audio. The validators are fetched on first use.
