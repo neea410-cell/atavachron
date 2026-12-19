@@ -110,7 +110,8 @@ if [ $validate = 1 ]; then
     pluginval_folder=$firmware/toolchain/pluginval-mac
     if [ ! -x "$pluginval_folder/pluginval.app/Contents/MacOS/pluginval" ]; then
         mkdir -p "$pluginval_folder"
-        curl -sSfL https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip -o "$pluginval_folder/p.zip"
+        curl -sSfL --retry 6 --retry-delay 10 --retry-all-errors https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip \
+            -o "$pluginval_folder/p.zip"
         (cd "$pluginval_folder" && unzip -o -q p.zip && rm p.zip)
     fi
     set +e

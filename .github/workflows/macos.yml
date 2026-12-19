@@ -17,6 +17,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: zig 0.17.1, kept between runs
+        uses: actions/cache@v4
+        with:
+          path: zig-cached
+          key: zig-0.17.1-${{ matrix.runner }}
+
       - name: zig 0.17.1
         run: |
           if [ "$(uname -m)" = arm64 ]; then
@@ -26,10 +32,14 @@ jobs:
             arch=x86_64
             sum=9af07b20319fbd0c92ee46ad23e81d6a782b1aaea2cfb8dcbff35f1d2c7ddbb7
           fi
-          curl -sSfL "https://ziglang.org/download/0.17.1/zig-$arch-macos-0.17.1.tar.xz" -o zig.tar.xz
-          echo "$sum  zig.tar.xz" | shasum -a 256 -c -
-          tar -xJf zig.tar.xz
-          echo "ZIG=$PWD/zig-$arch-macos-0.17.1/zig" >> "$GITHUB_ENV"
+          if [ ! -x zig-cached/zig ]; then
+            curl -sSfL --retry 6 --retry-delay 10 --retry-all-errors "https://ziglang.org/download/0.17.1/zig-$arch-macos-0.17.1.tar.xz" -o zig.tar.xz
+            echo "$sum  zig.tar.xz" | shasum -a 256 -c -
+            tar -xJf zig.tar.xz
+            rm -rf zig-cached
+            mv "zig-$arch-macos-0.17.1" zig-cached
+          fi
+          echo "ZIG=$PWD/zig-cached/zig" >> "$GITHUB_ENV"
 
       - name: Steinberg's validator and pluginval, kept between runs
         uses: actions/cache@v4
