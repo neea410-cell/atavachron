@@ -98,8 +98,34 @@
 extern char** environ;
 #endif
 #include "float_mode.h"
+#include <cstdarg>
+#include <cwchar>
+#if defined(__APPLE__)
+#include <locale.h>
+#include <xlocale.h>
+#endif
 
 namespace {
+
+/// swprintf, the same on every system. macOS's C library formats wide text through its multibyte conversion, which in
+/// the "C" locale a host leaves fails on anything but ASCII (a minus sign, an arrow, a Cyrillic name) and leaves the
+/// buffer as it was: there every call is made in a UTF-8 locale of the calling thread's own, for that call only.
+int WideFormat(wchar_t* to, std::size_t room, const wchar_t* format, ...) {
+    va_list arguments;
+    va_start(arguments, format);
+#if defined(__APPLE__)
+    static const locale_t utf8 = newlocale(LC_CTYPE_MASK, "UTF-8", nullptr);
+    const locale_t before = utf8 != nullptr ? uselocale(utf8) : nullptr;
+#endif
+    const int written = std::vswprintf(to, room, format, arguments);
+#if defined(__APPLE__)
+    if (utf8 != nullptr) {
+        uselocale(before);
+    }
+#endif
+    va_end(arguments);
+    return written;
+}
 
 /// A colour as the canvas takes it: 0xRRGGBB (not Win32's COLORREF, which keeps blue in the high byte).
 constexpr unsigned Rgb(int r, int g, int b) {
@@ -676,9 +702,9 @@ int PlaceOfNumber(int number) {
 /// The patch counted in the list as the window shows it: "45", "U12".
 void CountOf(int place, wchar_t* to, std::size_t room) {
     if (IsUser(place)) {
-        std::swprintf(to, room, L"U%d", UserIndex(place) + 1);
+        WideFormat(to, room, L"U%d", UserIndex(place) + 1);
     } else {
-        std::swprintf(to, room, L"%d", place + 1);
+        WideFormat(to, room, L"%d", place + 1);
     }
 }
 
@@ -1050,9 +1076,9 @@ int ChoicesOf(const ud::Patch& patch, int band, Field field, int* values) {
 /// GROUP as the display has it: "1-3" for bands 1 to 3, a dash for a band on its own (both 0..7).
 void GroupText(int head, int last, wchar_t* text, int room) {
     if (last > head) {
-        std::swprintf(text, room, L"%d-%d", head + 1, last + 1);
+        WideFormat(text, room, L"%d-%d", head + 1, last + 1);
     } else {
-        std::swprintf(text, room, L"\u2014");
+        WideFormat(text, room, L"\u2014");
     }
 }
 
@@ -1062,57 +1088,57 @@ void ValueText(Field field, float value, wchar_t* text, int room, int band = 0) 
     const bool hundredths = std::fabs(value * 10.f - Whole(value * 10.f)) > 0.0001f;
     switch (field) {
         case Field::On:
-        case Field::Input:   std::swprintf(text, room, L"%ls", value >= 0.5f ? L"on" : L"oFF"); return;
-        case Field::Phase:   std::swprintf(text, room, L"%ls", value >= 0.5f ? L"rEu" : L"nor"); return;
+        case Field::Input:   WideFormat(text, room, L"%ls", value >= 0.5f ? L"on" : L"oFF"); return;
+        case Field::Phase:   WideFormat(text, room, L"%ls", value >= 0.5f ? L"rEu" : L"nor"); return;
         case Field::Connect:
             if (Whole(value) <= 0) {
-                std::swprintf(text, room, L"in");
+                WideFormat(text, room, L"in");
             } else {
-                std::swprintf(text, room, L"%d", Whole(value));
+                WideFormat(text, room, L"%d", Whole(value));
             }
             return;
         case Field::Sync:
             if (Whole(value) <= 0) {
-                std::swprintf(text, room, L"\u2014");
+                WideFormat(text, room, L"\u2014");
             } else {
-                std::swprintf(text, room, L"%d", Whole(value));
+                WideFormat(text, room, L"%d", Whole(value));
             }
             return;
         case Field::Group:   GroupText(band, Whole(value) - 1, text, room); return;
         case Field::Wave: {
             static const wchar_t* const kWaves[4] = {L"Sin", L"tri", L"S.UP", L"S.dn"};
-            std::swprintf(text, room, L"%ls", kWaves[Within(Whole(value), 0, 3)]);
+            WideFormat(text, room, L"%ls", kWaves[Within(Whole(value), 0, 3)]);
             return;
         }
         case Field::Time:
-            std::swprintf(text, room, value < 10.0f ? L"%.2f" : (value < 100.0f ? L"%.1f" : L"%.0f"), shown);
+            WideFormat(text, room, value < 10.0f ? L"%.2f" : (value < 100.0f ? L"%.1f" : L"%.0f"), shown);
             return;
         case Field::LowCut:
         case Field::HighCut:
             if (value <= 0.0f) {
-                std::swprintf(text, room, L"oFF");
+                WideFormat(text, room, L"oFF");
             } else {
-                std::swprintf(text, room, L"%.1f", shown);
+                WideFormat(text, room, L"%.1f", shown);
             }
             return;
         case Field::Tap:
-            std::swprintf(text, room, value >= 99.95f ? L"100" : (value < 10.0f ? L"%.2f" : L"%.1f"), shown);
+            WideFormat(text, room, value >= 99.95f ? L"100" : (value < 10.0f ? L"%.2f" : L"%.1f"), shown);
             return;
         case Field::Pan:
         case Field::DirectPan:
             if (value > -0.05f && value < 0.05f) {
-                std::swprintf(text, room, L"C");
+                WideFormat(text, room, L"C");
             } else if (value <= -9.95f || value >= 9.95f) {
-                std::swprintf(text, room, value < 0.0f ? L"L10" : L"r10");
+                WideFormat(text, room, value < 0.0f ? L"L10" : L"r10");
             } else {
-                std::swprintf(text, room, value < 0.0f ? L"L%.1f" : L"r%.1f", value < 0.0f ? -shown : shown);
+                WideFormat(text, room, value < 0.0f ? L"L%.1f" : L"r%.1f", value < 0.0f ? -shown : shown);
             }
             return;
         case Field::PatchLevel:
-            std::swprintf(text, room, value > -0.05f && value < 0.05f ? L"0.0" : L"%+.1f", value);
+            WideFormat(text, room, value > -0.05f && value < 0.05f ? L"0.0" : L"%+.1f", value);
             return;
         default:
-            std::swprintf(text, room, hundredths ? L"%.2f" : L"%.1f", shown);
+            WideFormat(text, room, hundredths ? L"%.2f" : L"%.1f", shown);
             return;
     }
 }
@@ -1238,21 +1264,21 @@ float PositionOf(const ud::ControlSetting& setting, float value) {
 /// position: "63.0%".
 void ControlText(const ud::ControlSetting& setting, double position, wchar_t* text, int room) {
     if (IsMacro(setting) || setting.target == ud::ControlTarget::Off) {
-        std::swprintf(text, room, L"%.1f%%", 100.0 * position);
+        WideFormat(text, room, L"%.1f%%", 100.0 * position);
         return;
     }
     const Field field = FieldOf(setting.target);
     const float value = ud::ControlValue(setting, static_cast<float>(position));
     wchar_t shown[24];
     if (field == Field::Time) {
-        std::swprintf(shown, 24, L"%.0f%%", static_cast<double>(value));
+        WideFormat(shown, 24, L"%.0f%%", static_cast<double>(value));
     } else {
         ValueText(field, value, shown, 24);
     }
     if (OfPatch(field)) {
-        std::swprintf(text, room, L"%ls %ls", ShortNameOf(field), shown);
+        WideFormat(text, room, L"%ls %ls", ShortNameOf(field), shown);
     } else {
-        std::swprintf(text, room, L"B%d %ls %ls", static_cast<int>(setting.band), ShortNameOf(field), shown);
+        WideFormat(text, room, L"B%d %ls %ls", static_cast<int>(setting.band), ShortNameOf(field), shown);
     }
 }
 
@@ -1641,9 +1667,9 @@ void ExpressionText(const ExpressionPlan& plan, int place, double position, wcha
     const std::wstring name = ExpressionNameOf(plan, place);
     const int percent = static_cast<int>(std::floor(100.0 * position + 0.5));
     if (name.empty()) {
-        std::swprintf(text, room, L"%d%%", percent);
+        WideFormat(text, room, L"%d%%", percent);
     } else {
-        std::swprintf(text, room, L"%ls %d%%", name.c_str(), percent);
+        WideFormat(text, room, L"%ls %d%%", name.c_str(), percent);
     }
 }
 
@@ -3694,7 +3720,7 @@ class Plugin {
         return Scene(p) ? std::wstring(kShows[Scene(p) - 1].title) : Name(p);
     }
     void DraftNumber(int p, wchar_t* text, int room) const {
-        if (Scene(p)) std::swprintf(text, room, L"D%02d", Scene(p));
+        if (Scene(p)) WideFormat(text, room, L"D%02d", Scene(p));
         else CountOf(p, text, room);
     }
     // The project stores both composed ends. Assigned host controllers and the
@@ -3968,9 +3994,9 @@ class Plugin {
         if (pending_ || replaying_) return;
         wchar_t name[64];
         if (OfPatch(field)) {
-            std::swprintf(name, 64, L"Edit %ls", ShortNameOf(field));
+            WideFormat(name, 64, L"Edit %ls", ShortNameOf(field));
         } else {
-            std::swprintf(name, 64, L"Tap %d  /  %ls", band + 1, ShortNameOf(field));
+            WideFormat(name, 64, L"Tap %d  /  %ls", band + 1, ShortNameOf(field));
         }
         BeginStep(name);
     }
@@ -4314,17 +4340,17 @@ class Plugin {
             wchar_t title[128];
             const ud::ControlSetting& setting = plugin.assignment_[control];
             if (setting.target == ud::ControlTarget::Off) {
-                std::swprintf(title, 128, L"Control %d", control + 1);
+                WideFormat(title, 128, L"Control %d", control + 1);
             } else if (IsMacro(setting)) {
-                std::swprintf(title, 128, L"Control %d: %ls", control + 1, MacroName(control, plugin.shown_place(), setting.band));
+                WideFormat(title, 128, L"Control %d: %ls", control + 1, MacroName(control, plugin.shown_place(), setting.band));
             } else if (OfPatch(FieldOf(setting.target))) {
-                std::swprintf(title, 128, L"Control %d: %ls", control + 1, NameOf(FieldOf(setting.target)));
+                WideFormat(title, 128, L"Control %d: %ls", control + 1, NameOf(FieldOf(setting.target)));
             } else {
-                std::swprintf(title, 128, L"Control %d: B%d %ls", control + 1, static_cast<int>(setting.band), NameOf(FieldOf(setting.target)));
+                WideFormat(title, 128, L"Control %d: B%d %ls", control + 1, static_cast<int>(setting.band), NameOf(FieldOf(setting.target)));
             }
             PutWide(info->title, 128, title);
             wchar_t short_title[16];
-            std::swprintf(short_title, 16, L"Ctl %d", control + 1);
+            WideFormat(short_title, 16, L"Ctl %d", control + 1);
             PutWide(info->shortTitle, 128, short_title);
             info->stepCount = 0;
             info->flags = Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate;
@@ -5756,12 +5782,12 @@ struct PresetLibrary {
                 // The displayed index wins over an incidental number in a name. Three digits recall original IDs.
                 wchar_t slot[16];
                 CountOf(p, slot, 16);
-                if (slot_query && filter.size() == 3 && !user) std::swprintf(slot, 16, L"%03d", NumberOf(p));
+                if (slot_query && filter.size() == 3 && !user) WideFormat(slot, 16, L"%03d", NumberOf(p));
                 if (Lower(slot) != filter) continue;
             } else if (!filter.empty()) {
                 wchar_t number[40];
-                if (user) std::swprintf(number, 40, L" u%d user", UserIndex(p) + 1);
-                else std::swprintf(number, 40, L" %d %03d factory", p + 1, NumberOf(p));
+                if (user) WideFormat(number, 40, L" u%d user", UserIndex(p) + 1);
+                else WideFormat(number, 40, L" %d %03d factory", p + 1, NumberOf(p));
                 name += number;
                 bool match = true;
                 for (auto at = filter.find_first_not_of(L' '); at != std::wstring::npos;) {
@@ -7857,7 +7883,7 @@ class TapView final : public EditorSurface {
             const int count = plugin_.HistoryCount(redo);
             for (int i = 0; i < count && i < 15; ++i) {
                 wchar_t line[64];
-                std::swprintf(line, 64, L"%d   %ls", i + 1, plugin_.HistoryTitle(redo, i));
+                WideFormat(line, 64, L"%d   %ls", i + 1, plugin_.HistoryTitle(redo, i));
                 Add(line, Action::History, (redo ? 1 : -1) * (i + 1));
             }
             if (!count) Add(redo ? L"Nothing to redo" : L"Nothing to undo", Action::None, 0, false);
@@ -7879,7 +7905,7 @@ class TapView final : public EditorSurface {
             const wchar_t* fields[] = {L"Effect", L"Direct", L"Direct Pan", L"Patch Level", L"Tempo", L"Host Sync"};
             for (int i = 0; i < 6; ++i) {
                 wchar_t line[64];
-                std::swprintf(line, 64, L"Hold %ls", fields[i]);
+                WideFormat(line, 64, L"Hold %ls", fields[i]);
                 Add(line, Action::Lock, 1 << i, !(i == 1 && (mask & MixHold::Send)), mask & (1u << i));
             }
         }
@@ -8115,7 +8141,7 @@ class TapView final : public EditorSurface {
         face_ = V::UiSmall;
         DeckKey(ShowShortcut(), L"Demos", true, false);
         wchar_t count[20];
-        std::swprintf(count, 20, L"%d", lib.count);
+        WideFormat(count, 20, L"%d", lib.count);
         RECT amount = FilterBox(EndFilters - 1);
         amount.left = amount.right + Px(4);
         amount.right = bar.right - Px(5);
@@ -9233,7 +9259,7 @@ class TapView final : public EditorSurface {
 
     static std::wstring DefaultName(int place) {
         wchar_t name[32];
-        std::swprintf(name, 32, L"User %d", UserIndex(place) + 1);
+        WideFormat(name, 32, L"User %d", UserIndex(place) + 1);
         return name;
     }
 
@@ -9468,7 +9494,7 @@ class TapView final : public EditorSurface {
     }
     static std::wstring Decimal(float value) {
         wchar_t text[48];
-        std::swprintf(text, 48, L"%.4f", static_cast<double>(value));
+        WideFormat(text, 48, L"%.4f", static_cast<double>(value));
         std::wstring result = text;
         while (!result.empty() && result.back() == L'0') result.pop_back();
         if (!result.empty() && (result.back() == L'.' || result.back() == L',')) result.pop_back();
@@ -10814,7 +10840,7 @@ class TapView final : public EditorSurface {
             return;
         }
         Item& item = menu_.items[menu_.count++];
-        std::swprintf(item.text, 64, L"%ls", text);
+        WideFormat(item.text, 64, L"%ls", text);
         item.action = action;
         item.value = value;
         item.enabled = enabled;
@@ -10989,17 +11015,17 @@ class TapView final : public EditorSurface {
             ValueText(field, static_cast<float>(values[index]), text, 32, owner);
             wchar_t line[64];
             if (field == Field::Connect && values[index] > 0) {
-                std::swprintf(line, 64, L"from band %ls", text);
+                WideFormat(line, 64, L"from band %ls", text);
             } else if (field == Field::Connect) {
-                std::swprintf(line, 64, L"in - the pedal's input");
+                WideFormat(line, 64, L"in - the pedal's input");
             } else if (field == Field::Sync && values[index] > 0) {
-                std::swprintf(line, 64, L"with band %ls", text);
+                WideFormat(line, 64, L"with band %ls", text);
             } else if (field == Field::Sync) {
-                std::swprintf(line, 64, L"off - its own");
+                WideFormat(line, 64, L"off - its own");
             } else if (field == Field::Group && values[index] == owner + 1) {
-                std::swprintf(line, 64, L"alone");
+                WideFormat(line, 64, L"alone");
             } else {
-                std::swprintf(line, 64, L"%ls", text);
+                WideFormat(line, 64, L"%ls", text);
             }
             Add(line, Action::Choose, values[index], true, values[index] == now);
         }
@@ -11017,19 +11043,19 @@ class TapView final : public EditorSurface {
             for (int control = 0; control < kControls; ++control) {
                 wchar_t line[64], what[40];
                 ControlSummary(control, what, 40);
-                std::swprintf(line, 64, L"Control %d  %ls", control + 1, what);
+                WideFormat(line, 64, L"Control %d  %ls", control + 1, what);
                 Add(line, Action::Assign, control, true, control == has);
             }
             if (has >= 0) {
                 wchar_t line[64];
-                std::swprintf(line, 64, L"Let go of Control %d", has + 1);
+                WideFormat(line, 64, L"Let go of Control %d", has + 1);
                 Add(line, Action::Release, has);
             }
         }
         wchar_t text[32], line[64];
         const ud::Patch kept = plugin_.Stored(state_.seen.place);
         ValueText(field, ValueOf(kept, band, field), text, 32, OwnerOf(kept, band, field));
-        std::swprintf(line, 64, IsUser(state_.seen.place) ? L"The saved value: %ls" : L"The factory's value: %ls", text);
+        WideFormat(line, 64, IsUser(state_.seen.place) ? L"The saved value: %ls" : L"The factory's value: %ls", text);
         Add(line, Action::Factory, 0);
         if (!IsChoice(field)) {
             numeric_menu_ = HitAt(x, y);
@@ -11043,16 +11069,16 @@ class TapView final : public EditorSurface {
         menu_ = Menu{};
         menu_.band = band;
         wchar_t line[64];
-        std::swprintf(line, 64, L"Band %d %ls", band + 1, state_.seen.patch.band[band].on ? L"off" : L"on");
+        WideFormat(line, 64, L"Band %d %ls", band + 1, state_.seen.patch.band[band].on ? L"off" : L"on");
         Add(line, Action::SwitchOn, state_.seen.patch.band[band].on ? 0 : 1);
         int values[ud::kBands + 2] = {};
         const int count = ChoicesOf(state_.seen.patch, band, Field::Connect, values);
         const int now = Whole(ValueOf(state_.seen.patch, band, Field::Connect));
         for (int index = 0; index < count; ++index) {
             if (values[index] == 0) {
-                std::swprintf(line, 64, L"Listens to IN");
+                WideFormat(line, 64, L"Listens to IN");
             } else {
-                std::swprintf(line, 64, L"Listens to band %d", values[index]);
+                WideFormat(line, 64, L"Listens to band %d", values[index]);
             }
             Add(line, Action::Listen, values[index], true, values[index] == now);
         }
@@ -11063,13 +11089,13 @@ class TapView final : public EditorSurface {
     void ControlSummary(int control, wchar_t* text, int room) const {
         const ud::ControlSetting& setting = plugin_.assignment(control);
         if (setting.target == ud::ControlTarget::Off) {
-            std::swprintf(text, room, L"(free)");
+            WideFormat(text, room, L"(free)");
         } else if (IsMacro(setting)) {
-            std::swprintf(text, room, L"%ls", MacroName(control, plugin_.shown_place(), setting.band));
+            WideFormat(text, room, L"%ls", MacroName(control, plugin_.shown_place(), setting.band));
         } else if (OfPatch(FieldOf(setting.target))) {
-            std::swprintf(text, room, L"%ls", NameOf(FieldOf(setting.target)));
+            WideFormat(text, room, L"%ls", NameOf(FieldOf(setting.target)));
         } else {
-            std::swprintf(text, room, L"B%d %ls", static_cast<int>(setting.band), NameOf(FieldOf(setting.target)));
+            WideFormat(text, room, L"B%d %ls", static_cast<int>(setting.band), NameOf(FieldOf(setting.target)));
         }
     }
 
@@ -11121,10 +11147,10 @@ class TapView final : public EditorSurface {
             Add(plugin_.user_used(place) ? L"Save" : L"Save (as a user patch)", plugin_.user_used(place) ? Action::Save : Action::SaveAs, place);
             Add(L"Save as ...", Action::SaveAs, place);
             Add(L"Rename ...", Action::Rename, place, plugin_.user_used(place));
-            std::swprintf(line, 64, IsUser(place) ? L"%ls back to the saved" : L"%ls back to the factory's", count);
+            WideFormat(line, 64, IsUser(place) ? L"%ls back to the saved" : L"%ls back to the factory's", count);
             Add(line, Action::Revert, place, plugin_.edited(place));
         }
-        std::swprintf(line, 64, L"Empty %ls - its patch is gone", count);
+        WideFormat(line, 64, L"Empty %ls - its patch is gone", count);
         Add(line, Action::Clear, place, plugin_.user_used(place));
         ShowMenu(x, y);
     }
@@ -11182,7 +11208,7 @@ class TapView final : public EditorSurface {
                 menu_ = Menu{};
                 for (const int percent : {75, 100, 125, 150, 175, 200}) {
                     wchar_t line[64];
-                    std::swprintf(line, 64, L"Size %d %%", percent);
+                    WideFormat(line, 64, L"Size %d %%", percent);
                     Add(line, Action::Zoom, percent, true, Whole(host_.Zoom() * 100.0f) == percent);
                 }
                 ShowMenu(x, y);
@@ -11202,10 +11228,10 @@ class TapView final : public EditorSurface {
                 menu_.place = hit.place;
                 wchar_t count[16], line[64];
                 CountOf(hit.place, count, 16);
-                std::swprintf(line, 64, IsUser(hit.place) ? L"%ls back to the saved" : L"%ls back to the factory's", count);
+                WideFormat(line, 64, IsUser(hit.place) ? L"%ls back to the saved" : L"%ls back to the factory's", count);
                 Add(line, Action::Revert, hit.place, plugin_.edited(hit.place));
                 if (IsUser(hit.place)) {
-                    std::swprintf(line, 64, L"Empty %ls - its patch is gone", count);
+                    WideFormat(line, 64, L"Empty %ls - its patch is gone", count);
                     Add(line, Action::Clear, hit.place, plugin_.user_used(hit.place));
                 }
                 ShowMenu(x, y);
@@ -11219,7 +11245,7 @@ class TapView final : public EditorSurface {
                 menu_.control = hit.control;
                 const bool assigned = plugin_.assignment(hit.control).target != ud::ControlTarget::Off;
                 wchar_t line[64];
-                std::swprintf(line, 64, L"Let go of Control %d", hit.control + 1);
+                WideFormat(line, 64, L"Let go of Control %d", hit.control + 1);
                 Add(line, Action::Release, hit.control, assigned);
                 Add(L"Its whole range", Action::WholeRange, hit.control, assigned && !IsMacro(plugin_.assignment(hit.control)));
                 if (HasNumber(hit)) {
@@ -11545,7 +11571,7 @@ class TapView final : public EditorSurface {
                 ++count;
             }
         }
-        std::swprintf(text, 64, count ? L"Macros %d" : L"Macros", count);
+        WideFormat(text, 64, count ? L"Macros %d" : L"Macros", count);
         key(ControlsButton(), Spot::ControlsButton, text, panel_open_ || count ? Colours().accent : Colours().bright);
         if (Matrix) {
             g.Block(ViewButton(), hover_.spot == Spot::ViewButton ? Colours().view_hover : Colours().bright, 6);
@@ -11576,7 +11602,7 @@ class TapView final : public EditorSurface {
                 continue;
             }
             wchar_t caption[24];
-            std::swprintf(caption, 24, ms < 1000 ? L"%d ms" : L"%d s", ms < 1000 ? ms : ms / 1000);
+            WideFormat(caption, 24, ms < 1000 ? L"%d ms" : L"%d s", ms < 1000 ? ms : ms / 1000);
             g.Label({Px(18), y - Px(10), left - Px(18), y + Px(10)}, caption, V::Caption, Colours().quiet, V::Right);
             g.Stroke(left, y, right, y, ms == 0 ? WideFinish::grid_zero : WideFinish::grid_line);
             last = y;
@@ -11666,14 +11692,14 @@ class TapView final : public EditorSurface {
         const int head = ud::GroupHead(state_.seen.patch, focus);
         const int end = ud::GroupEnd(state_.seen.patch, head);
         wchar_t text[96], time[32], arrival[32];
-        std::swprintf(text, 96, L"TAP  0%d%ls", focus + 1, band.on ? L"" : L"   /   OFF");
+        WideFormat(text, 96, L"TAP  0%d%ls", focus + 1, band.on ? L"" : L"   /   OFF");
         g.Label(Box(838, 65, 962, 91), text, V::Strong, Colours().accent, V::Left);
         if (end > head) {
-            std::swprintf(text, 96, L"GROUP  %d-%d", head + 1, end + 1);
+            WideFormat(text, 96, L"GROUP  %d-%d", head + 1, end + 1);
         } else if (!state_.running) {
-            std::swprintf(text, 96, L"NO AUDIO");
+            WideFormat(text, 96, L"NO AUDIO");
         } else {
-            std::swprintf(text, 96, L"%.1f kHz", state_.rate / 1000.0);
+            WideFormat(text, 96, L"%.1f kHz", state_.rate / 1000.0);
         }
         g.Label(Box(955, 65, 1084, 91), text, V::Caption, Colours().quiet, V::Right);
         std::wstring route_name = L"IN";
@@ -11684,15 +11710,15 @@ class TapView final : public EditorSurface {
         g.Label(Box(838, 90, 1094, 112), route_name.c_str(), n > 6 ? V::Caption : V::Strong, Colours().bright, V::Left);
         ValueText(Field::Time, static_cast<float>(nodes.arrival_ms[focus]), arrival, 32);
         ValueText(Field::Time, static_cast<float>(nodes.heard_ms[focus]), time, 32);
-        std::swprintf(text, 96, L"%ls ms", arrival);
+        WideFormat(text, 96, L"%ls ms", arrival);
         g.Label(Box(837, 111, 988, 146), text, V::Large, Colours().accent, V::Left);
-        std::swprintf(text, 96, L"+%ls ms", time);
+        WideFormat(text, 96, L"+%ls ms", time);
         g.Label(Box(975, 109, 1085, 129), text, V::Caption, Colours().bright, V::Right);
-        std::swprintf(text, 96, L"Tap %.1f%%", static_cast<double>(band.tap));
+        WideFormat(text, 96, L"Tap %.1f%%", static_cast<double>(band.tap));
         g.Label(Box(975, 127, 1085, 146), text, V::Caption, Colours().muted, V::Right);
         wchar_t balance[16];
         ValueText(Field::Pan, band.pan, balance, 16);
-        std::swprintf(text, 96, L"Pan %ls     FB %.1f     Level %.1f", balance,
+        WideFormat(text, 96, L"Pan %ls     FB %.1f     Level %.1f", balance,
                       static_cast<double>(state_.seen.patch.band[head].feedback), static_cast<double>(band.level));
         g.Label(Box(838, 147, 1094, 172), nodes.opened[focus] ? L"CONNECT ring opened at IN" : text,
                 V::Strong, nodes.opened[focus] ? WideFinish::opened_text : Colours().muted, V::Left);
@@ -11704,21 +11730,21 @@ class TapView final : public EditorSurface {
         const auto& patch = state_.seen.patch;
         CellText(patch, i, field, text, 32);
         if (note) {
-            std::swprintf(text, 32, L"%ls", kNotes[note - 1].name);
+            WideFormat(text, 32, L"%ls", kNotes[note - 1].name);
         } else if (field == Field::Pan && text[0] == L'r') {
             text[0] = L'R';
         } else if (field == Field::Phase) {
-            std::swprintf(text, 32, L"%ls", v >= 0.5f ? L"Reverse" : L"Normal");
+            WideFormat(text, 32, L"%ls", v >= 0.5f ? L"Reverse" : L"Normal");
         } else if (field == Field::Input) {
-            std::swprintf(text, 32, L"%ls", v >= 0.5f ? L"On" : L"Off");
+            WideFormat(text, 32, L"%ls", v >= 0.5f ? L"On" : L"Off");
         } else if (field == Field::Wave) {
             const wchar_t* wave[] = {L"Sine", L"Triangle", L"Saw up", L"Saw down"};
-            std::swprintf(text, 32, L"%ls", wave[Within(Whole(v), 0, 3)]);
+            WideFormat(text, 32, L"%ls", wave[Within(Whole(v), 0, 3)]);
         } else if (field == Field::Connect && Whole(v) == 0) {
-            std::swprintf(text, 32, L"IN");
+            WideFormat(text, 32, L"IN");
         } else if (field == Field::LowCut || field == Field::HighCut) {
             if (v == 0) {
-                std::swprintf(text, 32, L"Off");
+                WideFormat(text, 32, L"Off");
             }
         }
     }
@@ -11758,7 +11784,7 @@ class TapView final : public EditorSurface {
             g.Block(cap, hot ? WideFinish::cap_hot : selected == i ? WideFinish::cap_selected : WideFinish::cap, 4);
             g.Disc(x - Px(17), (cap.top + cap.bottom) / 2, 3.1f, on ? Colours().accent : Colours().quiet, on ? 0 : 1);
             wchar_t text[8];
-            std::swprintf(text, 8, L"0%d", i + 1);
+            WideFormat(text, 8, L"0%d", i + 1);
             cap.left += Px(11);
             g.Label(cap, text, V::Strong, audition ? Colours().solo : on ? Colours().bright : Colours().muted);
             const bool ready = SoloAvailable(i);
@@ -11895,7 +11921,7 @@ class TapView final : public EditorSurface {
             const int x = (cap.left + cap.right) / 2;
             g.Disc(x - Px(16), (cap.top + cap.bottom) / 2, 3.7f, picked ? MatrixFinish::cap_text_picked : on ? teal : Colours().quiet, on ? 0 : 1.2f);
             wchar_t count[8];
-            std::swprintf(count, 8, L"0%d", i + 1);
+            WideFormat(count, 8, L"0%d", i + 1);
             cap.left += Px(13);
             g.Label(cap, count, V::Header, picked ? MatrixFinish::cap_text_picked : on ? Colours().bright : Colours().muted);
             solo.top += Px(5);
@@ -11946,7 +11972,7 @@ class TapView final : public EditorSurface {
                 wchar_t text[32];
                 TapText(i, field, value, note, text);
                 if (field == Field::Connect && Whole(value) > 0) {
-                    std::swprintf(text, 32, L"Tap %d", Whole(value));
+                    WideFormat(text, 32, L"Tap %d", Whole(value));
                 }
                 const unsigned ink = dim ? Colours().quiet : note ? teal : picked ? Colours().accent : row == 0 ? Colours().bright : MatrixFinish::value;
                 const bool slider = Fader(field);
@@ -12119,7 +12145,7 @@ class TapView final : public EditorSurface {
         }
         wchar_t text[96];
         g.Label(Box(36, 73, 195, 109), L"Arrival map", V::Title, Colours().bright, V::Left);
-        std::swprintf(text, 96, L"%d / 8 active", count);
+        WideFormat(text, 96, L"%d / 8 active", count);
         g.Label(Box(172, 76, 390, 109), wiring_ ? L"Pick a source or IN" : text, V::Strong, wiring_ ? Colours().accent : Colours().muted, V::Left);
         if (mask) {
             g.Block(SoloClearBox(), hover_.spot == Spot::ClearSolo ? Toned(Mod::clear_solo_hot) : Toned(Mod::clear_solo), 6);
@@ -12147,7 +12173,7 @@ class TapView final : public EditorSurface {
             if (y < top || last - y < Px(27)) {
                 continue;
             }
-            std::swprintf(text, 96, ms < 1000 ? L"%d ms" : L"%d s", ms < 1000 ? ms : ms / 1000);
+            WideFormat(text, 96, ms < 1000 ? L"%d ms" : L"%d s", ms < 1000 ? ms : ms / 1000);
             g.Label({Px(19), y - Px(11), left - Px(23), y + Px(11)}, text, V::Caption, Colours().muted, V::Right);
             g.Stroke(left, y, right, y, ms == 0 ? Toned(Mod::grid_zero) : Toned(Mod::grid_line));
             last = y;
@@ -12238,7 +12264,7 @@ class TapView final : public EditorSurface {
         ValueText(Field::Time, static_cast<float>(nodes.arrival_ms[focus]), arrival, 32);
         ValueText(Field::Time, static_cast<float>(nodes.heard_ms[focus]), delta, 32);
         TapText(focus, Field::Pan, patch.band[focus].pan, 0, balance);
-        std::swprintf(text, 96, L"%ls ms", arrival);
+        WideFormat(text, 96, L"%ls ms", arrival);
         // Try all four corners of the node. Never hide another tap to show the readout.
         if (!nodes.tray[focus] && !connecting) {
             const int x = static_cast<int>(nodes.x[focus]), y = static_cast<int>(nodes.y[focus]);
@@ -12279,8 +12305,8 @@ class TapView final : public EditorSurface {
         readout(457, 583, L"ARRIVAL", patch.band[focus].on ? text : L"Off", Colours().bright);
         readout(616, 712, L"PAN", balance, Colours().bright);
         wchar_t source[24];
-        std::swprintf(source, 24, nodes.parent[focus] < 0 ? L"FROM INPUT" : L"FROM TAP %d", nodes.parent[focus] + 1);
-        std::swprintf(text, 96, L"+%ls ms", delta);
+        WideFormat(source, 24, nodes.parent[focus] < 0 ? L"FROM INPUT" : L"FROM TAP %d", nodes.parent[focus] + 1);
+        WideFormat(text, 96, L"+%ls ms", delta);
         readout(301, 436, source, text, Colours().bright);
     }
 
@@ -12314,11 +12340,11 @@ class TapView final : public EditorSurface {
         const unsigned mask = plugin_.solo();
         const bool solo = (mask & (1u << focus)) != 0;
         wchar_t title[32];
-        std::swprintf(title, 32, L"Tap 0%d", focus + 1);
+        WideFormat(title, 32, L"Tap 0%d", focus + 1);
         g.Block(Box(738, 62, 1104, 580), Colours().panel, 11);
         g.Label(Box(756, 70, 846, 110), title, V::Title, Colours().bright, V::Left);
         if (last > head) {
-            std::swprintf(title, 32, L"Group %d-%d", head + 1, last + 1);
+            WideFormat(title, 32, L"Group %d-%d", head + 1, last + 1);
             g.Label(Box(835, 72, 928, 109), title, V::Caption, Colours().muted, V::Left);
         }
         g.Block(SoloCell(focus), solo ? Colours().solo : hover_.spot == Spot::Solo && SoloAvailable(focus) ? Toned(Mod::solo_hot) : Toned(Mod::solo_idle), 6);
@@ -12391,7 +12417,7 @@ class TapView final : public EditorSurface {
             } else {
                 g.Label({x, y + Px(1), end, y + Px(23)}, label, V::Caption, Colours().muted, V::Left);
                 if (field == Field::Connect && value > 0) {
-                    std::swprintf(text, 32, L"Tap %d", Whole(value));
+                    WideFormat(text, 32, L"Tap %d", Whole(value));
                 }
                 g.Label({x, y + Px(19), end, r.bottom - Px(page_ ? 0 : 24)}, text, page_ ? V::Header : V::Large,
                         note || (field == Field::Input && value > 0) ? Colours().accent : Colours().bright, V::Left);
@@ -12431,7 +12457,7 @@ class TapView final : public EditorSurface {
             }
             wchar_t text[32];
             if (tempo) {
-                std::swprintf(text, 32, L"%.1f", static_cast<double>(state_.seen.bpm));
+                WideFormat(text, 32, L"%.1f", static_cast<double>(state_.seen.bpm));
                 g.Label({x, Px(627), end, Px(662)}, text, V::Large, Colours().bright, V::Left);
                 g.Label({x, Px(662), end, Px(683)}, L"BPM", V::Caption, Colours().muted, V::Left);
                 continue;
@@ -12440,7 +12466,7 @@ class TapView final : public EditorSurface {
             const bool pan = field == Field::DirectPan;
             const bool level = field == Field::PatchLevel;
             if (level) {
-                std::swprintf(text, 32, L"%.1f dB", static_cast<double>(v));
+                WideFormat(text, 32, L"%.1f dB", static_cast<double>(v));
             } else {
                 CellText(state_.seen.patch, 0, field, text, 32);
                 if (pan && text[0] == L'r') {
@@ -12484,9 +12510,9 @@ class TapView final : public EditorSurface {
             g.Label(content, names[i], V::Caption, Colours().muted, V::Left);
             wchar_t text[40];
             if (tempo) {
-                std::swprintf(text, 40, L"%.1f", static_cast<double>(state_.seen.bpm));
+                WideFormat(text, 40, L"%.1f", static_cast<double>(state_.seen.bpm));
             } else if (field == Field::PatchLevel) {
-                std::swprintf(text, 40, L"%.1f dB", static_cast<double>(state_.seen.patch.level_db));
+                WideFormat(text, 40, L"%.1f dB", static_cast<double>(state_.seen.patch.level_db));
             } else {
                 CellText(state_.seen.patch, 0, field, text, 40);
             }
@@ -12737,7 +12763,7 @@ class TapView final : public EditorSurface {
         for (const auto& band : state_.seen.patch.band) {
             count += band.on ? 1 : 0;
         }
-        std::swprintf(text, 64, L"%ls   /   %d TAP%ls ON%ls", plugin_.Scene(place) ? L"DEMO" : IsUser(place) ? L"USER" : L"FACTORY", count,
+        WideFormat(text, 64, L"%ls   /   %d TAP%ls ON%ls", plugin_.Scene(place) ? L"DEMO" : IsUser(place) ? L"USER" : L"FACTORY", count,
                       count == 1 ? L"" : L"S", edited ? L"   *" : L"");
         g.Label(Box(141, 160, 359, 188), text, V::Caption, edited ? Pedal::edited : Pedal::etch, V::Left);
         for (int i = 0; i < 2; ++i) {
@@ -12751,7 +12777,7 @@ class TapView final : public EditorSurface {
         // The trace previews the selected modulation shape, not a second signal meter.
         const int wave = Within(Whole(ValueOf(state_.seen.patch, state_.selected_band, Field::Wave)), 0, 3);
         const wchar_t* shapes[] = {L"SINE", L"TRIANGLE", L"SAW UP", L"SAW DOWN"};
-        std::swprintf(text, 64, L"MOD    /    %ls", shapes[wave]);
+        WideFormat(text, 64, L"MOD    /    %ls", shapes[wave]);
         g.Label(Box(458, 103, 609, 128), text, V::Caption, Pedal::etch, V::Left);
         PedalScope();
         const bool sync = plugin_.sync_host();
@@ -12759,7 +12785,7 @@ class TapView final : public EditorSurface {
             g.Block(TempoCell(), Pedal::glass_field, 5);
         }
         g.Label(Box(628, 103, 782, 125), L"TEMPO    /    BPM", V::Caption, Pedal::etch);
-        std::swprintf(text, 64, L"%.1f", static_cast<double>(state_.seen.bpm));
+        WideFormat(text, 64, L"%.1f", static_cast<double>(state_.seen.bpm));
         g.Label(Box(628, 121, 782, 158), text, V::Large, Pedal::phosphor);
         RECT sync_box = SyncButton();
         g.Block(sync_box, hover_.spot == Spot::Sync ? Pedal::sync_hot : sync ? Pedal::phosphor : Pedal::sync_off, 5);
@@ -12781,7 +12807,7 @@ class TapView final : public EditorSurface {
             const RECT key = PickBox(i);
             const bool selected = i == focus, on = state_.seen.patch.band[i].on;
             wchar_t number[8];
-            std::swprintf(number, 8, L"  %02d", i + 1);
+            WideFormat(number, 8, L"  %02d", i + 1);
             PedalKey(key, number, hover_.spot == Spot::Pick && hover_.band == i, selected ? Pedal::key_selected : 0);
             const int lamp = key.left + Px(15);
             g.Disc(lamp, Px(256), 4.7f, Pedal::led_socket);
@@ -12865,7 +12891,7 @@ class TapView final : public EditorSurface {
             TapText(focus, field, v, note, text);
             if (page_ && i >= 3) {
                 if (field == Field::Connect && v > 0) {
-                    std::swprintf(text, 32, L"Tap %d", Whole(v));
+                    WideFormat(text, 32, L"Tap %d", Whole(v));
                 }
                 g.Label({r.left, r.top, r.right, r.top + Px(25)}, detail[i], V::Caption, Pedal::bakelite);
                 RECT key = r;
@@ -12975,7 +13001,7 @@ class TapView final : public EditorSurface {
             float amount = v / 10.0f;
             if (field == Field::PatchLevel) {
                 amount = (v - ud::kLevelLowestDb) / (ud::kLevelHighestDb - ud::kLevelLowestDb);
-                std::swprintf(value, 32, L"%.1f dB", static_cast<double>(v));
+                WideFormat(value, 32, L"%.1f dB", static_cast<double>(v));
             } else {
                 CellText(state_.seen.patch, 0, field, value, 32);
                 if (field == Field::DirectPan) {
@@ -12989,7 +13015,7 @@ class TapView final : public EditorSurface {
                       plugin_.ControlOf(state_.seen.patch, 0, field) >= 0);
         }
         const int level = plugin_.shown_level();
-        std::swprintf(value, 32, L"%.1f dB", static_cast<double>(DbOfLevelStep(level)));
+        WideFormat(value, 32, L"%.1f dB", static_cast<double>(DbOfLevelStep(level)));
         PedalDial(LevelBox(), L"OUTPUT", value, static_cast<float>(NormalizedOfLevelStep(level)), Pedal::dial_warm, true,
                   hover_.spot == Spot::Level || drag_ == Drag::Level, false);
         g.Stroke(Px(803), Px(530), Px(803), Px(675), Pedal::deck_divider);
@@ -13059,7 +13085,7 @@ class TapView final : public EditorSurface {
             for (int label : {-60, -24, -12, 0, 6}) {
                 const int x = MeterX(static_cast<float>(label));
                 wchar_t value[8];
-                std::swprintf(value, 8, label > 0 ? L"+%d" : L"%d", label);
+                WideFormat(value, 8, label > 0 ? L"+%d" : L"%d", label);
                 VWrite(value, {x - Px(14), Px(182 + kMeterOffset), x + Px(14), Px(201 + kMeterOffset)}, faint, kCentred);
             }
             VWrite(L"dBFS", Box(Vintage ? 1018 : 1049, 182 + kMeterOffset, Vintage ? 1059 : 1090, 201 + kMeterOffset), faint, kCentred);
@@ -13106,9 +13132,9 @@ class TapView final : public EditorSurface {
             }
             wchar_t number[16];
             if (peak <= SignalMeters::floor_db) {
-                std::swprintf(number, 16, L"\u2212\u221e");
+                WideFormat(number, 16, L"\u2212\u221e");
             } else {
-                std::swprintf(number, 16, peak > 0 ? L"+%.1f" : L"%.1f", static_cast<double>(peak));
+                WideFormat(number, 16, peak > 0 ? L"+%.1f" : L"%.1f", static_cast<double>(peak));
             }
             face_ = Wide ? V::UiCell : V::UiSmall;
             const int edge = Px(Vintage ? 1059 : Wide ? 1090 : 611);
@@ -13301,7 +13327,7 @@ class TapView final : public EditorSurface {
                     case Redo: {
                         const bool redo = hit.action == Redo;
                         if (redo ? !plugin_.CanRedo() : !plugin_.CanUndo()) return {r, plugin_.StepTitle(redo)};
-                        std::swprintf(history_tip_, 128, L"%ls: %ls. Right-click for history.",
+                        WideFormat(history_tip_, 128, L"%ls: %ls. Right-click for history.",
                                       redo ? L"Redo (Ctrl+Shift+Z)" : L"Undo (Ctrl+Z)", plugin_.StepTitle(redo));
                         return {r, history_tip_};
                     }
@@ -13595,11 +13621,11 @@ class TapView final : public EditorSurface {
         wide_text(kVersion, version, 24);
         VText(L"Eight-line modulation delay", at(30, 92, 520, 112), FaintInkColour(), V::UiCell);
 #if defined(_WIN32)
-        std::swprintf(line, 96, L"Version %ls   \u00b7   VST3   \u00b7   Windows 64-bit", version);
+        WideFormat(line, 96, L"Version %ls   \u00b7   VST3   \u00b7   Windows 64-bit", version);
 #elif defined(__APPLE__)
-        std::swprintf(line, 96, L"Version %ls   \u00b7   VST3 / AU   \u00b7   macOS (alpha)", version);
+        WideFormat(line, 96, L"Version %ls   \u00b7   VST3 / AU   \u00b7   macOS (alpha)", version);
 #else
-        std::swprintf(line, 96, L"Version %ls   \u00b7   VST3   \u00b7   Linux x86-64 (alpha)", version);
+        WideFormat(line, 96, L"Version %ls   \u00b7   VST3   \u00b7   Linux x86-64 (alpha)", version);
 #endif
         VText(line, at(30, 114, 520, 136), InkColour(), V::UiName);
         VText(L"Stereo in and out   \u00b7   zero latency   \u00b7   any sample rate", at(30, 136, 520, 154), DimInkColour(), V::UiSmall);
@@ -13766,9 +13792,9 @@ class TapView final : public EditorSurface {
             assigned += plugin_.assignment(control).target != ud::ControlTarget::Off ? 1 : 0;
         }
         if (assigned > 0) {
-            std::swprintf(wide, 128, L"Macros %d", assigned);
+            WideFormat(wide, 128, L"Macros %d", assigned);
         } else {
-            std::swprintf(wide, 128, L"Macros");
+            WideFormat(wide, 128, L"Macros");
         }
         face_ = V::UiCell;
         VWrite(wide, RECT{button.left + Px(2), button.top, button.right - Px(14), button.bottom}, InkColour(), kCentred);
@@ -13860,7 +13886,7 @@ class TapView final : public EditorSurface {
         if (picking_) {
             wchar_t line[96], count[16];
             CountOf(pick_from_, count, 16);
-            std::swprintf(line, 96, L"Save %ls as: click a user slot (U1 .. U90)", count);
+            WideFormat(line, 96, L"Save %ls as: click a user slot (U1 .. U90)", count);
             const RECT cancel = ActionBox(kActionCount - 1);
             VWrite(line, RECT{bar.left + Px(8), bar.top, cancel.left - Px(4), bar.bottom}, AmberInkColour(), kLeft);
             const bool under = hover_.spot == Spot::ListAction && hover_.action == kActionCount - 1;
@@ -14064,7 +14090,7 @@ class TapView final : public EditorSurface {
         }
         if (m.Ready()) VFill({x - Px(4), cy - Px(12), x + Px(4), cy + Px(12)}, ink);
         wchar_t text[32];
-        std::swprintf(text, 32, L"%.1f%%", 100. * m.position);
+        WideFormat(text, 32, L"%.1f%%", 100. * m.position);
         face_ = V::UiName;
         VWrite(m.Ready() ? text : L"\u2014", Deck(kDeckWidth / 2 - 50, 82, 100, 36), ink, kCentred);
         face_ = V::UiSmall;
@@ -14121,7 +14147,7 @@ class TapView final : public EditorSurface {
         const auto& patch = state_.seen.patch;
         for (int i = 0; i < 8; ++i) {
             wchar_t number[8];
-            std::swprintf(number, 8, L"%02d", i + 1);
+            WideFormat(number, 8, L"%02d", i + 1);
             DeckKey(VariationKey(7 + i), number, false, hot(7 + i));
         }
         for (int r = 0; r < 9; ++r) {
@@ -14156,7 +14182,7 @@ class TapView final : public EditorSurface {
         VFill(Deck(12, 126, kDeckWidth - 24, 165), ListPaperColour());
         face_ = V::UiSmall;
         wchar_t line[100];
-        std::swprintf(line, 100, L"PREVIEW   /   %ls     \u00b7     %.1f BPM     \u00b7     Pan & time", labels[pattern_],
+        WideFormat(line, 100, L"PREVIEW   /   %ls     \u00b7     %.1f BPM     \u00b7     Pan & time", labels[pattern_],
                       static_cast<double>(plugin_.ShownBpm(plugin_.shown_place())));
         VWrite(line, Deck(24, 130, kDeckWidth - 48, 22), FaintInkColour(), kLeft);
         const int stride = (kDeckWidth - 36) / 8;
@@ -14165,12 +14191,12 @@ class TapView final : public EditorSurface {
             const auto& b = patch.band[i];
             const int x = 18 + stride * i, mid = x + stride / 2, y = 201 + Whole(b.pan * 3.7f);
             VFill(Deck(mid, 161, 1, 81), EdgeColour());
-            std::swprintf(line, 100, L"%d", i + 1);
+            WideFormat(line, 100, L"%d", i + 1);
             DeckKey(Deck(mid - 13, y - 11, 26, 22), line, true, false);
-            std::swprintf(line, 100, L"%.1f ms", static_cast<double>(b.time_ms));
+            WideFormat(line, 100, L"%.1f ms", static_cast<double>(b.time_ms));
             VWrite(line, Deck(x, 250, stride, 20), InkColour(), kCentred);
-            if (tempo.time[i]) std::swprintf(line, 100, L"%ls", kNotes[tempo.time[i] - 1].name);
-            else std::swprintf(line, 100, L"%lc%.1f", b.pan < 0 ? L'L' : L'R', std::fabs(static_cast<double>(b.pan)));
+            if (tempo.time[i]) WideFormat(line, 100, L"%ls", kNotes[tempo.time[i] - 1].name);
+            else WideFormat(line, 100, L"%lc%.1f", b.pan < 0 ? L'L' : L'R', std::fabs(static_cast<double>(b.pan)));
             VWrite(line, Deck(x, 268, stride, 18), FaintInkColour(), kCentred);
         }
         VWrite(L"Replaces all 8 paths with parallel taps. Mix and controls stay intact.", Deck(15, 302, kDeckWidth - 143, 26), FaintInkColour(), kLeft);
@@ -14197,19 +14223,19 @@ class TapView final : public EditorSurface {
             VFill(r, selected ? TempoPaperColour() : hot ? UnderMousePaperColour() : ListPaperColour());
             if (selected || hot) VFill({r.left, r.top, r.left + Px(3), r.bottom}, TempoInkColour());
             wchar_t label[40];
-            std::swprintf(label, 40, L"%02d", i + 1);
+            WideFormat(label, 40, L"%02d", i + 1);
             face_ = V::UiSmall;
             VWrite(label, {r.left + Px(9), r.top, r.left + Px(31), r.bottom}, TempoInkColour(), kLeft);
             face_ = V::UiCell;
             VWrite(s.title, {r.left + Px(34), r.top + Px(2), r.right, r.top + Px(25)}, InkColour(), kLeft);
-            std::swprintf(label, 40, L"%ls   /   %d", s.family, s.bpm);
+            WideFormat(label, 40, L"%ls   /   %d", s.family, s.bpm);
             face_ = V::UiSmall;
             VWrite(label, {r.left + Px(34), r.top + Px(22), r.right, r.bottom - Px(2)}, FaintInkColour(), kLeft);
         }
         if (focus) {
             const auto& s = kShows[focus - 1];
             wchar_t line[100];
-            std::swprintf(line, 100, L"A    %ls      \u2192      B    %ls", s.start, s.finish);
+            WideFormat(line, 100, L"A    %ls      \u2192      B    %ls", s.start, s.finish);
             VWrite(line, Deck(16, 281, kDeckWidth - 32, 23), TempoInkColour(), kLeft);
             DeckNote(s.cue);
         } else {
@@ -14236,7 +14262,7 @@ class TapView final : public EditorSurface {
         VFill({mid, cy - Px(5), mid + Px(1), cy + Px(5)}, BarHeldInkColour());
         VFill({x - Px(2), cy - Px(7), x + Px(2), cy + Px(7)}, ink);
         wchar_t value[16];
-        std::swprintf(value, 16, L"%d%%", Whole(100.0f * position));
+        WideFormat(value, 16, L"%d%%", Whole(100.0f * position));
         face_ = V::UiCell;
         VWrite(value, ExpressionValue(), ink, kCentred);
     }
@@ -14281,12 +14307,12 @@ class TapView final : public EditorSurface {
             VFill(card, hot ? UnderMousePaperColour() : ListPaperColour());
             const int left = card.left + Px(13), right = card.right - Px(13), mid = (right + left) / 2, y = card.top;
             wchar_t text[48];
-            std::swprintf(text, 48, L"C%d", i + 1);
+            WideFormat(text, 48, L"C%d", i + 1);
             face_ = V::UiSmall;
             VWrite(text, {left, y + Px(3), right, y + Px(24)}, ink, kLeft);
             if (vacant) {
                 ++free;
-                std::swprintf(text, 48, L"%ls", MacroName(i, plugin_.shown_place(), SceneRole(plugin_.Scene(plugin_.shown_place()))));
+                WideFormat(text, 48, L"%ls", MacroName(i, plugin_.shown_place(), SceneRole(plugin_.Scene(plugin_.shown_place()))));
             } else ControlSummary(i, text, 48);
             face_ = V::UiName;
             VWrite(text, {card.left, y + Px(22), card.right, y + Px(45)}, InkColour(), kCentred);
@@ -14297,8 +14323,8 @@ class TapView final : public EditorSurface {
             if (!vacant) VFill({x < anchor ? x : anchor, cy - Px(2), x < anchor ? anchor : x, cy + Px(2)}, ink);
             VFill({mid, cy - Px(5), mid + Px(1), cy + Px(5)}, BarHeldInkColour());
             if (!vacant) VFill({x - Px(2), cy - Px(7), x + Px(2), cy + Px(7)}, ink);
-            if (vacant) std::swprintf(text, 48, L"+ Map");
-            else if (IsMacro(lane)) std::swprintf(text, 48, L"%.1f%%", 100.0 * pos);
+            if (vacant) WideFormat(text, 48, L"+ Map");
+            else if (IsMacro(lane)) WideFormat(text, 48, L"%.1f%%", 100.0 * pos);
             else ControlText(lane, pos, text, 48);
             face_ = V::UiCell;
             VWrite(text, MacroNumber(i), vacant ? FaintInkColour() : ink, kCentred);
@@ -14355,14 +14381,14 @@ class TapView final : public EditorSurface {
             const RECT number = ControlPart(control, 0);
             VFill(number, Matrix ? (assigned ? TempoPaperColour() : ListPaperColour()) : Mix(kHues[control], assigned ? 0.85 : 0.3));
             wchar_t text[48];
-            std::swprintf(text, 48, L"C%d", control + 1);
+            WideFormat(text, 48, L"C%d", control + 1);
             VWrite(text, number, assigned ? Colours().chip_text : FaintInkColour(), kCentred);
             RECT name = ControlPart(control, 1);
             name.left += Px(4);
             if (assigned) {
                 ControlSummary(control, text, 48);
             } else {
-                std::swprintf(text, 48, L"\u2014");
+                WideFormat(text, 48, L"\u2014");
             }
             VWrite(text, name, assigned ? InkColour() : DimInkColour(), kLeft);
             for (int end = 0; end < 2 && assigned && !IsMacro(setting); ++end) {
@@ -14374,7 +14400,7 @@ class TapView final : public EditorSurface {
                 {
                     const float value = end == 0 ? setting.minimum : setting.maximum;
                     if (field == Field::Time) {
-                        std::swprintf(text, 48, L"%.0f%%", static_cast<double>(value));
+                        WideFormat(text, 48, L"%.0f%%", static_cast<double>(value));
                     } else {
                         ValueText(field, value, text, 48);
                     }
@@ -14391,12 +14417,12 @@ class TapView final : public EditorSurface {
             if (assigned) {
                 const float value = ud::ControlValue(setting, position);
                 if (field == Field::Time) {
-                    std::swprintf(text, 48, L"%.0f%%", static_cast<double>(value));
+                    WideFormat(text, 48, L"%.0f%%", static_cast<double>(value));
                 } else {
                     ValueText(field, value, text, 48);
                 }
             } else {
-                std::swprintf(text, 48, L"%.0f%%", 100.0 * position);
+                WideFormat(text, 48, L"%.0f%%", 100.0 * position);
             }
             VWrite(text, bar, InkColour(), kCentred);
             VFrame(bar, under && hover_.spot == Spot::ControlBar ? BarHeldInkColour() : EdgeColour());
@@ -14572,9 +14598,9 @@ class TapView final : public EditorSurface {
         // pedal will play), or it runs at another rate than the pedal's.
         wchar_t status[64] = L"";
         if (!state_.running) {
-            std::swprintf(status, 64, L"no sound is running");
+            WideFormat(status, 64, L"no sound is running");
         } else if (state_.rate != 48000) {
-            std::swprintf(status, 64, L"at %.1f kHz (the pedal: 48)", state_.rate / 1000.0);
+            WideFormat(status, 64, L"at %.1f kHz (the pedal: 48)", state_.rate / 1000.0);
         }
         int line_right = static_cast<int>(box.right) - Px(8);
         if (status[0] != 0) {
@@ -14597,16 +14623,16 @@ class TapView final : public EditorSurface {
             ValueText(Field::Feedback, state_.seen.patch.band[head].feedback, feedback, 16);
             ValueText(Field::Level, params.level, level, 16);
             if (nodes.parent[band] >= 0) {
-                std::swprintf(from, 24, L"band %d", nodes.parent[band] + 1);
+                WideFormat(from, 24, L"band %d", nodes.parent[band] + 1);
             } else {
-                std::swprintf(from, 24, L"%ls", nodes.opened[band] ? L"IN (a ring, opened)" : L"IN");
+                WideFormat(from, 24, L"%ls", nodes.opened[band] ? L"IN (a ring, opened)" : L"IN");
             }
             group[0] = 0;
             if (end > head) {
-                std::swprintf(group, 24, L"  group %d-%d", head + 1, end + 1);
+                WideFormat(group, 24, L"  group %d-%d", head + 1, end + 1);
             }
             wchar_t line[200];
-            std::swprintf(line, 200, L"Band %d%ls  from %ls  +%ls ms (TAP %ls%%) = %ls ms after IN  PAN %ls  FB %ls  LEVEL %ls%ls", band + 1,
+            WideFormat(line, 200, L"Band %d%ls  from %ls  +%ls ms (TAP %ls%%) = %ls ms after IN  PAN %ls  FB %ls  LEVEL %ls%ls", band + 1,
                           params.on ? L"" : L" (off)", from, heard, tap, arrival, pan, feedback, level, group);
             VWrite(line, RECT{box.left + Px(8), box.top + Px(4), line_right, box.top + Px(20)}, InkColour(), kLeft);
         }
@@ -14644,7 +14670,7 @@ class TapView final : public EditorSurface {
         CellText(state_.seen.patch, band, field, text, 32);
         const int note = OfPatch(field) ? 0 : NoteAt(band, field);
         if (note != 0) {                            // a note: its name, in the tempo's colour
-            std::swprintf(text, 32, L"%ls", kNotes[note - 1].name);
+            WideFormat(text, 32, L"%ls", kNotes[note - 1].name);
         }
         const bool factory = ValueOf(plugin_.Stored(state_.seen.place), band, field) == ValueOf(state_.seen.patch, band, field);
         const bool on = OfPatch(field) || state_.seen.patch.band[band].on;
@@ -14717,7 +14743,7 @@ class TapView final : public EditorSurface {
                 VFrame(button, BarHeldInkColour());
             }
             wchar_t number[4];
-            std::swprintf(number, 4, L"%d", band + 1);
+            WideFormat(number, 4, L"%d", band + 1);
             VWrite(number, button, on ? p.chip_text : p.faint_ink, kCentred);
         }
         face_ = V::UiCell;
@@ -14769,7 +14795,7 @@ class TapView final : public EditorSurface {
         VFill(tempo, drag_ == Drag::Tempo ? ChosenPaperColour() : ListPaperColour());
         VFrame(tempo, !synced && hover_.spot == Spot::Tempo ? BarInkColour() : EdgeColour());
         wchar_t text[32];
-        std::swprintf(text, 32, L"%.1f", static_cast<double>(state_.seen.bpm));
+        WideFormat(text, 32, L"%.1f", static_cast<double>(state_.seen.bpm));
         VWrite(text, tempo, synced ? (state_.seen.host_tempo ? FaintInkColour() : DimInkColour()) : TempoInkColour(), kCentred);
         const RECT sync = SyncButton();
         VFill(sync, synced ? TempoPaperColour() : (hover_.spot == Spot::Sync ? UnderMousePaperColour() : ListPaperColour()));
@@ -14796,7 +14822,7 @@ class TapView final : public EditorSurface {
         const float limit_ms = field == Field::Time ? Longest(band)
                              : (field == Field::Tap ? state_.seen.patch.band[ud::GroupHead(state_.seen.patch, band)].time_ms : 0.0f);
         wchar_t head[128];
-        std::swprintf(head, 128, L"%ls  band %d   -   tempo %.1f (%ls)   -   %ls at this tempo on the right", ShortNameOf(field), band + 1,
+        WideFormat(head, 128, L"%ls  band %d   -   tempo %.1f (%ls)   -   %ls at this tempo on the right", ShortNameOf(field), band + 1,
                       bpm, state_.seen.host_tempo ? L"host" : L"patch", field == Field::Speed ? L"one turn a note, Hz" : L"ms");
         face_ = V::UiCell;
         VWrite(head, RECT{box.left + Px(8), box.top, box.right - Px(8), box.top + Px(kNotesHead - 2)}, FaintInkColour(), kLeft);
@@ -14814,15 +14840,15 @@ class TapView final : public EditorSurface {
             wchar_t name[32], amount[32];
             bool too_long = false;
             if (index == 0) {
-                std::swprintf(name, 32, L"%ls", field == Field::Time ? L"time ms" : (field == Field::Tap ? L"TAP %" : L"SPEED"));
+                WideFormat(name, 32, L"%ls", field == Field::Time ? L"time ms" : (field == Field::Tap ? L"TAP %" : L"SPEED"));
                 ValueText(field, ValueOf(state_.seen.patch, band, field), amount, 32, band);
             } else {
-                std::swprintf(name, 32, L"%ls", kNotes[index - 1].name);
+                WideFormat(name, 32, L"%ls", kNotes[index - 1].name);
                 const double ms = NoteMs(index, bpm);
                 if (field == Field::Speed) {
-                    std::swprintf(amount, 32, L"%.2f", 1000.0 / ms);
+                    WideFormat(amount, 32, L"%.2f", 1000.0 / ms);
                 } else {
-                    std::swprintf(amount, 32, ms < 100.0 ? L"%.1f" : L"%.0f", ms);
+                    WideFormat(amount, 32, ms < 100.0 ? L"%.1f" : L"%.0f", ms);
                     too_long = ms > static_cast<double>(limit_ms) + 0.05;
                 }
             }
@@ -14849,9 +14875,9 @@ class TapView final : public EditorSurface {
         }
         wchar_t number[24];
         if (which == MotionSetting::Speed) {
-            std::swprintf(number, 24, L"%.2f\u00d7", value / 100.0);
+            WideFormat(number, 24, L"%.2f\u00d7", value / 100.0);
         } else {
-            std::swprintf(number, 24, L"%d%%", value);
+            WideFormat(number, 24, L"%d%%", value);
         }
         const RECT caption = {track.left, row.top + Px(3), track.right, row.top + Px(25)};
         VText(menu_.items[index].text, caption, label, V::UiCell);

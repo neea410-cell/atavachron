@@ -31,6 +31,14 @@ jobs:
           tar -xJf zig.tar.xz
           echo "ZIG=$PWD/zig-$arch-macos-0.17.1/zig" >> "$GITHUB_ENV"
 
+      - name: Steinberg's validator and pluginval, kept between runs
+        uses: actions/cache@v4
+        with:
+          path: |
+            reference/vst3sdk-mac
+            toolchain/pluginval-mac
+          key: validators-${{ matrix.runner }}-v3.8.1_build_84
+
       - name: build and check
         run: bash vst3/build_mac.sh --check --validate
 

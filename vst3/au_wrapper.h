@@ -169,6 +169,8 @@ struct Api {
     mac::CFTypeRef (*CFArrayCreate)(const void*, const void**, mac::CFIndex, const void*) = nullptr;
     const void* kCFTypeArrayCallBacks = nullptr;
     mac::CFTypeRef (*CFURLCreateFromFileSystemRepresentation)(const void*, const std::uint8_t*, mac::CFIndex, Boolean) = nullptr;
+    mac::CFTypeRef (*CFRetain)(mac::CFTypeRef) = nullptr;
+    unsigned long (*CFStringGetTypeID)() = nullptr;
     bool loaded = false;
 
     static Api& Get() {
@@ -198,7 +200,8 @@ struct Api {
             && Find(core, "CFGetTypeID", api.CFGetTypeID) && Find(core, "CFDataGetTypeID", api.CFDataGetTypeID)
             && Find(core, "CFDictionaryGetTypeID", api.CFDictionaryGetTypeID) && Find(core, "CFArrayCreate", api.CFArrayCreate)
             && Find(core, "kCFTypeArrayCallBacks", api.kCFTypeArrayCallBacks)
-            && Find(core, "CFURLCreateFromFileSystemRepresentation", api.CFURLCreateFromFileSystemRepresentation);
+            && Find(core, "CFURLCreateFromFileSystemRepresentation", api.CFURLCreateFromFileSystemRepresentation)
+            && Find(core, "CFRetain", api.CFRetain) && Find(core, "CFStringGetTypeID", api.CFStringGetTypeID);
         return api;
     }
 };
@@ -606,35 +609,44 @@ class Unit {
     static OSStatus GetPropertyInfo(void* self, AudioUnitPropertyID id, AudioUnitScope scope, AudioUnitElement element, std::uint32_t* size,
                                     Boolean* writable) {
         Unit& unit = Of(self);
+        // Where each property is: most are the whole unit's (global scope); the formats are the input's and the output's.
+        const bool global = scope == kGlobal, input = scope == kInput, output = scope == kOutput;
+        const bool in_or_out = (input || output) && element == 0;
         std::uint32_t bytes = 0;
         bool can_write = false;
+        bool here = global;
         switch (id) {
             case kClassInfo: bytes = sizeof(void*); can_write = true; break;
-            case kMakeConnection: bytes = sizeof(AudioUnitConnection); can_write = true; break;
-            case kSampleRate: bytes = sizeof(double); can_write = true; break;
-            case kParameterList: bytes = scope == kGlobal ? static_cast<std::uint32_t>(unit.ShownCount() * sizeof(AudioUnitParameterID)) : 0; break;
+            case kMakeConnection: here = input && element == 0; bytes = sizeof(AudioUnitConnection); can_write = true; break;
+            case kSetRenderCallback: here = input && element == 0; bytes = sizeof(AURenderCallbackStruct); can_write = true; break;
+            case kSampleRate: here = in_or_out; bytes = sizeof(double); can_write = true; break;
+            case kStreamFormat: here = in_or_out; bytes = sizeof(AudioStreamBasicDescription); can_write = true; break;
+            case kShouldAllocateBuffer: here = in_or_out; bytes = sizeof(std::uint32_t); can_write = true; break;
+            case kElementCount: here = global || input || output; bytes = sizeof(std::uint32_t); break;
+            case kParameterList:
+                here = global || input || output;
+                bytes = global ? static_cast<std::uint32_t>(unit.ShownCount() * sizeof(AudioUnitParameterID)) : 0;
+                break;
             case kParameterInfo: bytes = sizeof(AudioUnitParameterInfo); break;
-            case kStreamFormat: bytes = sizeof(AudioStreamBasicDescription); can_write = true; break;
-            case kElementCount: bytes = sizeof(std::uint32_t); break;
             case kLatency: case kTailTime: bytes = sizeof(double); break;
             case kSupportedNumChannels: bytes = 2 * sizeof(AUChannelInfo); break;
             case kMaximumFramesPerSlice: bytes = sizeof(std::uint32_t); can_write = true; break;
             case kParameterValueStrings: bytes = sizeof(void*); break;
-            case kBypassEffect: case kInPlaceProcessing: case kOfflineRender: case kShouldAllocateBuffer: case kRenderQuality:
+            case kBypassEffect: case kInPlaceProcessing: case kOfflineRender: case kRenderQuality:
                 bytes = sizeof(std::uint32_t); can_write = true; break;
             case kLastRenderError: bytes = sizeof(OSStatus); break;
-            case kSetRenderCallback: bytes = sizeof(AURenderCallbackStruct); can_write = true; break;
             case kFactoryPresets: bytes = sizeof(void*); break;
             case kHostCallbacks: bytes = sizeof(HostCallbackInfo); can_write = true; break;
             case kCocoaUI: bytes = sizeof(AudioUnitCocoaViewInfo); break;
             case kParameterStringFromValue: bytes = sizeof(AudioUnitParameterStringFromValue); break;
             case kPresentPreset: bytes = sizeof(AUPreset); can_write = true; break;
-            case kCPULoad: bytes = sizeof(double); can_write = true; break;
             case kNickName: bytes = sizeof(void*); can_write = true; break;
             case kOwnInstance: bytes = sizeof(void*); break;
             default: return kInvalidProperty;
         }
-        (void)element;
+        if (!here) {
+            return global || input || output ? kInvalidElement : kInvalidScope;
+        }
         if (size != nullptr) {
             *size = bytes;
         }
@@ -739,7 +751,7 @@ class Unit {
                 *static_cast<std::uint32_t*>(data) = unit.bypass_ ? 1 : 0;
                 break;
             case kInPlaceProcessing:
-                *static_cast<std::uint32_t*>(data) = 1;
+                *static_cast<std::uint32_t*>(data) = 0;      // the output has buffers of its own
                 break;
             case kOfflineRender:
                 *static_cast<std::uint32_t*>(data) = unit.offline_ ? 1 : 0;
@@ -749,9 +761,6 @@ class Unit {
                 break;
             case kRenderQuality:
                 *static_cast<std::uint32_t*>(data) = 127;
-                break;
-            case kCPULoad:
-                *static_cast<double*>(data) = 0.0;
                 break;
             case kLastRenderError:
                 *static_cast<OSStatus*>(data) = 0;
@@ -793,15 +802,9 @@ class Unit {
                 asked.outString = MakeString(text);
                 break;
             }
-            case kPresentPreset: {
-                AUPreset& preset = *static_cast<AUPreset*>(data);
-                const Shown* patch = unit.Find(kPatchParameter);
-                const int place = patch != nullptr ? static_cast<int>(unit.values_[patch->index].load(std::memory_order_relaxed)) : 0;
-                Steinberg_Vst_String128 text{};
-                unit.controller_->lpVtbl->getParamStringByValue(unit.controller_, kPatchParameter, NormalizedOf(place), text);
-                preset = AUPreset{place, MakeString(text)};
+            case kPresentPreset:
+                *static_cast<AUPreset*>(data) = unit.Present();
                 break;
-            }
             case kNickName:
                 *static_cast<const void**>(data) = m.CFStringCreateWithCString(nullptr, "Atavachron", mac::kCFStringEncodingUTF8);
                 break;
@@ -912,19 +915,26 @@ class Unit {
                 std::memcpy(&unit.callbacks_, data, size < sizeof(HostCallbackInfo) ? size : sizeof(HostCallbackInfo));
                 break;
             case kPresentPreset: {
+                // A factory preset (0 and up) is the patch of that number; a user's (below 0) is only its name, which the
+                // host keeps with the state it saved.
                 const AUPreset& preset = *static_cast<const AUPreset*>(data);
                 const Shown* patch = unit.Find(kPatchParameter);
-                if (patch == nullptr || preset.presetNumber < 0 || preset.presetNumber > patch->steps) {
-                    return kInvalidPropertyValue;
+                if (preset.presetNumber >= 0) {
+                    if (patch == nullptr || preset.presetNumber > patch->steps) {
+                        return kInvalidPropertyValue;
+                    }
+                    unit.Set(*patch, float(preset.presetNumber), true);
+                    unit.Name(-1, nullptr);
+                } else {
+                    unit.Name(preset.presetNumber, preset.presetName);
                 }
-                unit.Set(*patch, float(preset.presetNumber), true);
                 unit.PropertyChanged(kPresentPreset, kGlobal, 0);
                 break;
             }
             case kOfflineRender:
                 unit.offline_ = *static_cast<const std::uint32_t*>(data) != 0;
                 break;
-            case kInPlaceProcessing: case kShouldAllocateBuffer: case kRenderQuality: case kCPULoad: case kNickName:
+            case kInPlaceProcessing: case kShouldAllocateBuffer: case kRenderQuality: case kNickName:
                 break;
             default:
                 return kInvalidProperty;
@@ -949,8 +959,10 @@ class Unit {
         put_number("type", static_cast<std::int32_t>(kTypeEffect));
         put_number("subtype", static_cast<std::int32_t>(kSubtype));
         put_number("manufacturer", static_cast<std::int32_t>(kManufacturer));
-        const mac::String name_key("name"), data_key("data"), preset_name("Atavachron");
-        a.CFDictionarySetValue(info, name_key.get(), preset_name.get());
+        const mac::String name_key("name"), data_key("data");
+        const AUPreset present = Present();
+        a.CFDictionarySetValue(info, name_key.get(), present.presetName);
+        m.CFRelease(present.presetName);
         mac::CFTypeRef bytes = a.CFDataCreate(nullptr, stream.bytes.data(), static_cast<mac::CFIndex>(stream.bytes.size()));
         a.CFDictionarySetValue(info, data_key.get(), bytes);
         m.CFRelease(bytes);
@@ -975,6 +987,9 @@ class Unit {
         stream.at = 0;
         controller_->lpVtbl->setComponentState(controller_, stream.AsStream());
         TakeValues();
+        const mac::String name_key("name");
+        const void* name = a.CFDictionaryGetValue(info, name_key.get());
+        Name(-1, name != nullptr && a.CFGetTypeID(name) == a.CFStringGetTypeID() ? name : nullptr);
         PropertyChanged(kPresentPreset, kGlobal, 0);
         PropertyChanged(kBypassEffect, kGlobal, 0);
         return kNoErr;
@@ -1211,6 +1226,28 @@ class Unit {
         for (const AUPreset& preset : presets_) {
             mac::Api::Get().CFRelease(preset.presetName);
         }
+        Name(0, nullptr);
+    }
+    /// The preset the host shows: a name of its own (a user's preset, or one recalled with a state), else the patch's.
+    void Name(std::int32_t number, mac::CFStringRef name) {
+        if (user_name_ != nullptr) {
+            mac::Api::Get().CFRelease(user_name_);
+            user_name_ = nullptr;
+        }
+        if (name != nullptr) {
+            user_name_ = Api::Get().CFRetain(name);
+            user_number_ = number;
+        }
+    }
+    AUPreset Present() const {
+        if (user_name_ != nullptr) {
+            return AUPreset{user_number_, Api::Get().CFRetain(user_name_)};
+        }
+        const Shown* patch = Find(kPatchParameter);
+        const int place = patch != nullptr ? static_cast<int>(values_[patch->index].load(std::memory_order_relaxed)) : 0;
+        Steinberg_Vst_String128 text{};
+        controller_->lpVtbl->getParamStringByValue(controller_, kPatchParameter, NormalizedOf(place), text);
+        return AUPreset{place, MakeString(text)};
     }
     /// The file stays loaded while the process lives: the classes made at run time point into it.
     static void KeepLoaded() {
@@ -1244,6 +1281,8 @@ class Unit {
     Notifier notifiers_[8] = {};
     int notifier_count_ = 0;
     std::vector<AUPreset> presets_;
+    mac::CFStringRef user_name_ = nullptr;
+    std::int32_t user_number_ = -1;
     mac::CFRunLoopTimerRef timer_ = nullptr;
 };
 
