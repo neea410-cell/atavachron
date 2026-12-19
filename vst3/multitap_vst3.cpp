@@ -6838,26 +6838,30 @@ class CoreGraphicsCanvas final : public VectorCanvas {
         fonts_.push_back({kind, size, font});
         return font;
     }
-    /// How much smaller than its size a kind is set, so that its lines are as long as in Windows' font: measured once.
-    double Matched(int kind) {
-        if (matched_[kind] > 0) {
-            return matched_[kind];
+    /// How much smaller than its size a kind is set, so that its lines are as long as in Windows' font - measured at the
+    /// size it is set in, once: San Francisco has an optical size of its own for small type, wider than for large.
+    double Matched(int kind, double size) {
+        for (const MatchedSize& known : matched_) {
+            if (known.kind == kind && known.size == size) {
+                return known.ratio;
+            }
         }
         mac::Api& m = mac::Api::Get();
         double ratio = 1.0;
         for (int which = 0; which < 2; ++which) {
             const std::string ascii = kMatchLines[which];
             const std::wstring line(ascii.begin(), ascii.end());
-            const Typeset set = Line(line.c_str(), line.size(), FontOf(kind, 100));
+            const Typeset set = Line(line.c_str(), line.size(), FontOf(kind, size));
             if (set.width > 0) {
-                ratio = std::fmin(ratio, kWindowsEms[which][kind] * 100 / set.width);
+                ratio = std::fmin(ratio, kWindowsEms[which][kind] * size / set.width);
             }
             if (set.line != nullptr) {
                 m.CFRelease(set.line);
             }
         }
-        matched_[kind] = ratio < 0.8 ? 0.8 : ratio;
-        return matched_[kind];
+        ratio = ratio < 0.8 ? 0.8 : ratio;
+        matched_.push_back({kind, size, ratio});
+        return ratio;
     }
     Typeset Line(const wchar_t* text, std::size_t length, mac::CTFontRef font) {
         mac::Api& m = mac::Api::Get();
@@ -6892,7 +6896,8 @@ class CoreGraphicsCanvas final : public VectorCanvas {
                                         compact_ ? 13.0f : 15.0f, compact_ ? 13.0f : 16.0f, compact_ ? 12.0f : 14.0f,
                                         compact_ ? 11.0f : 13.0f, compact_ ? 11.0f : 14.0f, 22, 40};
         const int kind = KindOf(face);
-        const double size = std::round(sizes[face] * scale_ * fit_ * Matched(kind) * 4) / 4;      // quarter points: few fonts made
+        const double nominal = std::round(sizes[face] * scale_ * fit_ * 4) / 4;          // quarter points: few fonts made
+        const double size = std::round(nominal * Matched(kind, nominal) * 4) / 4;
         return Line(text, length, FontOf(kind, size));
     }
     static void Drop(Typeset& set) {
@@ -6911,7 +6916,11 @@ class CoreGraphicsCanvas final : public VectorCanvas {
     std::vector<std::pair<int, int>> clips_;        // the origin at each PushClip, as the state it saves
     std::vector<Font> fonts_;
     double fit_ = 1.0;                              // the wordmark set smaller to fit its box
-    double matched_[KindCount] = {};
+    struct MatchedSize {
+        int kind;
+        double size, ratio;
+    };
+    std::vector<MatchedSize> matched_;              // each kind's scale against Windows' font, at each size it is set in
 };
 #else
 /// The canvas on Linux: Cairo, drawing into an image in memory that the View puts on its X window - the same
