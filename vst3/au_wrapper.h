@@ -977,8 +977,30 @@ class Unit {
         mac::CFTypeRef bytes = a.CFDataCreate(nullptr, stream.bytes.data(), static_cast<mac::CFIndex>(stream.bytes.size()));
         a.CFDictionarySetValue(info, data_key.get(), bytes);
         m.CFRelease(bytes);
+        // The parameters the plug-in's state leaves to a VST3 host (the controls and Expression): an AU host expects the
+        // state to bring them back too - their ids and values, four bytes each, low byte first.
+        std::vector<std::uint8_t> values;
+        for (const Shown& shown : shown_) {
+            if (!HostKept(shown.id)) {
+                continue;
+            }
+            std::uint32_t words[2] = {shown.id, 0};
+            const float value = values_[shown.index].load(std::memory_order_relaxed);
+            std::memcpy(&words[1], &value, sizeof(value));
+            for (const std::uint32_t word : words) {
+                for (int byte = 0; byte < 4; ++byte) {
+                    values.push_back(static_cast<std::uint8_t>(word >> (8 * byte)));
+                }
+            }
+        }
+        const mac::String values_key("atavachron-parameters");
+        mac::CFTypeRef kept = a.CFDataCreate(nullptr, values.data(), static_cast<mac::CFIndex>(values.size()));
+        a.CFDictionarySetValue(info, values_key.get(), kept);
+        m.CFRelease(kept);
         return info;
     }
+    /// What the plug-in's own state does not hold: what a VST3 host keeps for it.
+    static bool HostKept(Steinberg_Vst_ParamID id) { return id != kPatchParameter && id != kLevelParameter && id != kBypassParameter; }
     OSStatus SetClassInfo(const void* info) {
         Api& a = Api::Get();
         if (info == nullptr || a.CFGetTypeID(info) != a.CFDictionaryGetTypeID()) {
@@ -998,6 +1020,26 @@ class Unit {
         stream.at = 0;
         controller_->lpVtbl->setComponentState(controller_, stream.AsStream());
         TakeValues();
+        const mac::String values_key("atavachron-parameters");
+        const void* kept = a.CFDictionaryGetValue(info, values_key.get());
+        if (kept != nullptr && a.CFGetTypeID(kept) == a.CFDataGetTypeID()) {
+            const std::uint8_t* bytes_at = a.CFDataGetBytePtr(kept);
+            const mac::CFIndex length = a.CFDataGetLength(kept);
+            for (mac::CFIndex at = 0; at + 8 <= length; at += 8) {
+                std::uint32_t words[2] = {0, 0};
+                for (int w = 0; w < 2; ++w) {
+                    for (int byte = 0; byte < 4; ++byte) {
+                        words[w] |= static_cast<std::uint32_t>(bytes_at[at + w * 4 + byte]) << (8 * byte);
+                    }
+                }
+                float value = 0;
+                std::memcpy(&value, &words[1], sizeof(value));
+                const Shown* shown = Find(words[0]);
+                if (shown != nullptr && HostKept(shown->id) && value >= 0.0f && value <= 1.0f) {
+                    Set(*shown, value, true);
+                }
+            }
+        }
         const mac::String name_key("name");
         const void* name = a.CFDictionaryGetValue(info, name_key.get());
         Name(-1, name != nullptr && a.CFGetTypeID(name) == a.CFStringGetTypeID() ? name : nullptr);

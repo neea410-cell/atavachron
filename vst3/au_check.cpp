@@ -265,6 +265,33 @@ int main(int count, char** arguments) {
            "the AU played the same 3.2 s through its render callback: the bits of the VST3 (%zu samples differ), the loudest %.2f",
            differ, loudest);
 
+    // ---- the project's state brings every parameter back, the controls too (the plug-in's own state leaves them to
+    // a VST3 host): Control 4 to 0.25, the state taken (ClassInfo), Control 4 to 0.75, the state given back ----
+    {
+        using SetParameter = OSStatus (*)(AudioUnit, std::uint32_t, std::uint32_t, std::uint32_t, float, std::uint32_t);
+        using GetParameter = OSStatus (*)(AudioUnit, std::uint32_t, std::uint32_t, std::uint32_t, float*);
+        void* toolbox = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_NOW | RTLD_GLOBAL);
+        const auto set_parameter = reinterpret_cast<SetParameter>(dlsym(toolbox, "AudioUnitSetParameter"));
+        const auto get_parameter = reinterpret_cast<GetParameter>(dlsym(toolbox, "AudioUnitGetParameter"));
+        const std::uint32_t control = 3 + 3;         // kFirstControlParameter (3) + Control 4's index
+        const void* state = nullptr;
+        std::uint32_t state_size = sizeof(state);
+        float before = -1, after = -1;
+        const bool taken = set_parameter(unit, control, 0, 0, 0.25f, 0) == 0
+                           && t.AudioUnitGetProperty(unit, 0, 0, 0, &state, &state_size) == 0 && state != nullptr;
+        bool given = false;
+        if (taken) {
+            set_parameter(unit, control, 0, 0, 0.75f, 0);
+            get_parameter(unit, control, 0, 0, &before);
+            given = t.AudioUnitSetProperty(unit, 0, 0, 0, &state, sizeof(state)) == 0;
+            get_parameter(unit, control, 0, 0, &after);
+            m.CFRelease(state);
+        }
+        Report(taken && given && before == 0.75f && after == 0.25f,
+               "the AU's state (ClassInfo) brings Control 4 back: 0.25 kept, moved to %.2f, %.2f after the state was given back",
+               static_cast<double>(before), static_cast<double>(after));
+    }
+
     // ---- its window, as Logic asks for it: the view's bundle and class (CocoaUI), the factory's view ----
     mac::id application = m.SendClass<mac::id>("NSApplication", "sharedApplication");
     m.Send<mac::ObjBool, long>(application, "setActivationPolicy:", 0);
