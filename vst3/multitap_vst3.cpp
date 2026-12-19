@@ -6764,9 +6764,11 @@ class CoreGraphicsCanvas final : public VectorCanvas {
 
     // ---- type ---------------------------------------------------------------------------------------------------
     enum Kind { SansKind, SemiBoldKind, BoldKind, MonoKind, SerifKind, SerifStrongKind, KindCount };
-    // the length in ems of a line in Segoe UI, its Semibold and Bold, Consolas Bold, Constantia and its Bold
-    static constexpr const char* kMatchLine = "Feedback EFFECT LEVEL 0123456789 Reverb";
-    static constexpr double kWindowsEms[KindCount] = {19.4293, 19.8253, 20.6334, 21.4500, 19.4671, 20.4001};
+    // Two lines - small letters and capitals, capitals only (the labels) - and their lengths in ems in Segoe UI, its
+    // Semibold and Bold, Consolas Bold, Constantia and its Bold: the smaller of the two scales keeps both within them.
+    static constexpr const char* kMatchLines[2] = {"Feedback EFFECT LEVEL 0123456789 Reverb", "EFFECT LEVEL DIRECT PAN TEMPO FEEDBACK"};
+    static constexpr double kWindowsEms[2][KindCount] = {{19.4293, 19.8253, 20.6334, 21.4500, 19.4671, 20.4001},
+                                                         {20.1016, 20.6837, 21.3869, 20.9000, 21.7901, 22.5661}};
     struct Font {
         int kind;
         double size;
@@ -6842,14 +6844,19 @@ class CoreGraphicsCanvas final : public VectorCanvas {
             return matched_[kind];
         }
         mac::Api& m = mac::Api::Get();
-        const std::string ascii = kMatchLine;
-        const std::wstring line(ascii.begin(), ascii.end());
-        const Typeset set = Line(line.c_str(), line.size(), FontOf(kind, 100));
-        const double ratio = set.width > 0 ? kWindowsEms[kind] * 100 / set.width : 1.0;
-        if (set.line != nullptr) {
-            m.CFRelease(set.line);
+        double ratio = 1.0;
+        for (int which = 0; which < 2; ++which) {
+            const std::string ascii = kMatchLines[which];
+            const std::wstring line(ascii.begin(), ascii.end());
+            const Typeset set = Line(line.c_str(), line.size(), FontOf(kind, 100));
+            if (set.width > 0) {
+                ratio = std::fmin(ratio, kWindowsEms[which][kind] * 100 / set.width);
+            }
+            if (set.line != nullptr) {
+                m.CFRelease(set.line);
+            }
         }
-        matched_[kind] = ratio < 0.8 ? 0.8 : ratio > 1.0 ? 1.0 : ratio;
+        matched_[kind] = ratio < 0.8 ? 0.8 : ratio;
         return matched_[kind];
     }
     Typeset Line(const wchar_t* text, std::size_t length, mac::CTFontRef font) {
@@ -7231,9 +7238,12 @@ class CairoCanvas final : public VectorCanvas {
     enum Kind { SansKind, SemiBoldKind, BoldKind, MonoKind, SerifKind, SerifStrongKind, KindCount };
     static constexpr const char* kFamilies[KindCount] = {"Noto Sans", "Noto Sans SemiBold", "Noto Sans", "Noto Sans Mono SemiBold",
                                                          "Noto Serif", "Noto Serif SemiBold"};
-    static constexpr const char* kMatchLine = "Feedback EFFECT LEVEL 0123456789 Reverb";
-    // the line's length in ems in Segoe UI, its Semibold and Bold, Consolas Bold, Constantia and its Bold
-    static constexpr double kWindowsEms[KindCount] = {19.4293, 19.8253, 20.6334, 21.4500, 19.4671, 20.4001};
+    // Two lines: one of small letters and capitals, one of capitals only (the labels) - a font may be wider in one than
+    // in the other, and the smaller of the two scales keeps both within the room Windows' font has.
+    static constexpr const char* kMatchLines[2] = {"Feedback EFFECT LEVEL 0123456789 Reverb", "EFFECT LEVEL DIRECT PAN TEMPO FEEDBACK"};
+    // their lengths in ems in Segoe UI, its Semibold and Bold, Consolas Bold, Constantia and its Bold
+    static constexpr double kWindowsEms[2][KindCount] = {{19.4293, 19.8253, 20.6334, 21.4500, 19.4671, 20.4001},
+                                                         {20.1016, 20.6837, 21.3869, 20.9000, 21.7901, 22.5661}};
     double Matched(int kind) {
         cairo::Api& c = cairo::Api::Get();
         if (matched_[kind] > 0) {
@@ -7242,10 +7252,15 @@ class CairoCanvas final : public VectorCanvas {
         cairo::Context* context = Measurer();
         c.select_font_face(context, kFamilies[kind], cairo::SlantNormal, kind == BoldKind ? cairo::WeightBold : cairo::WeightNormal);
         c.set_font_size(context, 100);
-        cairo::TextExtents extents{};
-        c.text_extents(context, kMatchLine, &extents);
-        const double ratio = extents.x_advance > 0 ? kWindowsEms[kind] * 100 / extents.x_advance : 1.0;
-        matched_[kind] = ratio < 0.8 ? 0.8 : ratio > 1.0 ? 1.0 : ratio;
+        double ratio = 1.0;
+        for (int line = 0; line < 2; ++line) {
+            cairo::TextExtents extents{};
+            c.text_extents(context, kMatchLines[line], &extents);
+            if (extents.x_advance > 0) {
+                ratio = std::fmin(ratio, kWindowsEms[line][kind] * 100 / extents.x_advance);
+            }
+        }
+        matched_[kind] = ratio < 0.8 ? 0.8 : ratio;
         return matched_[kind];
     }
 
