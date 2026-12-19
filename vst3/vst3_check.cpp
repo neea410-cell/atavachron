@@ -55,7 +55,7 @@
 #endif
 #include <windows.h>
 #else
-// Linux: the audio, state and pattern checks; the window has its own checks (vst3_check_x11.h)
+// Linux and macOS: the audio, state and pattern checks; Linux's window has its own checks (vst3_check_x11.h)
 #include <cstdlib>
 #include <dlfcn.h>
 #include <poll.h>
@@ -66,10 +66,14 @@
 
 #include <algorithm>
 
+#if defined(__linux__)
 #include "platform_x11.h"
+#elif defined(__APPLE__)
+#include "platform_mac.h"
+#endif
 extern char** environ;
 #endif
-#include <xmmintrin.h>
+#include "float_mode.h"
 
 namespace {
 
@@ -738,7 +742,8 @@ struct Module {
         return FreeLibrary(library) != 0 && left_well;
     }
 #else
-    /// Linux: the host calls ModuleEntry with the file's handle before anything else, ModuleExit last.
+    /// Linux: the host calls ModuleEntry with the file's handle before anything else, ModuleExit last; macOS:
+    /// bundleEntry with the bundle and bundleExit. `path` is the file itself (on macOS Contents/MacOS/Atavachron).
     bool Load(const std::string& path) {
         library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (library == nullptr) {
@@ -747,8 +752,13 @@ struct Module {
         using Enter = bool (*)(void*);
         using Leave = bool (*)();
         using GetFactory = Steinberg_IPluginFactory* (*)();
+#if defined(__APPLE__)
+        const Enter enter = reinterpret_cast<Enter>(dlsym(library, "bundleEntry"));
+        exit_dll = reinterpret_cast<Leave>(dlsym(library, "bundleExit"));
+#else
         const Enter enter = reinterpret_cast<Enter>(dlsym(library, "ModuleEntry"));
         exit_dll = reinterpret_cast<Leave>(dlsym(library, "ModuleExit"));
+#endif
         const GetFactory get_factory = reinterpret_cast<GetFactory>(dlsym(library, "GetPluginFactory"));
         objects_alive = reinterpret_cast<int (*)()>(dlsym(library, "MultiTapObjectsAlive"));
         if (get_factory == nullptr || enter == nullptr || exit_dll == nullptr || !enter(library)) {
@@ -945,9 +955,8 @@ Stereo TestSound(double sample_rate, double seconds) {
 /// The processor's way with numbers too small for a float's normal form: as the plug-in sets it while it plays
 /// (`flushed`), or as a program finds it.
 struct Arithmetic {
-    unsigned int before;
-    explicit Arithmetic(bool flushed) : before(_mm_getcsr()) { _mm_setcsr(flushed ? (before | 0x8040u) : (before & ~0x8040u)); }
-    ~Arithmetic() { _mm_setcsr(before); }
+    float_mode::Scope mode;
+    explicit Arithmetic(bool flushed) : mode(flushed) {}
 };
 
 /// From `frame` on: another patch, the bypass on or off, LEVEL at another step.
@@ -7833,8 +7842,10 @@ int RunUnseen(const std::string& command_line, const std::string& output_path, i
 }
 #endif  // _WIN32: the checks that drive a Win32 window
 
-#if !defined(_WIN32)
+#if defined(__linux__)
 #include "vst3_check_x11.h"
+#elif defined(__APPLE__)
+#include "vst3_check_mac.h"
 #endif
 
 }  // namespace
@@ -7942,7 +7953,7 @@ int main(int count, char** arguments) {
         CheckSpeed(module, host);
         CheckBankMove(module, host, paths);
 #else
-        // Linux: everything that does not drive the Win32 window
+        // Linux and macOS: everything that does not drive the Win32 window
         CheckFactory(module);
         CheckGraphSpread();
         CheckInterfaces(module, host);
@@ -7956,7 +7967,11 @@ int main(int count, char** arguments) {
         CheckRates(module, host);
         CheckOddCalls(module, host);
         CheckSpeed(module, host);
+#if defined(__linux__)
         CheckLinuxWindow(module, host, paths);
+#elif defined(__APPLE__)
+        CheckMacWindow(module, host, paths);
+#endif
 #endif
         Report(host.holds == 1 && module.objects_alive != nullptr && module.objects_alive() == 0,
                "at the end nothing is left: no plug-in, no window, no hold on the host (%d objects alive)",

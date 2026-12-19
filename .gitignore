@@ -2,5 +2,6 @@
 vst3/build/
 toolchain/
 reference/vst3sdk/
+reference/vst3sdk-mac/
 vst3/package/*.pdf
 __pycache__/

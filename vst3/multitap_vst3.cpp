@@ -48,6 +48,7 @@
 #include <cwchar>
 #include <initializer_list>
 #include <new>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -89,10 +90,14 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "platform_posix.h"
+#if defined(__APPLE__)
+#include "platform_mac.h"
+#else
 #include "platform_x11.h"
+#endif
 extern char** environ;
 #endif
-#include <xmmintrin.h>
+#include "float_mode.h"
 
 namespace {
 
@@ -265,14 +270,18 @@ std::wstring Environment(const wchar_t* name) {
     const char* value = std::getenv(Utf8(name).c_str());
     return value != nullptr && std::strlen(value) < static_cast<std::size_t>(MAX_PATH) ? Wide(value) : std::wstring();
 }
-/// Where a user's settings go: $XDG_CONFIG_HOME, else ~/.config.
+/// Where a user's settings go: on macOS ~/Library/Application Support; on Linux $XDG_CONFIG_HOME, else ~/.config.
 std::wstring ConfigFolder() {
+    const std::wstring home = Environment(L"HOME");
+#if defined(__APPLE__)
+    return home.empty() ? std::wstring() : home + L"/Library/Application Support";
+#else
     const std::wstring config = Environment(L"XDG_CONFIG_HOME");
     if (!config.empty() && config[0] == L'/') {
         return config;
     }
-    const std::wstring home = Environment(L"HOME");
     return home.empty() ? std::wstring() : home + L"/.config";
+#endif
 }
 bool Exists(const std::wstring& path) {
     struct stat about = {};
@@ -286,7 +295,12 @@ std::uint64_t Stamp(const std::wstring& path) {
     if (path.empty() || stat(Utf8(path).c_str(), &about) != 0) {
         return 0;
     }
-    return static_cast<std::uint64_t>(about.st_mtim.tv_sec) * 1000000000ull + static_cast<std::uint64_t>(about.st_mtim.tv_nsec);
+#if defined(__APPLE__)
+    const struct timespec written = about.st_mtimespec;
+#else
+    const struct timespec written = about.st_mtim;
+#endif
+    return static_cast<std::uint64_t>(written.tv_sec) * 1000000000ull + static_cast<std::uint64_t>(written.tv_nsec);
 }
 
 /// A whole file, if it is shorter than `limit` bytes.
@@ -456,7 +470,7 @@ constexpr std::uint32_t kSupportCode[kSupportCodeSize] = {
     0x0B123D7Fu,
 };
 // Public releases start at 0.1.0. Keep the VST class ID and state schema independent.
-constexpr char kVersion[] = "0.5.0";
+constexpr char kVersion[] = "0.6.0";
 // Historical development numbers before the public baseline:
                                            // 0.1.0: the first, without the bypass; 0.2.0: 100 places, the board's model;
                                            // 0.3.0: the original, LEVEL; 0.4.0: the window edits, the controls;
@@ -5185,8 +5199,7 @@ class Plugin {
         // Numbers too small for a float's normal form - the last of a sound dying away in a delay - cost some
         // processors a hundred times the time of others. They are taken for zero while the pedal plays: more
         // than 750 dB below full scale, where the firmware's arithmetic and this one then differ.
-        const unsigned int arithmetic = _mm_getcsr();
-        _mm_setcsr(arithmetic | 0x8040u);           // "flush to zero" and "denormals are zero"
+        const float_mode::Scope flushed(true);      // "flush to zero" and "denormals are zero", till the block is played
 
         if (pedal_.powered()) {
             TakeMail();
@@ -5264,7 +5277,6 @@ class Plugin {
             meters_.Publish(peaks);
         }
         blocks_played_.fetch_add(1, std::memory_order_relaxed);
-        _mm_setcsr(arithmetic);
         return Steinberg_kResultOk;
     }
 
@@ -6407,6 +6419,466 @@ class Direct2DCanvas final : public VectorCanvas {
     ID2D1StrokeStyle* dash_ = nullptr;
     ID2D1StrokeStyle* dot_ = nullptr;
     IDWriteTextFormat* fonts_[FaceCount] = {};
+};
+#elif defined(__APPLE__)
+/// The canvas on macOS: CoreGraphics, drawing into a bitmap in memory that the View puts on its NSView - the same
+/// primitives, sizes and rules as Direct2D's on Windows. Coordinates are points, as the host's sizes on macOS are; the
+/// bitmap has the screen's pixels (two to a point on a Retina screen), so everything is drawn sharp. The type is the
+/// system's (San Francisco for Segoe UI), Georgia for the wordmark, Menlo for the displays, each set as much smaller as
+/// makes a line of it as long as in Windows' font; CoreText takes characters a font lacks from another by itself.
+class CoreGraphicsCanvas final : public VectorCanvas {
+  public:
+    CoreGraphicsCanvas() = default;
+    CoreGraphicsCanvas(const CoreGraphicsCanvas&) = delete;
+    CoreGraphicsCanvas& operator=(const CoreGraphicsCanvas&) = delete;
+    ~CoreGraphicsCanvas() override { Release(); }
+
+    void Release() {
+        mac::Api& m = mac::Api::Get();
+        if (frame_ != nullptr) {
+            m.CGContextRelease(frame_);
+            frame_ = nullptr;
+        }
+        if (space_ != nullptr) {
+            m.CGColorSpaceRelease(space_);
+            space_ = nullptr;
+        }
+        for (Font& font : fonts_) {
+            if (font.font != nullptr) {
+                m.CFRelease(font.font);
+            }
+        }
+        fonts_.clear();
+        width_ = height_ = 0;
+        density_ = 0;
+    }
+
+    void Compact(bool compact) override { compact_ = compact; }
+    /// The frame, `width` by `height` points at `density` pixels a point, to draw in. `clear`: a frame of its own, on
+    /// the paper; without it what the frame holds stays, and only the parts drawn change (the tiles).
+    bool Begin(int width, int height, float density, float scale, bool clear = true) {
+        mac::Api& m = mac::Api::Get();
+        if (!m.loaded || width <= 0 || height <= 0 || !(density > 0)) {
+            return false;
+        }
+        scale_ = scale;
+        if (frame_ == nullptr || width != width_ || height != height_ || density != density_) {
+            if (frame_ != nullptr) {
+                m.CGContextRelease(frame_);
+                frame_ = nullptr;
+            }
+            if (space_ == nullptr) {
+                space_ = m.CGColorSpaceCreateWithName(*m.kCGColorSpaceSRGB);
+            }
+            const std::size_t pixels_wide = static_cast<std::size_t>(std::lround(width * density));
+            const std::size_t pixels_high = static_cast<std::size_t>(std::lround(height * density));
+            frame_ = m.CGBitmapContextCreate(nullptr, pixels_wide, pixels_high, 8, 0, space_,
+                                             mac::kCGImageAlphaPremultipliedFirst | mac::kCGBitmapByteOrder32Little);
+            if (frame_ == nullptr) {
+                return false;
+            }
+            // Points, the top left at (0, 0) and y down, as on the other systems.
+            m.CGContextTranslateCTM(frame_, 0, static_cast<double>(pixels_high));
+            m.CGContextScaleCTM(frame_, density, -density);
+            m.CGContextSetTextMatrix(frame_, mac::CGAffineTransform{1, 0, 0, -1, 0, 0});    // the type upright again
+            width_ = width;
+            height_ = height;
+            density_ = density;
+            clear = true;
+        }
+        m.CGContextSaveGState(frame_);
+        origin_x_ = origin_y_ = 0;
+        if (clear) {
+            m.CGContextSetRGBFillColor(frame_, 0x0f / 255.0, 0x13 / 255.0, 0x19 / 255.0, 1.0);
+            m.CGContextFillRect(frame_, mac::CGRect{{0, 0}, {static_cast<double>(width), static_cast<double>(height)}});
+        }
+        drawing_ = true;
+        return true;
+    }
+    bool End() {
+        if (!drawing_) {
+            return false;
+        }
+        mac::Api::Get().CGContextRestoreGState(frame_);
+        drawing_ = false;
+        clips_.clear();
+        return true;
+    }
+    /// The frame as an image (copied only when the frame is drawn in again), for the view to put on the screen.
+    mac::CGImageRef Image() const { return frame_ != nullptr ? mac::Api::Get().CGBitmapContextCreateImage(frame_) : nullptr; }
+    int Width() const { return width_; }
+    int Height() const { return height_; }
+    float Density() const { return density_; }
+
+    void Origin(int x, int y) override {
+        mac::Api::Get().CGContextTranslateCTM(frame_, x - origin_x_, y - origin_y_);
+        origin_x_ = x;
+        origin_y_ = y;
+    }
+    void PushClip(const RECT& box) override {
+        mac::Api& m = mac::Api::Get();
+        m.CGContextSaveGState(frame_);
+        clips_.push_back({origin_x_, origin_y_});
+        m.CGContextClipToRect(frame_, Rect(box.left, box.top, box.right, box.bottom));
+    }
+    void PopClip() override {
+        mac::Api::Get().CGContextRestoreGState(frame_);
+        if (!clips_.empty()) {
+            origin_x_ = clips_.back().first;
+            origin_y_ = clips_.back().second;
+            clips_.pop_back();
+        }
+    }
+
+    void Block(const RECT& r, unsigned rgb, float radius) override {
+        Rounded(r.left, r.top, r.right, r.bottom, radius * scale_);
+        Fill(rgb);
+        mac::Api::Get().CGContextFillPath(frame_);
+    }
+    /// An outline inside `r`, on whole pixels however thin.
+    void Frame(const RECT& r, unsigned rgb, float weight, float radius) override {
+        mac::Api& m = mac::Api::Get();
+        const double w = weight * scale_ >= 1 ? weight * scale_ : 1, inset = w / 2;
+        Rounded(r.left + inset, r.top + inset, r.right - inset, r.bottom - inset, radius * scale_);
+        Pen(w, Solid);
+        Ink(rgb);
+        m.CGContextStrokePath(frame_);
+    }
+    /// A filled polygon through points (the small arrows of steps and drop-downs).
+    void Polygon(const POINT* points, int count, unsigned rgb) override {
+        mac::Api& m = mac::Api::Get();
+        if (count < 3) {
+            return;
+        }
+        m.CGContextBeginPath(frame_);
+        m.CGContextMoveToPoint(frame_, points[0].x + 0.5, points[0].y + 0.5);
+        for (int i = 1; i < count; ++i) {
+            m.CGContextAddLineToPoint(frame_, points[i].x + 0.5, points[i].y + 0.5);
+        }
+        m.CGContextClosePath(frame_);
+        Fill(rgb);
+        m.CGContextFillPath(frame_);
+    }
+    /// A line `width` points wide (as a GDI pen), solid, dashed or dotted; on pixel centres when thin.
+    void Line(double x, double y, double x1, double y1, unsigned rgb, float width, LineStyle style) override {
+        mac::Api& m = mac::Api::Get();
+        const double w = width >= 1 ? width : 1, offset = static_cast<int>(w + 0.5) % 2 ? 0.5 : 0.0;
+        m.CGContextBeginPath(frame_);
+        m.CGContextMoveToPoint(frame_, x + offset, y + offset);
+        m.CGContextAddLineToPoint(frame_, x1 + offset, y1 + offset);
+        Pen(w, style);
+        Ink(rgb);
+        m.CGContextStrokePath(frame_);
+        Pen(1, Solid);
+    }
+    /// A circle of `radius` points: filled with `fill` unless it is kNoFill, outlined `width` points wide.
+    void Circle(double x, double y, float radius, unsigned fill, unsigned outline, float width) override {
+        mac::Api& m = mac::Api::Get();
+        if (fill != kNoFill) {
+            m.CGContextBeginPath(frame_);
+            m.CGContextAddArc(frame_, x + 0.5, y + 0.5, radius, 0, 2 * kPi, 0);
+            Fill(fill);
+            m.CGContextFillPath(frame_);
+        }
+        m.CGContextBeginPath(frame_);
+        m.CGContextAddArc(frame_, x + 0.5, y + 0.5, radius, 0, 2 * kPi, 0);
+        Pen(width >= 1 ? width : 1, Solid);
+        Ink(outline);
+        m.CGContextStrokePath(frame_);
+    }
+    /// The width of `text` set in `face`, in points.
+    int Measure(const wchar_t* text, Face face) override {
+        if (!mac::Api::Get().loaded) {
+            return 0;
+        }
+        const Typeset line = Set(text, std::wcslen(text), face);
+        return static_cast<int>(std::ceil(line.width));
+    }
+    void Stroke(double x, double y, double x1, double y1, unsigned rgb, float weight) override {
+        mac::Api& m = mac::Api::Get();
+        m.CGContextBeginPath(frame_);
+        m.CGContextMoveToPoint(frame_, x, y);
+        m.CGContextAddLineToPoint(frame_, x1, y1);
+        Pen(weight * scale_, Solid);
+        Ink(rgb);
+        m.CGContextStrokePath(frame_);
+    }
+    void Disc(double x, double y, float radius, unsigned rgb, float thickness) override {
+        mac::Api& m = mac::Api::Get();
+        m.CGContextBeginPath(frame_);
+        m.CGContextAddArc(frame_, x, y, radius * scale_, 0, 2 * kPi, 0);
+        if (thickness > 0) {
+            Pen(thickness * scale_, Solid);
+            Ink(rgb);
+            m.CGContextStrokePath(frame_);
+        } else {
+            Fill(rgb);
+            m.CGContextFillPath(frame_);
+        }
+    }
+    /// As Direct2D's: centred up and down; a UI face's text too long for the box ends in ... unless `ellipsis` is
+    /// false - then it is set whole; the other faces are cut at the box. The wordmark is set smaller instead.
+    void Label(const RECT& box, const wchar_t* text, Face face, unsigned rgb, Align align, bool ellipsis) override {
+        mac::Api& m = mac::Api::Get();
+        std::wstring line(text);
+        const double room = box.right - box.left;
+        Typeset set = Set(line.c_str(), line.size(), face);
+        const bool interface_face = face >= UiRow, wordmark = face == Brand || face == Logo || face == UiWordmark;
+        const bool whole = interface_face && !ellipsis;
+        if (wordmark && set.width > room && room > 0) {
+            fit_ = room / set.width;
+            Drop(set);
+            set = Set(line.c_str(), line.size(), face);
+        } else if (interface_face && ellipsis && set.width > room) {
+            std::wstring shorter(text);
+            Drop(set);
+            for (;;) {
+                const std::wstring tried = shorter + L"\u2026";
+                set = Set(tried.c_str(), tried.size(), face);
+                if (shorter.empty() || set.width <= room) {
+                    break;
+                }
+                Drop(set);
+                shorter.pop_back();
+            }
+        }
+        const double x = align == Left ? box.left : align == Right ? box.right - set.width : box.left + (room - set.width) / 2;
+        const double y = box.top + (box.bottom - box.top - (set.ascent + set.descent)) / 2 + set.ascent;
+        if (!whole) {
+            PushClip(box);
+        }
+        Fill(rgb);                                  // the type takes the context's fill colour
+        m.CGContextSetTextPosition(frame_, x, y);
+        if (set.line != nullptr) {
+            m.CTLineDraw(set.line, frame_);
+        }
+        if (!whole) {
+            PopClip();
+        }
+        Drop(set);
+        fit_ = 1.0;
+    }
+    // Soft elliptical light on the map, fading out before its edge.
+    void Bloom(float x, float y, float rx, float ry, unsigned colour, float opacity) override {
+        mac::Api& m = mac::Api::Get();
+        if (rx < 0.5f || ry < 0.5f) {
+            return;
+        }
+        const double components[8] = {Red(colour), Green(colour), Blue(colour), opacity, Red(colour), Green(colour), Blue(colour), 0};
+        const double stops[2] = {0, 1};
+        mac::CGGradientRef glow = m.CGGradientCreateWithColorComponents(space_, components, stops, 2);
+        m.CGContextSaveGState(frame_);
+        m.CGContextTranslateCTM(frame_, x, y);
+        m.CGContextScaleCTM(frame_, rx, ry);
+        m.CGContextDrawRadialGradient(frame_, glow, mac::CGPoint{0, 0}, 0, mac::CGPoint{0, 0}, 1, 0);
+        m.CGContextRestoreGState(frame_);
+        m.CGGradientRelease(glow);
+    }
+    // Metal and bakelite highlights.
+    void Shade(const RECT& r, unsigned top, unsigned bottom, float radius) override {
+        mac::Api& m = mac::Api::Get();
+        const double components[8] = {Red(top), Green(top), Blue(top), 1, Red(bottom), Green(bottom), Blue(bottom), 1};
+        const double stops[2] = {0, 1};
+        mac::CGGradientRef gradient = m.CGGradientCreateWithColorComponents(space_, components, stops, 2);
+        m.CGContextSaveGState(frame_);
+        Rounded(r.left, r.top, r.right, r.bottom, radius * scale_);
+        m.CGContextClip(frame_);
+        m.CGContextDrawLinearGradient(frame_, gradient, mac::CGPoint{0, static_cast<double>(r.top)},
+                                      mac::CGPoint{0, static_cast<double>(r.bottom)}, 0);
+        m.CGContextRestoreGState(frame_);
+        m.CGGradientRelease(gradient);
+    }
+    bool Curve(double x, double y, double x1, double y1, double x2, double y2, double x3, double y3, unsigned rgb, float weight,
+               LineStyle style) override {
+        mac::Api& m = mac::Api::Get();
+        m.CGContextBeginPath(frame_);
+        m.CGContextMoveToPoint(frame_, x, y);
+        m.CGContextAddCurveToPoint(frame_, x1, y1, x2, y2, x3, y3);
+        Pen(weight * scale_, style);
+        Ink(rgb);
+        m.CGContextStrokePath(frame_);
+        Pen(1, Solid);
+        return true;
+    }
+
+  private:
+    static constexpr double kPi = 3.14159265358979323846;
+    static double Red(unsigned rgb) { return ((rgb >> 16) & 0xff) / 255.0; }
+    static double Green(unsigned rgb) { return ((rgb >> 8) & 0xff) / 255.0; }
+    static double Blue(unsigned rgb) { return (rgb & 0xff) / 255.0; }
+    static mac::CGRect Rect(double left, double top, double right, double bottom) { return {{left, top}, {right - left, bottom - top}}; }
+    void Ink(unsigned rgb) { mac::Api::Get().CGContextSetRGBStrokeColor(frame_, Red(rgb), Green(rgb), Blue(rgb), opacity_); }
+    void Fill(unsigned rgb) { mac::Api::Get().CGContextSetRGBFillColor(frame_, Red(rgb), Green(rgb), Blue(rgb), opacity_); }
+    /// The line's width and its dashes: Direct2D's dash of 2 and gap of 2, its dot of 1 and gap of 2, in widths.
+    void Pen(double width, LineStyle style) {
+        mac::Api& m = mac::Api::Get();
+        m.CGContextSetLineWidth(frame_, width);
+        m.CGContextSetLineCap(frame_, mac::kCGLineCapButt);
+        m.CGContextSetLineJoin(frame_, mac::kCGLineJoinMiter);
+        const double dash[2] = {2 * width, 2 * width}, dot[2] = {width, 2 * width};
+        m.CGContextSetLineDash(frame_, 0, style == Dashed ? dash : style == Dotted ? dot : nullptr, style == Solid ? 0 : 2);
+    }
+    /// A rectangle with corners of `radius` as the path (no corners at 0).
+    void Rounded(double left, double top, double right, double bottom, double radius) {
+        mac::Api& m = mac::Api::Get();
+        m.CGContextBeginPath(frame_);
+        const double most = std::fmin(right - left, bottom - top) / 2;
+        const double r = radius < most ? radius : most;
+        if (r <= 0) {
+            m.CGContextAddRect(frame_, Rect(left, top, right, bottom));
+            return;
+        }
+        m.CGContextMoveToPoint(frame_, right - r, top);
+        m.CGContextAddArc(frame_, right - r, top + r, r, -kPi / 2, 0, 0);
+        m.CGContextAddArc(frame_, right - r, bottom - r, r, 0, kPi / 2, 0);
+        m.CGContextAddArc(frame_, left + r, bottom - r, r, kPi / 2, kPi, 0);
+        m.CGContextAddArc(frame_, left + r, top + r, r, kPi, 3 * kPi / 2, 0);
+        m.CGContextClosePath(frame_);
+    }
+
+    // ---- type ---------------------------------------------------------------------------------------------------
+    enum Kind { SansKind, SemiBoldKind, BoldKind, MonoKind, SerifKind, SerifStrongKind, KindCount };
+    // the length in ems of a line in Segoe UI, its Semibold and Bold, Consolas Bold, Constantia and its Bold
+    static constexpr const char* kMatchLine = "Feedback EFFECT LEVEL 0123456789 Reverb";
+    static constexpr double kWindowsEms[KindCount] = {19.4293, 19.8253, 20.6334, 21.4500, 19.4671, 20.4001};
+    struct Font {
+        int kind;
+        double size;
+        mac::CTFontRef font;
+    };
+    struct Typeset {
+        mac::CTLineRef line = nullptr;
+        double width = 0, ascent = 0, descent = 0;
+    };
+    static Kind KindOf(Face face) {
+        const bool wordmark = face == Brand || face == Logo || face == UiWordmark;
+        const bool plain = face == UiRow || face == UiCell || face == UiSmall;
+        const bool normal = face == Regular || plain || (wordmark && face != UiWordmark);
+        return wordmark ? (normal ? SerifKind : SerifStrongKind) : face == Lcd || face == Digits ? MonoKind
+               : face == UiNode ? BoldKind : normal ? SansKind : SemiBoldKind;
+    }
+    /// The font of a kind at a size, made once.
+    mac::CTFontRef FontOf(int kind, double size) {
+        mac::Api& m = mac::Api::Get();
+        for (const Font& known : fonts_) {
+            if (known.kind == kind && known.size == size) {
+                return known.font;
+            }
+        }
+        mac::CTFontRef font = nullptr;
+        switch (kind) {
+            case SansKind: font = m.CTFontCreateUIFontForLanguage(mac::kCTFontUIFontSystem, size, nullptr); break;
+            case BoldKind: font = m.CTFontCreateUIFontForLanguage(mac::kCTFontUIFontEmphasizedSystem, size, nullptr); break;
+            case SemiBoldKind: {
+                // the system's type at semibold weight (0.3, as NSFontWeightSemibold)
+                mac::CTFontRef plain = m.CTFontCreateUIFontForLanguage(mac::kCTFontUIFontSystem, size, nullptr);
+                if (plain != nullptr) {
+                    const double weight = 0.3;
+                    mac::CFNumberRef number = m.CFNumberCreate(nullptr, mac::kCFNumberDoubleType, &weight);
+                    const void* trait_keys[1] = {*m.kCTFontWeightTrait};
+                    const void* trait_values[1] = {number};
+                    mac::CFDictionaryRef traits = m.CFDictionaryCreate(nullptr, trait_keys, trait_values, 1, m.kCFTypeDictionaryKeyCallBacks,
+                                                                       m.kCFTypeDictionaryValueCallBacks);
+                    const void* keys[1] = {*m.kCTFontTraitsAttribute};
+                    const void* values[1] = {traits};
+                    mac::CFDictionaryRef attributes = m.CFDictionaryCreate(nullptr, keys, values, 1, m.kCFTypeDictionaryKeyCallBacks,
+                                                                           m.kCFTypeDictionaryValueCallBacks);
+                    mac::CTFontDescriptorRef from = m.CTFontCopyFontDescriptor(plain);
+                    mac::CTFontDescriptorRef heavier = from != nullptr ? m.CTFontDescriptorCreateCopyWithAttributes(from, attributes) : nullptr;
+                    font = heavier != nullptr ? m.CTFontCreateWithFontDescriptor(heavier, size, nullptr) : nullptr;
+                    for (mac::CFTypeRef made : {static_cast<mac::CFTypeRef>(number), static_cast<mac::CFTypeRef>(traits),
+                                                static_cast<mac::CFTypeRef>(attributes), static_cast<mac::CFTypeRef>(from),
+                                                static_cast<mac::CFTypeRef>(heavier)}) {
+                        if (made != nullptr) {
+                            m.CFRelease(made);
+                        }
+                    }
+                    if (font == nullptr) {
+                        font = plain;
+                    } else {
+                        m.CFRelease(plain);
+                    }
+                }
+                break;
+            }
+            default: {
+                const mac::String name(kind == MonoKind ? "Menlo-Bold" : kind == SerifKind ? "Georgia" : "Georgia-Bold");
+                font = m.CTFontCreateWithName(name.get(), size, nullptr);
+                break;
+            }
+        }
+        fonts_.push_back({kind, size, font});
+        return font;
+    }
+    /// How much smaller than its size a kind is set, so that its lines are as long as in Windows' font: measured once.
+    double Matched(int kind) {
+        if (matched_[kind] > 0) {
+            return matched_[kind];
+        }
+        mac::Api& m = mac::Api::Get();
+        const std::string ascii = kMatchLine;
+        const std::wstring line(ascii.begin(), ascii.end());
+        const Typeset set = Line(line.c_str(), line.size(), FontOf(kind, 100));
+        const double ratio = set.width > 0 ? kWindowsEms[kind] * 100 / set.width : 1.0;
+        if (set.line != nullptr) {
+            m.CFRelease(set.line);
+        }
+        matched_[kind] = ratio < 0.8 ? 0.8 : ratio > 1.0 ? 1.0 : ratio;
+        return matched_[kind];
+    }
+    Typeset Line(const wchar_t* text, std::size_t length, mac::CTFontRef font) {
+        mac::Api& m = mac::Api::Get();
+        Typeset set;
+        if (font == nullptr) {
+            return set;
+        }
+        const mac::String string(text, length);
+        const void* keys[2] = {*m.kCTFontAttributeName, *m.kCTForegroundColorFromContextAttributeName};
+        const void* values[2] = {font, *m.kCFBooleanTrue};
+        mac::CFDictionaryRef attributes = m.CFDictionaryCreate(nullptr, keys, values, 2, m.kCFTypeDictionaryKeyCallBacks,
+                                                               m.kCFTypeDictionaryValueCallBacks);
+        mac::CFAttributedStringRef attributed = m.CFAttributedStringCreate(nullptr, string.get(), attributes);
+        set.line = attributed != nullptr ? m.CTLineCreateWithAttributedString(attributed) : nullptr;
+        if (set.line != nullptr) {
+            double leading = 0;
+            set.width = m.CTLineGetTypographicBounds(set.line, &set.ascent, &set.descent, &leading);
+            set.ascent = m.CTFontGetAscent(font);           // the font's, not the line's: the same for every text
+            set.descent = m.CTFontGetDescent(font);
+        }
+        if (attributed != nullptr) {
+            m.CFRelease(attributed);
+        }
+        if (attributes != nullptr) {
+            m.CFRelease(attributes);
+        }
+        return set;
+    }
+    /// `text` set in the face's font at Direct2D's size for it.
+    Typeset Set(const wchar_t* text, std::size_t length, Face face) {
+        const float sizes[FaceCount] = {12, 14, 14, 16, 20, 26, 20, 34, 26, 22, 43, 10,
+                                        compact_ ? 13.0f : 15.0f, compact_ ? 13.0f : 16.0f, compact_ ? 12.0f : 14.0f,
+                                        compact_ ? 11.0f : 13.0f, compact_ ? 11.0f : 14.0f, 22, 40};
+        const int kind = KindOf(face);
+        const double size = std::round(sizes[face] * scale_ * fit_ * Matched(kind) * 4) / 4;      // quarter points: few fonts made
+        return Line(text, length, FontOf(kind, size));
+    }
+    static void Drop(Typeset& set) {
+        if (set.line != nullptr) {
+            mac::Api::Get().CFRelease(set.line);
+            set.line = nullptr;
+        }
+    }
+
+    mac::CGContextRef frame_ = nullptr;
+    mac::CGColorSpaceRef space_ = nullptr;
+    int width_ = 0, height_ = 0;                    // points
+    float density_ = 0;                             // pixels a point
+    bool drawing_ = false;
+    int origin_x_ = 0, origin_y_ = 0;
+    std::vector<std::pair<int, int>> clips_;        // the origin at each PushClip, as the state it saves
+    std::vector<Font> fonts_;
+    double fit_ = 1.0;                              // the wordmark set smaller to fit its box
+    double matched_[KindCount] = {};
 };
 #else
 /// The canvas on Linux: Cairo, drawing into an image in memory that the View puts on its X window - the same
@@ -13124,6 +13596,8 @@ class TapView final : public EditorSurface {
         VText(L"Eight-line modulation delay", at(30, 92, 520, 112), FaintInkColour(), V::UiCell);
 #if defined(_WIN32)
         std::swprintf(line, 96, L"Version %ls   \u00b7   VST3   \u00b7   Windows 64-bit", version);
+#elif defined(__APPLE__)
+        std::swprintf(line, 96, L"Version %ls   \u00b7   VST3 / AU   \u00b7   macOS (alpha)", version);
 #else
         std::swprintf(line, 96, L"Version %ls   \u00b7   VST3   \u00b7   Linux x86-64 (alpha)", version);
 #endif
@@ -14644,6 +15118,8 @@ class View final : private EditorHost {
         plugin_.Keep();
 #if defined(_WIN32)
         base_scale_ = ScaleOf(nullptr);
+#elif defined(__APPLE__)
+        base_scale_ = 1.0f;                         // points: the screen's pixels are the canvas's density, not the layout's
 #else
         timer_ = Face{&kTimerTable, this};
         events_ = Face{&kEventTable, this};
@@ -14700,6 +15176,8 @@ class View final : private EditorHost {
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE IsPlatformTypeSupported(void*, Steinberg_FIDString type) {
 #if defined(_WIN32)
         const char* ours = Steinberg_kPlatformTypeHWND;
+#elif defined(__APPLE__)
+        const char* ours = Steinberg_kPlatformTypeNSView;
 #else
         const char* ours = Steinberg_kPlatformTypeX11EmbedWindowID;
 #endif
@@ -14712,6 +15190,8 @@ class View final : private EditorHost {
         }
 #if defined(_WIN32)
         return view.Open(static_cast<HWND>(parent)) ? Steinberg_kResultOk : Steinberg_kResultFalse;
+#elif defined(__APPLE__)
+        return view.Open(static_cast<mac::id>(parent)) ? Steinberg_kResultOk : Steinberg_kResultFalse;
 #else
         return view.Open(static_cast<x11::Window>(reinterpret_cast<std::uintptr_t>(parent))) ? Steinberg_kResultOk : Steinberg_kResultFalse;
 #endif
@@ -14796,6 +15276,10 @@ class View final : private EditorHost {
     // ---- IPlugViewContentScaleSupport -----------------------------------------------------------------------------------
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE SetContentScaleFactor(void* face, Steinberg_IPlugViewContentScaleSupport_ScaleFactor factor) {
         View& view = Of<View>(face);
+#if defined(__APPLE__)
+        (void)view;
+        return Steinberg_kResultFalse;              // macOS sizes are points; AppKit gives the screen's pixels by itself
+#endif
         if (!(factor >= 0.25f && factor <= 8.0f)) {
             return Steinberg_kResultFalse;
         }
@@ -14884,6 +15368,158 @@ class View final : private EditorHost {
             ClassName(name);
             UnregisterClassW(name, module_handle);  // Windows does not do that by itself when the file is unloaded
         }
+    }
+#elif defined(__APPLE__)
+    /// A subview of the host's NSView: an NSView of a class made here at run time (Objective-C's runtime, no SDK),
+    /// drawn from the canvas's bitmap; the 40 ms tick is a timer of the main run loop.
+    bool Open(mac::id parent) {
+        mac::Api& m = mac::Api::Get();
+        mac::Class kind = m.loaded ? ViewClass() : nullptr;
+        if (kind == nullptr) {
+            return false;
+        }
+        KeepLoaded();
+        surface_ = Surface(plugin_.mode());
+        zoom_ = plugin_.view_zoom(plugin_.mode());
+        scale_ = base_scale_ * zoom_;
+        open_ = true;
+        plugin_.EditorOpened();
+        plugin_.meters().Attach();
+        state_.Attached();
+        surface_->Prepare();
+        plugin_.Look(state_.seen);
+        Steinberg_ViewRect size = Size();
+        width_ = size.right;
+        height_ = size.bottom;
+        mac::id made = m.Send<mac::id>(static_cast<mac::id>(kind), "alloc");
+        window_ = m.Send<mac::id, mac::CGRect>(made, "initWithFrame:", mac::CGRect{{0, 0}, {double(width_), double(height_)}});
+        if (window_ == nullptr) {
+            Close();
+            return false;
+        }
+        m.object_setIvar(window_, m.class_getInstanceVariable(kind, kOwnerIvar), static_cast<mac::id>(this));
+        // The pointer's moves and its leaving, wherever the view is shown.
+        mac::id area = m.Send<mac::id>(static_cast<mac::id>(m.objc_getClass("NSTrackingArea")), "alloc");
+        area = m.Send<mac::id, mac::CGRect, unsigned long, mac::id, mac::id>(
+            area, "initWithRect:options:owner:userInfo:", mac::CGRect{{0, 0}, {0, 0}},
+            mac::kTrackingMouseEnteredAndExited | mac::kTrackingMouseMoved | mac::kTrackingActiveAlways | mac::kTrackingInVisibleRect,
+            window_, nullptr);
+        if (area != nullptr) {
+            m.Send<void, mac::id>(window_, "addTrackingArea:", area);
+            m.Send<void>(area, "release");          // the view keeps it
+        }
+        m.Send<void, mac::id>(parent, "addSubview:", window_);
+        density_ = Density();
+        mac::CFRunLoopTimerContext context = {0, this, nullptr, nullptr, nullptr};
+        timer_ = m.CFRunLoopTimerCreate(nullptr, m.CFAbsoluteTimeGetCurrent() + kTimerMs / 1000.0, kTimerMs / 1000.0, 0, 0, &View::OnTick,
+                                        &context);
+        if (timer_ != nullptr) {
+            m.CFRunLoopAddTimer(m.CFRunLoopGetMain(), timer_, *m.kCFRunLoopCommonModes);
+        }
+        surface_->Tick();
+        RepaintAll();
+        if (frame_ != nullptr && told_width_ != 0 && (size.right != told_width_ || size.bottom != told_height_)) {
+            told_width_ = size.right;
+            told_height_ = size.bottom;
+            frame_->lpVtbl->resizeView(frame_, AsPlugView(), &size);
+        }
+        return true;
+    }
+
+    void Close() {
+        mac::Api& m = mac::Api::Get();
+        if (timer_ != nullptr) {
+            m.CFRunLoopTimerInvalidate(timer_);
+            m.CFRelease(timer_);
+            timer_ = nullptr;
+        }
+        if (window_ != nullptr) {
+            m.object_setIvar(window_, m.class_getInstanceVariable(ViewClass(), kOwnerIvar), nullptr);   // no calls back any more
+            m.Send<void>(window_, "removeFromSuperview");
+            m.Send<void>(window_, "release");
+            window_ = nullptr;
+        }
+        cursor_shown_ = -1;
+        dirty_count_ = 0;
+        if (!open_) {
+            return;
+        }
+        open_ = false;
+        plugin_.EditorClosed();
+        plugin_.meters().Detach();
+        surface_->Finish();
+        canvas_.Release();
+    }
+
+    /// The screen's pixels a point where the view is shown (2 on a Retina screen), else on the main screen.
+    float Density() const {
+        mac::Api& m = mac::Api::Get();
+        mac::id window = window_ != nullptr ? m.Send<mac::id>(window_, "window") : nullptr;
+        mac::id screen = window == nullptr ? m.SendClass<mac::id>("NSScreen", "mainScreen") : nullptr;
+        const double density = window != nullptr ? m.Send<double>(window, "backingScaleFactor")
+                             : screen != nullptr ? m.Send<double>(screen, "backingScaleFactor") : 1.0;
+        return density >= 1.0 && density <= 8.0 ? static_cast<float>(density) : 1.0f;
+    }
+
+    /// The file stays loaded while the process lives: the view's class, made at run time, points into it, and a host
+    /// may let the file go and load it again.
+    static void KeepLoaded() {
+        static bool kept = false;
+        Dl_info info = {};
+        if (!kept && dladdr(reinterpret_cast<void*>(&View::KeepLoaded), &info) != 0 && info.dli_fname != nullptr) {
+            kept = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_NODELETE) != nullptr;
+        }
+    }
+
+    /// The NSView subclass, made once a process: a name of its own for every copy of the file (the VST3 and the AU can
+    /// be loaded side by side), the methods AppKit calls, and one variable - the View it belongs to.
+    static mac::Class ViewClass() {
+        static mac::Class made = nullptr;
+        if (made != nullptr) {
+            return made;
+        }
+        mac::Api& m = mac::Api::Get();
+        char name[64];
+        std::snprintf(name, sizeof(name), "AtavachronView_%p", reinterpret_cast<void*>(&View::ViewClass));
+        mac::Class kind = m.objc_getClass(name);
+        const bool fresh = kind == nullptr;
+        if (fresh) {
+            kind = m.objc_allocateClassPair(m.objc_getClass("NSView"), name, 0);
+            if (kind == nullptr) {
+                return nullptr;
+            }
+            m.class_addIvar(kind, kOwnerIvar, sizeof(void*), 3, "^v");
+        }
+#if defined(__aarch64__)
+        const char* yes = "B@:";
+        const char* yes_for = "B@:@";
+#else
+        const char* yes = "c@:";
+        const char* yes_for = "c@:@";
+#endif
+        const auto put = [&](const char* selector, auto function, const char* types) {
+            m.class_replaceMethod(kind, m.sel_registerName(selector), reinterpret_cast<mac::IMP>(function), types);
+        };
+        put("isFlipped", &View::Yes, yes);
+        put("isOpaque", &View::Yes, yes);
+        put("acceptsFirstResponder", &View::Yes, yes);
+        put("acceptsFirstMouse:", &View::YesFor, yes_for);
+        put("drawRect:", &View::DrawRect, "v@:{CGRect={CGPoint=dd}{CGSize=dd}}");
+        put("mouseDown:", &View::MouseDown, "v@:@");
+        put("mouseUp:", &View::MouseUp, "v@:@");
+        put("mouseDragged:", &View::MouseMoved, "v@:@");
+        put("mouseMoved:", &View::MouseMoved, "v@:@");
+        put("mouseExited:", &View::MouseExited, "v@:@");
+        put("rightMouseDown:", &View::RightMouseDown, "v@:@");
+        put("scrollWheel:", &View::ScrollWheel, "v@:@");
+        put("keyDown:", &View::KeyDownEvent, "v@:@");
+        put("resignFirstResponder", &View::ResignFirstResponder, yes);
+        put("viewDidChangeBackingProperties", &View::BackingChanged, "v@:");
+        if (fresh) {
+            m.objc_registerClassPair(kind);
+        }
+        made = kind;
+        return made;
     }
 #else
     /// A child of the host's window on a connection of its own to the X server; its events and the 40 ms tick come
@@ -15409,6 +16045,382 @@ class View final : private EditorHost {
         }
         FreeLibrary(shell);
     }
+#elif defined(__APPLE__)
+    // ---- AppKit: the view's size, its events, its frame ---------------------------------------------------------------
+    void ResizeWindow(int width, int height) {
+        if (window_ != nullptr && width > 0 && height > 0 && (width != width_ || height != height_)) {
+            width_ = width;
+            height_ = height;
+            mac::Api::Get().Send<void, mac::CGSize>(window_, "setFrameSize:", mac::CGSize{double(width), double(height)});
+            RepaintAll();
+        }
+    }
+    void RepaintAll() { Invalidate(nullptr); }
+    bool Dragging() const { return window_ != nullptr && captured_; }
+
+    /// The View an NSView of ours belongs to (none once it is closing).
+    static View* Owner(mac::id self) {
+        mac::Api& m = mac::Api::Get();
+        return static_cast<View*>(m.object_getIvar(self, m.class_getInstanceVariable(ViewClass(), kOwnerIvar)));
+    }
+    static mac::ObjBool Yes(mac::id, mac::SEL) { return 1; }
+    static mac::ObjBool YesFor(mac::id, mac::SEL, mac::id) { return 1; }     // the first click in a window that was behind counts
+
+    static void OnTick(mac::CFRunLoopTimerRef, void* info) {
+        View& view = *static_cast<View*>(info);
+        if (view.window_ == nullptr) {
+            return;
+        }
+        view.surface_->Tick();
+        view.AskDisplay();
+    }
+    /// The parts to be drawn again are put on the screen by AppKit at the end of this turn of the run loop.
+    void AskDisplay() {
+        if (window_ == nullptr || drawing_ || dirty_count_ == 0 || display_asked_) {
+            return;
+        }
+        mac::Api& m = mac::Api::Get();
+        if (dirty_all_) {
+            m.Send<void, mac::ObjBool>(window_, "setNeedsDisplay:", 1);
+        } else {
+            for (int d = 0; d < dirty_count_; ++d) {
+                const RECT& part = dirty_[d];
+                m.Send<void, mac::CGRect>(window_, "setNeedsDisplayInRect:",
+                                          mac::CGRect{{double(part.left), double(part.top)},
+                                                      {double(part.right - part.left), double(part.bottom - part.top)}});
+            }
+        }
+        display_asked_ = true;
+    }
+
+    static void DrawRect(mac::id self, mac::SEL, mac::CGRect) {
+        if (View* view = Owner(self)) {
+            view->Present();
+        }
+    }
+    /// drawRect: what is to be drawn again into the canvas's bitmap - the tiles alone when nothing else moved, else the
+    /// whole frame -, then the bitmap into the view.
+    void Present() {
+        mac::Api& m = mac::Api::Get();
+        drawing_ = true;
+        display_asked_ = false;
+        Render();
+        drawing_ = false;
+        mac::CGImageRef image = canvas_.Image();
+        mac::id graphics = m.SendClass<mac::id>("NSGraphicsContext", "currentContext");
+        mac::CGContextRef target = graphics != nullptr ? m.Send<mac::CGContextRef>(graphics, "CGContext") : nullptr;
+        if (image != nullptr && target != nullptr) {
+            // The view is flipped (y down) and an image is drawn y up: turned over once more for it.
+            m.CGContextSaveGState(target);
+            m.CGContextTranslateCTM(target, 0, height_);
+            m.CGContextScaleCTM(target, 1, -1);
+            m.CGContextSetInterpolationQuality(target, mac::kCGInterpolationNone);
+            m.CGContextDrawImage(target, mac::CGRect{{0, 0}, {double(canvas_.Width()), double(canvas_.Height())}}, image);
+            m.CGContextRestoreGState(target);
+        }
+        if (image != nullptr) {
+            m.CGImageRelease(image);
+        }
+        AskDisplay();                               // what was asked for while drawing
+    }
+    void Render() {
+        CoreGraphicsCanvas& g = canvas_;
+        const bool same = g.Width() == width_ && g.Height() == height_ && g.Density() == density_;
+        if (dirty_count_ == 0 && same) {
+            return;
+        }
+        RECT tiles[3];
+        const int count = surface_->Tiles(tiles, 3);
+        bool local = same && count > 0 && !dirty_all_;
+        for (int d = 0; local && d < dirty_count_; ++d) {
+            bool within = false;
+            for (int t = 0; t < count && !within; ++t) {
+                within = dirty_[d].left >= tiles[t].left && dirty_[d].top >= tiles[t].top && dirty_[d].right <= tiles[t].right
+                         && dirty_[d].bottom <= tiles[t].bottom;
+            }
+            local = within;
+        }
+        dirty_count_ = 0;
+        dirty_all_ = false;
+        if (local && g.Begin(width_, height_, density_, scale_, false)) {
+            for (int t = 0; t < count; ++t) {
+                g.PushClip(tiles[t]);
+                surface_->RenderTile(tiles[t]);
+                g.PopClip();
+            }
+            if (g.End()) {
+                return;
+            }
+        }
+        const RECT client = {0, 0, width_, height_};
+        bool drawn = g.Begin(width_, height_, density_, scale_);
+        if (drawn) {
+            surface_->Render(client);
+            drawn = g.End();
+        }
+        if (!drawn) {
+            surface_->LostFrame();                  // the whole frame again at the next tick
+        }
+    }
+
+    /// Where an event happened, in the view's points (y down).
+    POINT Where(mac::id event) const {
+        mac::Api& m = mac::Api::Get();
+        const mac::CGPoint in_window = m.Send<mac::CGPoint>(event, "locationInWindow");
+        const mac::CGPoint here = m.Send<mac::CGPoint, mac::CGPoint, mac::id>(window_, "convertPoint:fromView:", in_window, nullptr);
+        return POINT{static_cast<LONG>(std::floor(here.x)), static_cast<LONG>(std::floor(here.y))};
+    }
+    /// The keys held: Command is what Ctrl is on the other systems (Cmd+Z, Cmd+click), Option is Alt.
+    static HeldKeys HeldOf(unsigned long flags) {
+        HeldKeys held;
+        held.shift = (flags & mac::kEventModifierShift) != 0;
+        held.control = (flags & mac::kEventModifierCommand) != 0;
+        held.alt = (flags & mac::kEventModifierOption) != 0;
+        return held;
+    }
+    static void MouseDown(mac::id self, mac::SEL, mac::id event) {
+        View* view = Owner(self);
+        if (view == nullptr) {
+            return;
+        }
+        mac::Api& m = mac::Api::Get();
+        const POINT at = view->Where(event);
+        const unsigned long flags = m.Send<unsigned long>(event, "modifierFlags");
+        if ((flags & mac::kEventModifierControl) != 0) {          // Ctrl and a click: the right button, as on every Mac
+            view->surface_->PointerRight(at.x, at.y);
+            view->AskDisplay();
+            return;
+        }
+        const long clicks = m.Send<long>(event, "clickCount");
+        const HeldKeys held = HeldOf(flags);
+        view->pressed_ = true;
+        view->surface_->PointerDown(at.x, at.y, clicks >= 2 && clicks % 2 == 0, held.shift, held.control);
+        view->AskDisplay();
+    }
+    static void MouseUp(mac::id self, mac::SEL, mac::id event) {
+        View* view = Owner(self);
+        if (view == nullptr || !view->pressed_) {
+            return;
+        }
+        const POINT at = view->Where(event);
+        view->pressed_ = false;
+        view->surface_->PointerUp(at.x, at.y);
+        view->captured_ = false;
+        view->AskDisplay();
+    }
+    static void MouseMoved(mac::id self, mac::SEL, mac::id event) {
+        View* view = Owner(self);
+        if (view == nullptr) {
+            return;
+        }
+        const POINT at = view->Where(event);
+        const unsigned long flags = mac::Api::Get().Send<unsigned long>(event, "modifierFlags");
+        view->surface_->PointerMoved(at.x, at.y, (flags & mac::kEventModifierShift) != 0);
+        view->ShowCursor(view->surface_->CursorAt(at.x, at.y));
+        view->AskDisplay();
+    }
+    static void MouseExited(mac::id self, mac::SEL, mac::id) {
+        View* view = Owner(self);
+        if (view != nullptr && !view->pressed_) {
+            view->surface_->PointerLeft();
+            view->ShowCursor(Cursor::Default);
+            view->AskDisplay();
+        }
+    }
+    static void RightMouseDown(mac::id self, mac::SEL, mac::id event) {
+        View* view = Owner(self);
+        if (view != nullptr) {
+            const POINT at = view->Where(event);
+            view->surface_->PointerRight(at.x, at.y);
+            view->AskDisplay();
+        }
+    }
+    /// The wheel and the trackpad: away from the user is up, whatever "natural scrolling" says; a trackpad's points
+    /// gathered into notches; the slide after the fingers left is let pass.
+    static void ScrollWheel(mac::id self, mac::SEL, mac::id event) {
+        View* view = Owner(self);
+        if (view == nullptr) {
+            return;
+        }
+        mac::Api& m = mac::Api::Get();
+        if (m.Send<unsigned long>(event, "momentumPhase") != 0) {
+            return;
+        }
+        const unsigned long flags = m.Send<unsigned long>(event, "modifierFlags");
+        const bool shift = (flags & mac::kEventModifierShift) != 0;
+        double delta = m.Send<double>(event, "scrollingDeltaY");
+        if (delta == 0 && shift) {
+            delta = m.Send<double>(event, "scrollingDeltaX");  // Shift turns a mouse's wheel sideways
+        }
+        if (m.Send<mac::ObjBool>(event, "isDirectionInvertedFromDevice")) {
+            delta = -delta;
+        }
+        const bool precise = m.Send<mac::ObjBool>(event, "hasPreciseScrollingDeltas");
+        if (precise) {
+            view->wheel_rest_ += delta / 16.0;
+        } else if (delta != 0) {
+            view->wheel_rest_ += std::fabs(delta) < 1 ? (delta > 0 ? 1 : -1) : delta;
+        }
+        const POINT at = view->Where(event);
+        while (view->wheel_rest_ >= 1) {
+            view->wheel_rest_ -= 1;
+            view->surface_->Wheel(at.x, at.y, WHEEL_DELTA, shift);
+        }
+        while (view->wheel_rest_ <= -1) {
+            view->wheel_rest_ += 1;
+            view->surface_->Wheel(at.x, at.y, -WHEEL_DELTA, shift);
+        }
+        view->AskDisplay();
+    }
+    /// A key: what the window does with it, else it goes on to the host (the space bar, the host's shortcuts).
+    static void KeyDownEvent(mac::id self, mac::SEL, mac::id event) {
+        View* view = Owner(self);
+        mac::Api& m = mac::Api::Get();
+        bool used = false;
+        if (view != nullptr) {
+            const unsigned short key = m.Send<unsigned short>(event, "keyCode");
+            const unsigned long flags = m.Send<unsigned long>(event, "modifierFlags");
+            const int code = key == mac::kKeyCodeReturn || key == mac::kKeyCodeEnter ? kKeyReturn : key == mac::kKeyCodeEscape ? kKeyEscape
+                           : key == mac::kKeyCodeDelete ? kKeyBack : key == mac::kKeyCodeForwardDelete ? kKeyDelete
+                           : key == mac::kKeyCodeUp ? kKeyUp : key == mac::kKeyCodeDown ? kKeyDown : key == mac::kKeyCodePageUp ? kKeyPageUp
+                           : key == mac::kKeyCodePageDown ? kKeyPageDown : key == mac::kKeyCodeHome ? kKeyHome
+                           : key == mac::kKeyCodeEnd ? kKeyEnd : key == mac::kKeyCodeTab ? kKeyTab : 0;
+            const wchar_t plain = FirstCharacter(m.Send<mac::id>(event, "charactersIgnoringModifiers"));
+            wchar_t letter = 0;                     // as Windows' virtual keys: a letter in capitals, a digit as it is
+            if (plain >= L'a' && plain <= L'z') {
+                letter = static_cast<wchar_t>(plain - L'a' + L'A');
+            } else if ((plain >= L'A' && plain <= L'Z') || (plain >= L'0' && plain <= L'9')) {
+                letter = plain;
+            }
+            used = view->surface_->WindowKey(code, letter, HeldOf(flags));
+            const wchar_t sign = FirstCharacter(m.Send<mac::id>(event, "characters"));
+            if ((flags & mac::kEventModifierCommand) == 0 && sign >= 32 && sign != 127 && !(sign >= 0xF700 && sign <= 0xF8FF)) {
+                used = view->surface_->WindowChar(sign) || used;
+            }
+            view->AskDisplay();
+        }
+        if (!used) {
+            m.SendSuper<void, mac::id>(self, m.objc_getClass("NSView"), "keyDown:", event);
+        }
+    }
+    /// The first character of an NSString (a CFString as well), a pair of UTF-16 halves joined.
+    static wchar_t FirstCharacter(mac::id string) {
+        mac::Api& m = mac::Api::Get();
+        if (string == nullptr || m.CFStringGetLength(string) < 1) {
+            return 0;
+        }
+        const std::uint32_t first = m.CFStringGetCharacterAtIndex(string, 0);
+        if (first >= 0xD800 && first <= 0xDBFF && m.CFStringGetLength(string) >= 2) {
+            const std::uint32_t second = m.CFStringGetCharacterAtIndex(string, 1);
+            return static_cast<wchar_t>(0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00));
+        }
+        return static_cast<wchar_t>(first);
+    }
+    static mac::ObjBool ResignFirstResponder(mac::id self, mac::SEL) {
+        if (View* view = Owner(self)) {
+            view->surface_->FocusLost();
+            view->AskDisplay();
+        }
+        return 1;
+    }
+    static void BackingChanged(mac::id self, mac::SEL) {
+        if (View* view = Owner(self)) {
+            view->density_ = view->Density();
+            view->RepaintAll();
+        }
+    }
+
+    /// The cursor's shape over the view, changed only when it changes.
+    void ShowCursor(Cursor shape) {
+        const int index = static_cast<int>(shape);
+        if (index == cursor_shown_ || window_ == nullptr || index < 0 || index >= 7) {
+            return;
+        }
+        static const char* const shapes[7] = {"arrowCursor", "arrowCursor", "pointingHandCursor", "IBeamCursor", "operationNotAllowedCursor",
+                                              "openHandCursor", "crosshairCursor"};
+        mac::Api& m = mac::Api::Get();
+        mac::id cursor = m.SendClass<mac::id>("NSCursor", shapes[index]);
+        if (cursor != nullptr) {
+            m.Send<void>(cursor, "set");
+        }
+        cursor_shown_ = index;
+    }
+
+    // ---- the platform's services to the surface (EditorHost) ------------------------------------------------------
+
+    bool Shown() const override { return window_ != nullptr; }
+    /// Drawn again when AppKit next draws the view: a few parts, or all.
+    void Invalidate(const RECT* area) override {
+        if (window_ == nullptr) {
+            return;
+        }
+        if (area == nullptr || dirty_count_ == kDirtyRoom) {
+            dirty_all_ = true;
+            dirty_[0] = RECT{0, 0, width_, height_};
+            dirty_count_ = 1;
+        } else if (!dirty_all_) {
+            dirty_[dirty_count_++] = *area;
+        }
+        if (!drawing_) {
+            display_asked_ = false;
+            AskDisplay();
+        }
+    }
+    // AppKit sends the pointer's drags to the view it was pressed in by itself; what is kept is only that a drag holds
+    // the pointer, as Windows' capture says - a click on a menu is no drag.
+    void CapturePointer() override { captured_ = window_ != nullptr; }
+    void ReleasePointer() override { captured_ = false; }
+    bool WatchPointerLeaving() override { return window_ != nullptr; }   // the tracking area says mouseExited:
+    POINT PointerAt() const override {
+        POINT point = {};
+        mac::Api& m = mac::Api::Get();
+        mac::id window = window_ != nullptr ? m.Send<mac::id>(window_, "window") : nullptr;
+        if (window != nullptr) {
+            const mac::CGPoint in_window = m.Send<mac::CGPoint>(window, "mouseLocationOutsideOfEventStream");
+            const mac::CGPoint here = m.Send<mac::CGPoint, mac::CGPoint, mac::id>(window_, "convertPoint:fromView:", in_window, nullptr);
+            point.x = static_cast<LONG>(std::floor(here.x));
+            point.y = static_cast<LONG>(std::floor(here.y));
+        }
+        return point;
+    }
+    HeldKeys Held() const override {
+        return HeldOf(mac::Api::Get().SendClass<unsigned long>("NSEvent", "modifierFlags"));
+    }
+    void TakeFocus() override {
+        mac::Api& m = mac::Api::Get();
+        mac::id window = window_ != nullptr ? m.Send<mac::id>(window_, "window") : nullptr;
+        if (window != nullptr) {
+            m.Send<mac::ObjBool, mac::id>(window, "makeFirstResponder:", window_);
+        }
+    }
+    void ReturnFocus() override {
+        mac::Api& m = mac::Api::Get();
+        mac::id window = window_ != nullptr ? m.Send<mac::id>(window_, "window") : nullptr;
+        if (window != nullptr && m.Send<mac::id>(window, "firstResponder") == window_) {
+            m.Send<mac::ObjBool, mac::id>(window, "makeFirstResponder:", nullptr);
+        }
+    }
+    void SetTitle(const wchar_t*) override {}         // a subview has no title of its own
+    RECT Client() const override { return RECT{0, 0, window_ != nullptr ? width_ : 0, window_ != nullptr ? height_ : 0}; }
+    /// The browser opens the page (open(1), in the background). For the checks, MULTITAP_LINK_LOG names a file the
+    /// link is written to instead.
+    void OpenLink(const wchar_t* url) override {
+        const std::wstring log = os::Environment(L"MULTITAP_LINK_LOG");
+        if (!log.empty()) {
+            os::AppendLine(log, url);
+            return;
+        }
+        const std::string address = os::Utf8(url);
+        char program[] = "/usr/bin/open";
+        std::vector<char> argument(address.begin(), address.end());
+        argument.push_back('\0');
+        char* arguments[] = {program, argument.data(), nullptr};
+        pid_t child = 0;
+        if (posix_spawn(&child, program, nullptr, nullptr, arguments, environ) == 0) {
+            int status = 0;
+            waitpid(child, &status, 0);             // open(1) hands the page to the browser and returns
+        }
+    }
 #else
     // ---- X11: the window's size, its events, its frame -------------------------------------------------------------------
     void ResizeWindow(int width, int height) {
@@ -15779,6 +16791,8 @@ class View final : private EditorHost {
     EditorState state_;
 #if defined(_WIN32)
     Direct2DCanvas canvas_;                         // before the layouts, which draw in it
+#elif defined(__APPLE__)
+    CoreGraphicsCanvas canvas_;                     // before the layouts, which draw in it
 #else
     CairoCanvas canvas_;                            // before the layouts, which draw in it
 #endif
@@ -15792,6 +16806,22 @@ class View final : private EditorHost {
 #if defined(_WIN32)
     HWND window_ = nullptr;                         // the window the host gave us a child in
     HWND focus_before_ = nullptr;                   // where the keyboard was before a typed value took it
+#elif defined(__APPLE__)
+    static constexpr const char* kOwnerIvar = "atavachronView";
+    static constexpr int kDirtyRoom = 8;            // parts to be drawn again kept apart; more: all of it
+    mac::id window_ = nullptr;                      // our NSView, a subview of the host's
+    mac::CFRunLoopTimerRef timer_ = nullptr;        // the 40 ms tick on the main run loop
+    int width_ = 0, height_ = 0;                    // points
+    float density_ = 1.0f;                          // the screen's pixels a point (2 on a Retina screen)
+    RECT dirty_[kDirtyRoom] = {};
+    int dirty_count_ = 0;
+    bool dirty_all_ = false;
+    bool drawing_ = false;                          // inside drawRect: - parts asked for then wait for the next tick
+    bool display_asked_ = false;
+    bool pressed_ = false;                          // the left button is down in the view
+    bool captured_ = false;                         // and a drag holds the pointer (CapturePointer)
+    double wheel_rest_ = 0;                         // a trackpad's scrolling, gathered into the wheel's notches
+    int cursor_shown_ = -1;
 #else
     static constexpr std::uint64_t kDoubleClickMs = 400;
     static constexpr int kDirtyRoom = 8;            // parts to be drawn again kept apart; more: all of it
@@ -15829,7 +16859,7 @@ const Steinberg_IPlugViewContentScaleSupportVtbl View::kScalingTable = {
     &View::SetContentScaleFactor,
 };
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__APPLE__)
 const Steinberg_Linux_ITimerHandlerVtbl View::kTimerTable = {
     &View::HandlerQuery, &View::HandlerHold, &View::HandlerHold,
     &View::OnTimer,
@@ -15948,6 +16978,11 @@ const Steinberg_IPluginFactory3Vtbl kFactoryTable = {
 
 Face factory = Face{&kFactoryTable, nullptr};
 
+
+#if defined(__APPLE__)
+#include "au_wrapper.h"
+#endif
+
 }  // namespace
 
 // ---- what the file offers a host ---------------------------------------------------------------------------------------------
@@ -15973,10 +17008,21 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     return TRUE;
 }
 #else
-// Linux: the host calls ModuleEntry with the file's handle once it is loaded and ModuleExit before it lets it go.
 #define ATAVACHRON_EXPORT __attribute__((visibility("default")))
+#if defined(__APPLE__)
+// macOS: the host calls bundleEntry with the bundle (a CFBundleRef) once it is loaded and bundleExit before it lets it go.
+ATAVACHRON_EXPORT bool bundleEntry(void*) { return true; }
+ATAVACHRON_EXPORT bool bundleExit() { return true; }
+/// The Audio Unit's factory, named in the AU bundle's Info.plist: a new instance for every AU the host opens.
+ATAVACHRON_EXPORT void* AtavachronAUFactory(const void*) {
+    au::Unit* unit = new (std::nothrow) au::Unit();
+    return unit != nullptr ? &unit->interface : nullptr;
+}
+#else
+// Linux: the host calls ModuleEntry with the file's handle once it is loaded and ModuleExit before it lets it go.
 ATAVACHRON_EXPORT bool ModuleEntry(void*) { return true; }
 ATAVACHRON_EXPORT bool ModuleExit() { return true; }
+#endif
 
 ATAVACHRON_EXPORT Steinberg_IPluginFactory* GetPluginFactory() {
     return reinterpret_cast<Steinberg_IPluginFactory*>(&factory);

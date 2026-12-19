@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>English</string>
+	<key>CFBundleExecutable</key>
+	<string>Atavachron</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.arcaneharmonics.atavachron.au</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Atavachron</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleSignature</key>
+	<string>????</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>10.13</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>© 2026 Arcane Harmonics</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>AudioComponents</key>
+	<array>
+		<dict>
+			<key>type</key>
+			<string>aufx</string>
+			<key>subtype</key>
+			<string>Atvc</string>
+			<key>manufacturer</key>
+			<string>ArcH</string>
+			<key>name</key>
+			<string>Arcane Harmonics: Atavachron</string>
+			<key>description</key>
+			<string>Eight-line modulation delay</string>
+			<key>version</key>
+			<integer>@AUVERSION@</integer>
+			<key>factoryFunction</key>
+			<string>AtavachronAUFactory</string>
+			<key>sandboxSafe</key>
+			<true/>
+			<key>tags</key>
+			<array>
+				<string>Effects</string>
+				<string>Delay</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>

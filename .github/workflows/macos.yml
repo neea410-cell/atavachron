@@ -1,0 +1,45 @@
+# Atavachron for macOS: built and checked on GitHub's Macs - Apple Silicon and Intel - with the same zig as on Windows.
+# The reports, the pictures of the window and the archive are kept as the run's artifacts.
+name: macOS
+
+on:
+  push:
+    branches: [macos]
+  workflow_dispatch:
+
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: zig 0.17.1
+        run: |
+          if [ "$(uname -m)" = arm64 ]; then
+            arch=aarch64
+            sum=75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d
+          else
+            arch=x86_64
+            sum=9af07b20319fbd0c92ee46ad23e81d6a782b1aaea2cfb8dcbff35f1d2c7ddbb7
+          fi
+          curl -sSfL "https://ziglang.org/download/0.17.1/zig-$arch-macos-0.17.1.tar.xz" -o zig.tar.xz
+          echo "$sum  zig.tar.xz" | shasum -a 256 -c -
+          tar -xJf zig.tar.xz
+          echo "ZIG=$PWD/zig-$arch-macos-0.17.1/zig" >> "$GITHUB_ENV"
+
+      - name: build and check
+        run: bash vst3/build_mac.sh --check --validate
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: atavachron-${{ matrix.runner }}
+          path: |
+            vst3/build/mac/*.txt
+            vst3/build/mac/*.zip
+            vst3/build/mac/check/*.png
+          if-no-files-found: warn
