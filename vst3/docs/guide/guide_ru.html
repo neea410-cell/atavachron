@@ -2,7 +2,7 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<title>Atavachron 0.5.0 — руководство пользователя</title>
+<title>Atavachron 0.6.0 — руководство пользователя</title>
 <link rel="stylesheet" href="guide.css">
 </head>
 <body>
@@ -16,9 +16,9 @@
     </div>
   </div>
   <div class="title">Руководство пользователя</div>
-  <div class="subtitle">Восьмилинейный модуляционный дилей · VST3 · Windows 64-bit · Linux x86-64 (альфа)</div>
+  <div class="subtitle">Восьмилинейный модуляционный дилей · VST3 и AU · Windows · macOS и Linux (альфа)</div>
   <img src="images/cover.png" alt="Atavachron в виде Modern с палитрой Atavachron">
-  <div class="meta"><span>Версия 0.5.0</span><span>© 2026 Arcane Harmonics · бесплатная программа</span></div>
+  <div class="meta"><span>Версия 0.6.0</span><span>© 2026 Arcane Harmonics · бесплатная программа</span></div>
 </section>
 
 <section class="contents">
@@ -99,7 +99,35 @@
 <p>Пользовательский банк: <code>~/.config/Arcane Harmonics/Atavachron/user.bank</code>. Пожалуйста, сообщайте, что не
 работает — хост, дистрибутив и что произошло, — чтобы версия для Linux вышла из альфы.</p>
 
-<h2 id="quick" class="keep"><span class="num">3</span>Быстрый старт</h2>
+<h3>macOS (альфа): VST3 и Audio Unit</h3>
+<p>В архиве для Mac плагин лежит дважды, в одном файле для Apple Silicon и Intel: <code>Atavachron.vst3</code> для
+VST3-хостов (Ableton Live, Cubase, REAPER, Bitwig, Studio One) и <code>Atavachron.component</code> — Audio Unit для
+Logic Pro, GarageBand и других AU-хостов. Это один и тот же плагин: тот же звук — бит в бит, — пресеты и виды. Это
+альфа: она проходит валидатор Steinberg, pluginval и <code>auval</code> от Apple (ту проверку, что запускает Logic), а
+также собственные тесты звука и окна на Mac с Apple Silicon и Intel, но в настоящей работе на Mac ею пока не
+пользовались.</p>
+<ul>
+  <li>macOS 11 (Big Sur) или новее, Apple Silicon или Intel.</li>
+</ul>
+<ol>
+  <li>Закройте хост.</li>
+  <li>Скопируйте <code>Atavachron.vst3</code> в <code>~/Library/Audio/Plug-Ins/VST3/</code>, а
+      <code>Atavachron.component</code> — в <code>~/Library/Audio/Plug-Ins/Components/</code> (для всех пользователей —
+      в те же папки внутри <code>/Library/Audio/Plug-Ins/</code>).</li>
+  <li>Плагин бесплатный и не заверен Apple (без нотаризации), поэтому macOS помечает его как скачанный от неизвестного
+      разработчика. Снимите эту отметку один раз в Терминале:<br>
+      <code>xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/Atavachron.vst3
+      ~/Library/Audio/Plug-Ins/Components/Atavachron.component</code></li>
+  <li>Запустите хост и пересканируйте плагины. В Logic Pro Atavachron появится в <b>Audio Units → Arcane Harmonics</b>;
+      если Logic раньше отметил его как не прошедший проверку, выберите его в Менеджере плагинов и нажмите
+      <b>Сбросить и пересканировать выбранное</b>.</li>
+</ol>
+<p>На Mac <kbd>Cmd</kbd> делает то, что <kbd>Ctrl</kbd> в других системах (<kbd>Cmd</kbd>+<kbd>Z</kbd> — отмена,
+<kbd>Cmd</kbd>+клик — ввод значения), а <kbd>Ctrl</kbd>+клик — это щелчок правой кнопкой. Пользовательский банк:
+<code>~/Library/Application Support/Arcane Harmonics/Atavachron/user.bank</code>. Пожалуйста, сообщайте, что не
+работает — хост, версия macOS, модель Mac и что произошло.</p>
+
+<h2 id="quick" class="keep" style="break-before: page"><span class="num">3</span>Быстрый старт</h2>
 <ol>
   <li><b>Вставьте Atavachron</b> на дорожку. На FX- или send-канале откройте <span class="ui">Mix Lock</span> и выберите
       <span class="ui">Send mode</span>, чтобы прямой звук не удваивался (глава 10).</li>
@@ -421,8 +449,9 @@ Host sync светодиод следует темпу хоста.</p>
   <li><b>Revert</b> отменяет правки; <b>Empty</b> удаляет пользовательский пресет из ячейки (после вопроса).</li>
 </ul>
 <p>Банк лежит в <code>%APPDATA%\Arcane Harmonics\Atavachron\user.bank</code> (в Linux —
-<code>~/.config/Arcane Harmonics/Atavachron/user.bank</code>), избранное — рядом. Скопируйте эти файлы, чтобы сделать
-резервную копию пресетов или перенести их на другой компьютер — банк одинаков в обеих системах.</p>
+<code>~/.config/Arcane Harmonics/Atavachron/user.bank</code>, на Mac —
+<code>~/Library/Application Support/Arcane Harmonics/Atavachron/user.bank</code>), избранное — рядом. Скопируйте эти
+файлы, чтобы сделать резервную копию пресетов или перенести их на другой компьютер — банк одинаков во всех системах.</p>
 
 <h2 id="compare"><span class="num">10</span>Сравнение, история и Mix Lock</h2>
 <h3>Сравнение A/B</h3>
@@ -568,7 +597,8 @@ cut при любом значении добавляет постоянную �
 </table>
 
 <h2 id="keys"><span class="num">14</span>Клавиатура и мышь</h2>
-<p>Хост передаёт клавиши плагину, когда его окно в фокусе. Некоторые хосты оставляют часть клавиш себе.</p>
+<p>Хост передаёт клавиши плагину, когда его окно в фокусе. Некоторые хосты оставляют часть клавиш себе. На Mac
+вместо <kbd>Ctrl</kbd> читайте <kbd>Cmd</kbd>; <kbd>Ctrl</kbd>+клик — это щелчок правой кнопкой.</p>
 <table>
   <thead><tr><th>Клавиша или жест</th><th>Действие</th></tr></thead>
   <tbody>
@@ -597,7 +627,8 @@ cut при любом значении добавляет постоянную �
 <h4>Atavachron не появляется в хосте.</h4>
 <p>Проверьте, что папка называется <code>C:\Program Files\Common Files\VST3\Atavachron.vst3</code> и внутри есть
 <code>Contents\x86_64-win\Atavachron.vst3</code>; пересканируйте плагины в хосте. Atavachron работает только в 64-битных хостах.
-В Linux файл плагина — <code>~/.vst3/Atavachron.vst3/Contents/x86_64-linux/Atavachron.so</code>.</p>
+В Linux файл плагина — <code>~/.vst3/Atavachron.vst3/Contents/x86_64-linux/Atavachron.so</code>. На Mac проверьте, что
+отметка карантина снята (см. главу 2), и пересканируйте; Logic видит только Audio Unit — <code>Atavachron.component</code>.</p>
 <h4>После переключения пресетов мои правки пропали.</h4>
 <p>Загрузка пресета загружает его сохранённую версию. Нажмите <kbd>Ctrl</kbd>+<kbd>Z</kbd>, чтобы вернуть правки, и
 сохраните их через <span class="ui">Save as ...</span>.</p>
@@ -609,7 +640,7 @@ cut при любом значении добавляет постоянную �
 <h4>Добавляет ли Atavachron задержку? Нужна ли особая частота дискретизации?</h4>
 <p>Нет. Задержка нулевая, частота дискретизации любая.</p>
 <h4>Есть ли версия для Mac?</h4>
-<p>Пока нет. Atavachron работает в Windows, а в Linux — как альфа-версия.</p>
+<p>Есть, как альфа-версия: VST3 и Audio Unit в одном архиве, для Apple Silicon и Intel (см. главу 2).</p>
 <h4>Окно не помещается на экран.</h4>
 <p>Щёлкните правой кнопкой уголок в правом нижнем углу и выберите размер поменьше или переключитесь на Expert Compact.</p>
 

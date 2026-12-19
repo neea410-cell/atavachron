@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Atavachron 0.5.0 - User Guide</title>
+<title>Atavachron 0.6.0 - User Guide</title>
 <link rel="stylesheet" href="guide.css">
 </head>
 <body>
@@ -16,9 +16,9 @@
     </div>
   </div>
   <div class="title">User Guide</div>
-  <div class="subtitle">Eight-line modulation delay · VST3 · Windows 64-bit · Linux x86-64 (alpha)</div>
+  <div class="subtitle">Eight-line modulation delay · VST3 and AU · Windows · macOS and Linux (alpha)</div>
   <img src="images/cover.png" alt="Atavachron in the Modern layout with the Atavachron palette">
-  <div class="meta"><span>Version 0.5.0</span><span>© 2026 Arcane Harmonics · free software</span></div>
+  <div class="meta"><span>Version 0.6.0</span><span>© 2026 Arcane Harmonics · free software</span></div>
 </section>
 
 <section class="contents">
@@ -98,7 +98,34 @@ and the window) and was tried in REAPER for Linux, but it has not yet been used 
 <p>The user bank is <code>~/.config/Arcane Harmonics/Atavachron/user.bank</code>. Please report what does not work - the
 host, the distribution and what happened - so that the Linux version can leave alpha.</p>
 
-<h2 id="quick" class="keep"><span class="num">3</span>Quick start</h2>
+<h3>macOS (alpha): VST3 and Audio Unit</h3>
+<p>The Mac archive holds the plug-in twice, in one file for Apple Silicon and Intel: <code>Atavachron.vst3</code> for
+VST3 hosts (Ableton Live, Cubase, REAPER, Bitwig, Studio One) and <code>Atavachron.component</code>, an Audio Unit, for
+Logic Pro, GarageBand and the other AU hosts. Both are the same plug-in, with the same sound - to the bit - presets and
+views. It is an alpha: it passes Steinberg's validator, pluginval and Apple's <code>auval</code> (the check Logic runs),
+and its own tests of the sound and the window on Apple Silicon and Intel Macs, but it has not yet been used in real
+sessions on Macs.</p>
+<ul>
+  <li>macOS 11 (Big Sur) or later, Apple Silicon or Intel.</li>
+</ul>
+<ol>
+  <li>Close your host.</li>
+  <li>Copy <code>Atavachron.vst3</code> to <code>~/Library/Audio/Plug-Ins/VST3/</code> and
+      <code>Atavachron.component</code> to <code>~/Library/Audio/Plug-Ins/Components/</code> (for all users: the same
+      folders under <code>/Library/Audio/Plug-Ins/</code>).</li>
+  <li>The plug-in is free and not notarized by Apple, so macOS marks it as downloaded from an unknown developer. Clear
+      that mark once in Terminal:<br>
+      <code>xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/Atavachron.vst3
+      ~/Library/Audio/Plug-Ins/Components/Atavachron.component</code></li>
+  <li>Start the host and rescan plug-ins. In Logic Pro Atavachron appears under <b>Audio Units → Arcane Harmonics</b>; if
+      Logic marked it as failed before, select it in the Plug-in Manager and choose <b>Reset &amp; Rescan Selection</b>.</li>
+</ol>
+<p>On a Mac, <kbd>Cmd</kbd> does what <kbd>Ctrl</kbd> does on the other systems (<kbd>Cmd</kbd>+<kbd>Z</kbd> undo,
+<kbd>Cmd</kbd>+click to type a value), and <kbd>Ctrl</kbd>+click is a right-click. The user bank is
+<code>~/Library/Application Support/Arcane Harmonics/Atavachron/user.bank</code>. Please report what does not work - the
+host, the macOS version, the Mac and what happened.</p>
+
+<h2 id="quick" class="keep" style="break-before: page"><span class="num">3</span>Quick start</h2>
 <ol>
   <li><b>Insert Atavachron</b> on a track. On an FX or send channel, open <span class="ui">Mix Lock</span> and choose
       <span class="ui">Send mode</span> so the dry sound is not doubled (see chapter 10).</li>
@@ -418,8 +445,9 @@ opens the same on another machine.</p>
   <li><b>Revert</b> discards the edits; <b>Empty</b> deletes a user preset from its slot (after asking).</li>
 </ul>
 <p>The bank lives in <code>%APPDATA%\Arcane Harmonics\Atavachron\user.bank</code> (on Linux
-<code>~/.config/Arcane Harmonics/Atavachron/user.bank</code>), the favourites beside it. Copy these files to back up your
-presets or move them to another computer - the bank is the same on both systems.</p>
+<code>~/.config/Arcane Harmonics/Atavachron/user.bank</code>, on a Mac
+<code>~/Library/Application Support/Arcane Harmonics/Atavachron/user.bank</code>), the favourites beside it. Copy these
+files to back up your presets or move them to another computer - the bank is the same on every system.</p>
 
 <h2 id="compare"><span class="num">10</span>Compare, history and Mix Lock</h2>
 <h3>A/B compare</h3>
@@ -563,7 +591,8 @@ about 1 kHz at 10. Low cut follows its scale. Both filters stand at these freque
 </table>
 
 <h2 id="keys"><span class="num">14</span>Keyboard and mouse</h2>
-<p>The host passes keys to the plug-in when its window has focus. Some hosts keep certain keys for themselves.</p>
+<p>The host passes keys to the plug-in when its window has focus. Some hosts keep certain keys for themselves. On a
+Mac, read <kbd>Cmd</kbd> for <kbd>Ctrl</kbd>; <kbd>Ctrl</kbd>+click is a right-click.</p>
 <table>
   <thead><tr><th>Key or gesture</th><th>Does</th></tr></thead>
   <tbody>
@@ -592,7 +621,8 @@ about 1 kHz at 10. Low cut follows its scale. Both filters stand at these freque
 <h4>Atavachron does not appear in my host.</h4>
 <p>Check that the folder is <code>C:\Program Files\Common Files\VST3\Atavachron.vst3</code> and contains
 <code>Contents\x86_64-win\Atavachron.vst3</code>; rescan plug-ins in the host. Atavachron is 64-bit only. On Linux
-the file is <code>~/.vst3/Atavachron.vst3/Contents/x86_64-linux/Atavachron.so</code>.</p>
+the file is <code>~/.vst3/Atavachron.vst3/Contents/x86_64-linux/Atavachron.so</code>. On a Mac, check that the
+quarantine mark is cleared (macOS) and rescan; Logic lists only the Audio Unit, <code>Atavachron.component</code>.</p>
 <h4>My preset changed back after I switched presets.</h4>
 <p>Loading a preset loads its saved version. Press <kbd>Ctrl</kbd>+<kbd>Z</kbd> to get your edits back, then save them
 with <span class="ui">Save as ...</span>.</p>
@@ -604,7 +634,7 @@ or take the tap out of the group in Routing.</p>
 <h4>Does Atavachron add latency or need a particular sample rate?</h4>
 <p>No. It has zero latency and runs at any sample rate.</p>
 <h4>Is there a Mac version?</h4>
-<p>Not yet. Atavachron runs on Windows, and on Linux as an alpha.</p>
+<p>Yes, as an alpha: VST3 and Audio Unit in one archive, for Apple Silicon and Intel (see chapter 2).</p>
 <h4>The window does not fit my screen.</h4>
 <p>Right-click the grip in the bottom right corner and choose a smaller size, or try Expert Compact.</p>
 

@@ -1,5 +1,6 @@
-Atavachron 0.5.0 - eight-line modulation delay
-VST3 plug-in for Windows (64-bit) and Linux (x86-64, alpha) - by Arcane Harmonics
+Atavachron 0.6.0 - eight-line modulation delay
+VST3 plug-in for Windows (64-bit), and VST3 and Audio Unit for macOS and VST3 for Linux (alpha) -
+by Arcane Harmonics
 
 Atavachron is a free delay with eight independent delay lines. Each line has its own time,
 feedback, level, pan, filters and modulation, and can listen to the input or to another
@@ -11,10 +12,13 @@ detuned, panned repeats that turn one guitar into an ensemble. Atavachron is an 
 project and is not affiliated with or endorsed by Allan Holdsworth or his estate.
 
 REQUIREMENTS
-- Windows 10 or 11, 64-bit - or Linux, x86-64, glibc 2.29 or later (Ubuntu 20.04,
-  Debian 11, Fedora 30 and newer) with libX11 and libcairo (every desktop has them)
-- A host that loads VST3 plug-ins. Tested in Steinberg Cubase, in REAPER for Linux and
-  with Steinberg's VST3 validator and pluginval on both systems.
+- Windows 10 or 11, 64-bit
+- or macOS 11 (Big Sur) or later, Apple Silicon or Intel
+- or Linux, x86-64, glibc 2.29 or later (Ubuntu 20.04, Debian 11, Fedora 30 and newer)
+  with libX11 and libcairo (every desktop has them)
+- A host that loads VST3 plug-ins, or Audio Units on a Mac (Logic Pro, GarageBand).
+  Tested in Steinberg Cubase, in REAPER for Linux, with Steinberg's VST3 validator and
+  pluginval on all three systems and with Apple's auval.
 
 INSTALLATION ON WINDOWS (archive ...-win64.zip)
 1. Close your host.
@@ -25,13 +29,23 @@ INSTALLATION ON WINDOWS (archive ...-win64.zip)
 To uninstall, delete that folder again. Your own presets stay where they are: in your
 projects and in the user bank, %APPDATA%\Arcane Harmonics\Atavachron\user.bank.
 
+INSTALLATION ON macOS (archive ...-macos-alpha.zip)
+1. Close your host.
+2. Copy "Atavachron.vst3" to ~/Library/Audio/Plug-Ins/VST3/ and "Atavachron.component"
+   (the Audio Unit, for Logic and GarageBand) to ~/Library/Audio/Plug-Ins/Components/.
+3. The plug-in is not notarized by Apple: clear macOS's quarantine mark once in Terminal:
+      xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/Atavachron.vst3 ~/Library/Audio/Plug-Ins/Components/Atavachron.component
+4. Start the host and rescan plug-ins (Logic: Plug-in Manager, Reset & Rescan Selection).
+On a Mac, Cmd does what Ctrl does elsewhere, and Ctrl-click is a right-click. The user
+bank is ~/Library/Application Support/Arcane Harmonics/Atavachron/user.bank.
+
 INSTALLATION ON LINUX (archive ...-linux-x86_64-alpha.tar.gz)
 1. Close your host.
 2. Copy the folder "Atavachron.vst3" from the archive to ~/.vst3/
    (for all users: /usr/lib/vst3/).
 3. Start the host and rescan plug-ins.
 The user bank is ~/.config/Arcane Harmonics/Atavachron/user.bank - the same file as on
-Windows, so presets move freely between the two.
+Windows and macOS, so presets move freely between them.
 
 WHAT'S INSIDE
 - Eight delay lines: time, tap, feedback, level, pan, low cut, high cut, modulation
@@ -57,12 +71,12 @@ WHAT'S INSIDE
   typed right where they stand, a resizable window (75 - 200 %).
 
 GOOD TO KNOW
-- The Linux version is an alpha: the same plug-in, sound and presets, and it passes the
-  same automated checks, but it has not been used much on real desktops yet. Please
-  report what does not work (host, distribution, what happened). Its window is an X11
-  window (on Wayland desktops hosts show it through XWayland); Noto fonts give the
-  intended look.
-- No macOS version yet.
+- The macOS and Linux versions are alphas: the same plug-in, sound and presets, and they
+  pass the same automated checks (on a Mac also auval, and the Audio Unit plays the same
+  bits as the VST3), but they have not been used much in real sessions yet. Please report
+  what does not work (host, system, what happened).
+- On Linux the window is an X11 window (on Wayland desktops hosts show it through
+  XWayland); Noto fonts give the intended look.
 - No installer and no code signature: the archive holds the plug-in folder itself.
 
 USER GUIDE

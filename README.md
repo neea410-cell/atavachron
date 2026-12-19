@@ -1,6 +1,7 @@
 # Atavachron
 
-Eight-line modulation delay. VST3 plug-in for Windows (64-bit) and Linux (x86-64, alpha), by Arcane Harmonics.
+Eight-line modulation delay by Arcane Harmonics. VST3 for Windows (64-bit); VST3 and Audio Unit for macOS and VST3 for
+Linux (x86-64), both alpha.
 
 ![Atavachron in the Modern layout](vst3/docs/guide/images/modern-atavachron.png)
 
@@ -28,6 +29,12 @@ Get the latest build from [Releases](https://github.com/neea410-cell/atavachron/
 - **Windows** (`Atavachron-<version>-win64.zip`): close your host, copy the folder `Atavachron.vst3` to
   `C:\Program Files\Common Files\VST3\` and let the host scan for new plug-ins. Atavachron appears under Arcane
   Harmonics, in the Delay category.
+- **macOS, alpha** (`Atavachron-<version>-macos-alpha.zip`): macOS 11 or later, Apple Silicon or Intel - one file for
+  both. Copy `Atavachron.vst3` to `~/Library/Audio/Plug-Ins/VST3/` and `Atavachron.component` (the Audio Unit, for Logic
+  and GarageBand) to `~/Library/Audio/Plug-Ins/Components/`. The plug-in is not notarized by Apple, so clear macOS's
+  quarantine mark once:
+  `xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/Atavachron.vst3 ~/Library/Audio/Plug-Ins/Components/Atavachron.component`.
+  The Audio Unit plays the same bits as the VST3 and passes Apple's `auval`; on a Mac, Cmd does what Ctrl does elsewhere.
 - **Linux, alpha** (`Atavachron-<version>-linux-x86_64-alpha.tar.gz`): x86-64 with glibc 2.29 or later (Ubuntu 20.04,
   Debian 11, Fedora 30 and newer) and the system's libX11 and libcairo. Copy `Atavachron.vst3` to `~/.vst3/` and rescan.
   The same plug-in, sound and presets; it passes the same automated checks and was tried in REAPER for Linux, but has
@@ -97,12 +104,13 @@ input L / R --DIRECT LEVEL, DIRECT PAN
   arrives exactly: a bypass is the input bit for bit.
 - **The plug-in** ([§12](docs/ALGORITHMS.md#12-the-plug-in)). VST3 implemented directly on Steinberg's C API, without the
   SDK; the audio thread never waits and never allocates; undo keeps whole snapshots. The window is Win32 with Direct2D
-  on Windows and plain X11 with Cairo on Linux, both opened at run time - no UI framework.
+  on Windows, an NSView with CoreGraphics on macOS and plain X11 with Cairo on Linux, the latter two opened at run time -
+  no UI framework. On macOS the same file is an Audio Unit too: a small VST3 host inside the plug-in.
 - **Verification** ([§14](docs/ALGORITHMS.md#14-verification)). The engine's own test suite lives with the pedal's
   firmware and is not part of this repository: compile-time tests, an independent Python model (impulse responses
   within $`10^{-7}`$), a bit-exact PC build, mutation testing (193 deliberate faults, all caught). Here is `vst3_check`,
-  a small VST3 host with over 200 checks of audio, state and window (on Linux it drives the window through X); each
-  release also passes Steinberg's validator and pluginval on both systems.
+  a small VST3 host with over 200 checks of audio, state and window (on Linux it drives the window through X, on macOS
+  through AppKit); each release also passes Steinberg's validator and pluginval on all three systems, and `auval`.
 
 ## Building
 
@@ -118,7 +126,8 @@ powershell -ExecutionPolicy Bypass -File vst3\build.ps1 -Linux     # ... and the
 ```
 
 The Linux version is built by the same zig on Windows. With `-Check` or `-Validate`, `-Linux` also runs its checks in
-WSL (Ubuntu 24.04 with Xvfb, Cairo and fonts).
+WSL (Ubuntu 24.04 with Xvfb, Cairo and fonts). The Mac version is built and checked on a Mac by `vst3/build_mac.sh`
+(the same zig, for macOS), which `.github/workflows/macos.yml` runs on GitHub's Apple Silicon and Intel Macs.
 
 `vst3_check` is a small VST3 host: it loads the plug-in, plays sound through it, opens its window, clicks in it and
 checks the pixels, the saved state and the audio. The validators are fetched on first use.

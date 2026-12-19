@@ -41,5 +41,6 @@ and, on Windows, from MinGW-w64 (https://www.mingw-w64.org; see its COPYING file
 licenses of the runtime).
 
 On Linux the plug-in uses the system's own C library (glibc), Xlib (libX11) and Cairo
-(libcairo) and the fonts installed on the computer; none of them is included in the
-archive - they are loaded from the system when the plug-in runs.
+(libcairo) and the fonts installed on the computer; on macOS it uses the system's own
+frameworks (AppKit, CoreGraphics, CoreText, CoreFoundation, AudioToolbox) and fonts. None
+of them is included in the archives - they are loaded from the system when the plug-in runs.
