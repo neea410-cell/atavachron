@@ -37,6 +37,7 @@ for arch in arm64 x86_64; do
     "$zig" c++ "${flags[@]}" -shared -fPIC -fvisibility=hidden -target "$target" -Wl,-install_name,@rpath/$name \
         "$here/multitap_vst3.cpp" -o "$out/obj/$name-$arch"
     "$zig" c++ "${flags[@]}" -target "$target" "$here/vst3_check.cpp" -o "$out/obj/vst3_check-$arch"
+    "$zig" c++ "${flags[@]}" -target "$target" "$here/au_check.cpp" -o "$out/obj/au_check-$arch"
 done
 
 # The VST3 bundle: one file for both processors, Info.plist, PkgInfo; signed ad hoc as a whole.
@@ -48,6 +49,8 @@ printf 'BNDL????' > "$bundle/Contents/PkgInfo"
 codesign --force --sign - --timestamp=none "$bundle"
 lipo -create -output "$out/vst3_check" "$out/obj/vst3_check-arm64" "$out/obj/vst3_check-x86_64"
 codesign --force --sign - --timestamp=none "$out/vst3_check"
+lipo -create -output "$out/au_check" "$out/obj/au_check-arm64" "$out/obj/au_check-x86_64"
+codesign --force --sign - --timestamp=none "$out/au_check"
 echo "built: $bundle ($(lipo -archs "$bundle/Contents/MacOS/$name"), $(stat -f %z "$bundle/Contents/MacOS/$name") bytes)"
 
 # The Audio Unit: the same file in a component bundle whose Info.plist names its factory (AudioComponents).
@@ -131,6 +134,15 @@ if [ $validate = 1 ]; then
     cp -R "$component" "$components/"
     killall -9 AudioComponentRegistrar > /dev/null 2>&1 || true
     sleep 2
+    # As Logic meets it: found by the system, played (to the bit as the VST3), its window asked for.
+    mkdir -p "$out/check"
+    set +e
+    "$out/au_check" "$bundle/Contents/MacOS/$name" "$out/check" > "$out/au_check.txt" 2>&1
+    code=$?
+    set -e
+    grep '^FAIL' "$out/au_check.txt" || true
+    echo "au_check ($(uname -m)): $(tail -n 1 "$out/au_check.txt")"
+    [ $code = 0 ] || failures=$((failures + 1))
     set +e
     auval -a > "$out/auval_list.txt" 2>&1
     auval -strict -v aufx Atvc ArcH > "$out/auval.txt" 2>&1
