@@ -279,6 +279,10 @@ int main(int count, char** arguments) {
         mac::id factory = kind != nullptr ? m.Send<mac::id>(m.Send<mac::id>(kind, "alloc"), "init") : nullptr;
         mac::id view = factory != nullptr ? m.Send<mac::id, AudioUnit, mac::CGSize>(factory, "uiViewForAudioUnit:withSize:", unit, mac::CGSize{0, 0})
                                           : nullptr;
+        mac::id path = bundle != nullptr ? m.Send<mac::id>(bundle, "bundlePath") : nullptr;
+        std::printf("      CocoaUI: bundle %s, class %s found %d, factory %d, view %d\n",
+                    path != nullptr ? m.Send<const char*>(path, "UTF8String") : "(none)",
+                    m.Send<const char*>(const_cast<void*>(cocoa.name), "UTF8String"), kind != nullptr, factory != nullptr, view != nullptr);
         if (view != nullptr) {
             mac::id window = m.SendClass<mac::id>("NSWindow", "alloc");
             window = m.Send<mac::id, mac::CGRect, unsigned long, unsigned long, mac::ObjBool>(

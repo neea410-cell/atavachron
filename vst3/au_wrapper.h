@@ -782,12 +782,23 @@ class Unit {
                 break;
             }
             case kCocoaUI: {
+                // The host asks the bundle named here for the class (NSBundle classNamed:). A class made at run time
+                // belongs to no file's image, and AppKit counts it to the bundle it names for it (bundleForClass:) - the
+                // host's own -, where classNamed: finds it; that bundle is named, not the component's.
                 AudioUnitCocoaViewInfo& info = *static_cast<AudioUnitCocoaViewInfo*>(data);
-                const std::string bundle = BundlePath();
+                mac::Class factory_class = ViewFactory();
+                mac::id owner = factory_class != nullptr ? m.SendClass<mac::id, mac::Class>("NSBundle", "bundleForClass:", factory_class) : nullptr;
+                mac::id owner_path = owner != nullptr ? m.Send<mac::id>(owner, "bundlePath") : nullptr;
+                std::string bundle = BundlePath();
+                if (owner_path != nullptr) {
+                    const char* utf8 = m.Send<const char*>(owner_path, "UTF8String");
+                    if (utf8 != nullptr) {
+                        bundle = utf8;
+                    }
+                }
                 info.mCocoaAUViewBundleLocation = a.CFURLCreateFromFileSystemRepresentation(
                     nullptr, reinterpret_cast<const std::uint8_t*>(bundle.data()), static_cast<mac::CFIndex>(bundle.size()), 1);
                 info.mCocoaAUViewClass[0] = m.CFStringCreateWithCString(nullptr, ViewFactoryName(), mac::kCFStringEncodingUTF8);
-                ViewFactory();                       // made before the host asks the bundle for it
                 break;
             }
             case kParameterStringFromValue: {
