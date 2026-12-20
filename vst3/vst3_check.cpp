@@ -8353,6 +8353,105 @@ void CheckMorph(Module& module, HostContext& host) {
     Report(bars_kept == 4, "Morph's sweep of 1, 2, 4 and 8 bars: kept in MS01 after SC01, the project read back byte for byte (%d/4)",
            bars_kept);
 
+    // M05: Morph at 0 % plays end A, at 100 % end B - once the glides have settled: here a second of silence first.
+    bool m05_a = false, m05_b = false;
+    std::size_t m05_apart = 0;
+    {
+        Stereo late = TestSound(48000.0, 3.0), quiet_first;
+        quiet_first.Resize(late.size() + 48000);
+        std::copy(late.left.begin(), late.left.end(), quiet_first.left.begin() + 48000);
+        std::copy(late.right.begin(), late.right.end(), quiet_first.right.begin() + 48000);
+        MorphLane at_b;
+        at_b.kind = MorphLane::Kind::Still;
+        at_b.still = 1.0;
+        const auto as_b = StateBytes(611, false, 0, std::vector<ControlBytes>(8), {{611, b}});
+        const Stereo morph_b = RenderMorph(module, host, with_ends, quiet_first, 48000.0, 512, false, at_b);
+        const Stereo plain_b = RenderMorph(module, host, as_b, quiet_first, 48000.0, 512, false, MorphLane{});
+        const Stereo morph_a = RenderMorph(module, host, with_ends, quiet_first, 48000.0, 512, false, MorphLane{});
+        const Stereo plain_a = RenderMorph(module, host, without_ends, quiet_first, 48000.0, 512, false, MorphLane{});
+        m05_a = morph_a.size() > 0 && Compare(morph_a, plain_a).samples == 0;
+        m05_apart = Compare(morph_b, plain_b).samples;
+        m05_b = morph_b.size() > 0 && m05_apart == 0 && Peak(morph_b) > 0.0001;
+    }
+    Report(m05_a && m05_b, "M05 Morph at 0 %% plays end A %d, at 100 %% end B %d - the bits of a project of each (%zu samples apart)",
+           m05_a, m05_b, m05_apart);
+
+    // M07: Morph at B by its lane; Patch to 431 and back to 611 ends its hold - 611's draft (A) plays again, the bits of a
+    // project without Morph given the same Patch changes - and the lane standing still does not take it back; the lane
+    // moving does. Meanwhile the controls and Expression stay where they are, and the host hears of no edit.
+    bool m07_released = false, m07_again = false, m07_still = false;
+    {
+        const double rate = 48000.0;
+        const Stereo music = TestSound(rate, 5.0);
+        const auto render = [&](const std::vector<unsigned char>& state, bool morph, bool mirror, Handler* handler, bool* untouched) {
+            Instance plugin;
+            Stereo out;
+            if (plugin.Make(module, host, handler) && plugin.RecallState(state) && plugin.Start(rate, 512)) {
+                double before[kControls + 1];
+                for (int i = 0; i <= kControls; ++i) {
+                    before[i] = plugin.controller->lpVtbl->getParamNormalized(plugin.controller,
+                                                                              i < kControls ? kFirstControlParameter + i : kExpressionParameter);
+                }
+                out.Resize(music.size());
+                for (std::size_t at = 0; at < music.size(); at += 512) {
+                    const int count = static_cast<int>(std::min<std::size_t>(512, music.size() - at));
+                    Changes changes;
+                    if (at == 48128) changes.Set(PlaceOfName("431"));        // ~1 s: another patch ...
+                    if (at == 96256) changes.Set(PlaceOfName("611"));        // ~2 s: ... and back
+                    if (morph) {
+                        // At B to 3 s, then back towards A by 4 s; as a host, the controller hears of it too.
+                        const auto value = [&](std::size_t frame) {
+                            const double t = static_cast<double>(frame) / rate;
+                            return t < 3.0 ? 1.0 : (t > 4.0 ? 0.5 : 1.0 - 0.5 * (t - 3.0));
+                        };
+                        changes.Ramp(kExpressionParameter + 1, value(at), count - 1, value(at + static_cast<std::size_t>(count) - 1));
+                        if (mirror) plugin.controller->lpVtbl->setParamNormalized(plugin.controller, kExpressionParameter + 1, value(at));
+                    }
+                    plugin.Play(music.left.data() + at, music.right.data() + at, out.left.data() + at, out.right.data() + at, count, &changes);
+                }
+                if (untouched != nullptr) {
+                    *untouched = true;
+                    for (int i = 0; i <= kControls; ++i) {
+                        *untouched = *untouched && before[i] == plugin.controller->lpVtbl->getParamNormalized(
+                                                                   plugin.controller, i < kControls ? kFirstControlParameter + i : kExpressionParameter);
+                    }
+                }
+                plugin.Stop();
+            }
+            if (plugin.component != nullptr) plugin.Free();
+            return out;
+        };
+        // A host that tells the controller of the lane: the draft follows the blend (B), and 611's draft is B then. One
+        // that does not: the draft is still A.
+        Handler handler;
+        bool untouched = false;
+        const Stereo morphed = render(with_ends, true, true, &handler, &untouched);
+        const Stereo reference = render(StateBytes(611, false, 0, std::vector<ControlBytes>(8), {{611, b}}), false, false, nullptr, nullptr);
+        const Stereo unmirrored = render(with_ends, true, false, nullptr, nullptr);
+        const Stereo reference_a = render(without_ends, false, false, nullptr, nullptr);
+        // From just after the return to 611 (the patch change has emptied the memory) to 3 s: the same bits.
+        const auto segment = [](const Stereo& sound, std::size_t from, std::size_t to) {
+            Stereo part;
+            if (sound.size() >= to) {
+                part.left.assign(sound.left.begin() + static_cast<std::ptrdiff_t>(from), sound.left.begin() + static_cast<std::ptrdiff_t>(to));
+                part.right.assign(sound.right.begin() + static_cast<std::ptrdiff_t>(from), sound.right.begin() + static_cast<std::ptrdiff_t>(to));
+            }
+            return part;
+        };
+        const Stereo released = segment(morphed, 110000, 144000), plain_then = segment(reference, 110000, 144000);
+        const Stereo released_a = segment(unmirrored, 110000, 144000), plain_a = segment(reference_a, 110000, 144000);
+        m07_released = released.size() > 0 && Compare(released, plain_then).samples == 0 && Peak(released) > 0.0001
+            && released_a.size() > 0 && Compare(released_a, plain_a).samples == 0;
+        m07_again = Compare(segment(morphed, 150000, 240000), segment(reference, 150000, 240000)).samples > 0
+            && Compare(segment(unmirrored, 150000, 240000), segment(reference_a, 150000, 240000)).samples > 0;
+        m07_still = untouched && handler.begun == 0 && handler.performed == 0;
+    }
+    Report(m07_released && m07_again && m07_still,
+           "M07 Patch away and back ends Morph's hold: the preset's draft plays (B with a host that tells the controller, else A), "
+           "the bits of no Morph %d; the lane moving takes "
+           "it back %d; the controls and Expression stay, no edit for the host %d",
+           m07_released, m07_again, m07_still);
+
     // M13: Expression -> Morph on patch 431, whose sheet gives Expression a recipe (Delay Time). Expression drawn 0 to
     // 100 % with the switch on plays the bits of Morph drawn so - the recipe does nothing meanwhile; without Morph's two
     // ends the switch changes nothing; the project keeps it.
