@@ -9,13 +9,16 @@ line: from a simple stereo echo to dense chorus clouds and long ambient trails.
 WHAT'S NEW IN 0.7.0
 - Morph is a host parameter. Draw a line on its automation lane and the blend from end A to
   end B follows it exactly - the same in playback and in an offline export, with the window
-  open or closed, at any buffer size. Dragging the Morph bar or a sweep is recorded while the
-  host writes automation. The 12 Afterhours demos are ready for it: pick a card, draw the lane.
+  open or closed, at any buffer size (in an Audio Unit host such as Logic the plug-in gets one
+  value per buffer, so there the blend follows the lane buffer by buffer). Dragging the Morph
+  bar or a sweep is recorded while the host writes automation. The 12 Afterhours demos are
+  ready for it: pick a card, draw the lane.
 - Sweeps in bars: To A / To B in 1, 2, 4 or 8 bars of the host's tempo (with Host sync), as
   well as in 0.5, 2 or 8 seconds.
 - Expression -> Morph: a switch in the Expression strip lets the pedal move Morph (heel A,
   toe B) instead of macros.
 - Different from 0.6: Morph no longer moves the macro controls; they keep their own lanes.
+  Host sync stays the plug-in's setting while Morph moves (0.6 took it from the end).
 - While Morph moves, the instance needs more processor time (plan for up to twice; about a
   third more measured with every line changing); standing still it costs nothing.
 - Projects of earlier versions open with the same sound. A 0.7 project opens in 0.6 with all that
@@ -93,7 +96,8 @@ WHAT'S INSIDE
 GOOD TO KNOW
 - The macOS and Linux versions are alphas: the same plug-in, sound and presets, and they
   pass the same automated checks (on a Mac also auval, and the Audio Unit plays the same
-  bits as the VST3), but they have not been used much in real sessions yet. Please report
+  bits as the VST3 - only an automated Morph lane moves once per buffer there), but they
+  have not been used much in real sessions yet. Please report
   what does not work (host, system, what happened).
 - On Linux the window is an X11 window (on Wayland desktops hosts show it through
   XWayland); Noto fonts give the intended look.

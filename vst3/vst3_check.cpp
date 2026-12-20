@@ -8303,6 +8303,7 @@ struct LanePlay {
     bool rolling = false;
     std::int64_t song_start = 0;
     std::function<void(Instance&, std::size_t)> before_block;
+    std::function<void(Instance&, std::size_t, int)> after_block;      // the block's first frame and its length
 };
 
 /// `music` through a plug-in given `state`, the lane played as `play` says. `saved`: the project the host saves at
@@ -8340,6 +8341,9 @@ Stereo RenderLane(Module& module, HostContext& host, const std::vector<unsigned 
             }
             plugin.Play(music.left.data() + at, music.right.data() + at, out.left.data() + at, out.right.data() + at, count, &changes,
                         nullptr, play.rolling ? &context : nullptr, play.offline);
+            if (play.after_block) {
+                play.after_block(plugin, at, count);
+            }
         }
         if (saved != nullptr) {
             *saved = plugin.State();
@@ -8543,6 +8547,100 @@ void CheckMorphLanes(Module& module, HostContext& host) {
                "S-01 Morph's lane told only to the processor: the project saved then plays B when opened again - the bits of a "
                "project of B (%zu apart)",
                difference.samples);
+    }
+
+    // R-03 (review of the fixes): a project recalled on the running plug-in, then the host gives Morph = B in a flush (a
+    // call with no samples) before the next block - with Expression -> Morph switched off by the recall, and without
+    // the switch: the point is heard, the bits of B given with the next block.
+    {
+        const ud::Patch end_a = ud::kPedalPatches.patch[PlaceOfName("431")];
+        ud::Patch end_b = end_a;
+        for (ud::BandParams& band : end_b.band) {
+            band.time_ms *= 0.5f;
+            band.feedback *= 0.5f;
+            band.pan = -band.pan;
+        }
+        constexpr std::uint32_t kToMorph = 1u << 8;
+        const auto switched = MorphStateBytes(431, end_a, end_b, 0.0f, 1, {0, 0, 0, 0}, 0.0f, kToMorph);
+        const auto plain_ends = MorphStateBytes(431, end_a, end_b, 0.0f);
+        const Stereo music = TestSound(rate, 3.0);
+        constexpr std::size_t kRecalled = 94 * 512;
+        // how: 0 - B in a flush before the block; 1 - B with the block; 2 - no B at all.
+        const auto render = [&](const std::vector<unsigned char>& first, int how) {
+            Instance plugin;
+            Stereo out;
+            if (plugin.Make(module, host, nullptr) && plugin.RecallState(first) && plugin.Start(rate, 512)) {
+                out.Resize(music.size());
+                for (std::size_t at = 0; at < music.size(); at += 512) {
+                    const int count = static_cast<int>(std::min<std::size_t>(512, music.size() - at));
+                    Changes changes;
+                    if (at == kRecalled) {
+                        plugin.RecallState(plain_ends);
+                        if (how == 0) {
+                            Changes flush;
+                            flush.Line(kExpressionParameter + 1, {{0, 1.0}});
+                            plugin.Play(music.left.data() + at, music.right.data() + at, out.left.data() + at, out.right.data() + at, 0,
+                                        &flush);
+                        } else if (how == 1) {
+                            changes.Line(kExpressionParameter + 1, {{0, 1.0}});
+                        }
+                    }
+                    plugin.Play(music.left.data() + at, music.right.data() + at, out.left.data() + at, out.right.data() + at, count,
+                                &changes);
+                }
+                plugin.Stop();
+            }
+            if (plugin.component != nullptr) plugin.Free();
+            return out;
+        };
+        std::size_t apart[2] = {0, 0};
+        bool moved[2] = {false, false};
+        for (int way = 0; way < 2; ++way) {
+            const auto& first = way == 0 ? switched : plain_ends;
+            const Stereo flushed = render(first, 0);
+            apart[way] = flushed.size() > 0 ? Compare(flushed, render(first, 1)).samples : 1;
+            moved[way] = Compare(flushed, render(first, 2)).samples > 0;
+        }
+        Report(apart[0] == 0 && apart[1] == 0 && moved[0] && moved[1],
+               "R-03 a project recalled while playing, then Morph = B in a flush (no samples): heard - the bits of B with the next "
+               "block, with Expression -> Morph switched off by the recall (%zu apart) and without (%zu apart); the sound moves %d %d",
+               apart[0], apart[1], moved[0], moved[1]);
+    }
+
+    // F-08: Morph between a preset's own sound (431, whose sheet gives Expression a recipe) and a demo's (no recipe), the
+    // pedal at 90 %: a host that tells only the processor of the lane plays the bits of one that tells the controller
+    // too - the demo the blend belongs to goes with it on the grid, not with the window.
+    {
+        const ud::Patch end_a = ud::kPedalPatches.patch[PlaceOfName("431")];
+        ud::Patch end_b = end_a;
+        for (ud::BandParams& band : end_b.band) {
+            band.time_ms *= 0.5f;
+            band.pan = -band.pan;
+        }
+        const auto scenes = MorphStateBytes(431, end_a, end_b, 0.0f, 1, {0, 0, 0, 3}, 0.9f);
+        const Stereo music = TestSound(rate, 4.0);
+        const auto line = [rate](std::size_t frame) {
+            const double t = (static_cast<double>(frame) / rate - 0.5) / 2.0;
+            return t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+        };
+        const LanePoints drawn = [&](std::size_t at, int count) {
+            std::vector<std::pair<Steinberg_int32, double>> points = {{0, line(at)}};
+            if (count > 1) points.push_back({count - 1, line(at + static_cast<std::size_t>(count) - 1)});
+            return points;
+        };
+        LanePlay processor_only;
+        LanePlay both = processor_only;             // the controller hears where the block has left the lane
+        both.after_block = [&](Instance& plugin, std::size_t at, int count) {
+            plugin.controller->lpVtbl->setParamNormalized(plugin.controller, kExpressionParameter + 1,
+                                                          line(at + static_cast<std::size_t>(count) - 1));
+        };
+        const Stereo alone = RenderLane(module, host, scenes, music, rate, processor_only, drawn);
+        const auto difference = Compare(alone, RenderLane(module, host, scenes, music, rate, both, drawn));
+        const bool moved = Compare(alone, RenderLane(module, host, scenes, music, rate, processor_only, nothing)).samples > 0;
+        Report(alone.size() > 0 && difference.samples == 0 && moved,
+               "F-08 Morph from a preset's sound (Expression's recipe) to a demo's, the pedal at 90 %%: the lane told only to the "
+               "processor plays the bits of the lane told to the controller too (%zu apart); the sound moves %d",
+               difference.samples, moved);
     }
 }
 
@@ -8864,16 +8962,31 @@ struct MorphWindow {
     bool Undo() { return view->lpVtbl->onKeyDown(view, u'z', 0, 4) == Steinberg_kResultTrue; }
     /// `music` in blocks of 512; the host's lane (`id`) standing at `lane` with each block, or none (below 0). Only
     /// the processor hears of it.
-    Stereo Play(const Stereo& music, double lane = -1.0, Steinberg_Vst_ParamID id = kExpressionParameter + 1) {
+    Stereo Play(const Stereo& music, double lane = -1.0, Steinberg_Vst_ParamID id = kExpressionParameter + 1,
+                Steinberg_Vst_ProcessContext* context = nullptr) {
         Stereo out;
         out.Resize(music.size());
         for (std::size_t at = 0; at < music.size(); at += 512) {
             const int count = static_cast<int>(std::min<std::size_t>(512, music.size() - at));
             Changes changes;
             if (lane >= 0.0) changes.Ramp(id, lane, count - 1, lane);
-            plugin.Play(music.left.data() + at, music.right.data() + at, out.left.data() + at, out.right.data() + at, count, &changes);
+            plugin.Play(music.left.data() + at, music.right.data() + at, out.left.data() + at, out.right.data() + at, count, &changes,
+                        nullptr, context);
         }
         return out;
+    }
+    /// The window goes away, as a user closes it; the instance plays on.
+    void CloseView() {
+        if (view != nullptr) {
+            view->lpVtbl->removed(view);
+            view->lpVtbl->setFrame(view, nullptr);
+            view->lpVtbl->release(view);
+            view = nullptr;
+        }
+        if (frame.window != nullptr) {
+            DestroyWindow(frame.window);
+            frame.window = nullptr;
+        }
     }
     void Close() {
         if (view != nullptr) {
@@ -9053,6 +9166,262 @@ void CheckMorphWindow(Module& module, HostContext& host) {
            "S-01 the window follows Morph's lane told only to the processor (shown %.2f), no edit for the host %d; F-10 Capture with "
            "Expression -> Morph shows where the pedal stands (%.2f)",
            followed, follows, by_pedal);
+    // ---- the review of the fixes (9f8b3c8..9c29d8b) -----------------------------------------------------------------
+    const auto apply_pattern = [](MorphWindow& window) {
+        ClickAt(window.child, 600, 71);             // Patterns
+        ClickAt(window.child, 510, 115);            // Ping Pong
+        ClickAt(window.child, 1030, 367);           // Apply
+        ClickAt(window.child, 798, 72);             // Morph
+    };
+    // R-01: an edit by hand (a pattern applied) over Morph at A, then a point of the lane where Morph stands - told only to
+    // the processor with the window open, the same with the window closed and the project saved at once, or told only
+    // to the controller: the edit stays - the sound and the project of no point at all.
+    int edits_kept = 0;
+    bool edit_heard = false;
+    std::string edit_apart;
+    {
+        // mode 0: no point; 1: processor, window open; 2: processor, window closed, saved at once; 3: controller; 4: no
+        // edit and no point.
+        const auto edit_then_point = [&](int mode, std::vector<unsigned char>* saved) {
+            MorphWindow window;
+            Stereo out;
+            if (window.Open(module, host, with_ends)) {
+                if (mode != 4) apply_pattern(window);
+                Pump(150);
+                if (mode == 2) window.CloseView();
+                window.Play(silence, mode == 1 || mode == 2 ? 0.0 : -1.0);
+                if (mode == 3) window.plugin.controller->lpVtbl->setParamNormalized(window.plugin.controller, kExpressionParameter + 1, 0.0);
+                if (mode != 2) Pump(300);
+                *saved = window.plugin.State();
+                out = window.Play(music);
+            }
+            window.Close();
+            return out;
+        };
+        std::vector<unsigned char> saved_none, saved;
+        const Stereo none = edit_then_point(0, &saved_none);
+        for (int mode = 1; mode <= 3; ++mode) {
+            const Stereo after = edit_then_point(mode, &saved);
+            const std::size_t apart = none.size() > 0 && after.size() > 0 ? Compare(none, after).samples : 1;
+            edits_kept += apart == 0 && saved == saved_none ? 1 : 0;
+            edit_apart += std::string(edit_apart.empty() ? "" : ", ") + std::to_string(apart) + (saved == saved_none ? "" : " (project differs)");
+        }
+        edit_heard = Compare(none, edit_then_point(4, &saved)).samples > 0;
+    }
+    Report(edits_kept == 3 && edit_heard,
+           "R-01 an edit by hand over Morph stays when a point of the lane comes where Morph stands - told to the processor with "
+           "the window open or closed and saved at once, or to the controller: %d/3 the sound and project of no point (%s); the "
+           "edit is heard %d",
+           edits_kept, edit_apart.c_str(), edit_heard);
+
+    // R-02: the sweep set to 8 s (a step of Undo), then the host's lane takes Morph to B (the processor alone), then Undo:
+    // Morph stays where the lane has it (B) - the host hears nothing - and the lane at A then plays the bits of the lane
+    // at A without the Undo.
+    bool unrelated_kept = false;
+    double unrelated_shown = -1.0;
+    int unrelated_restarts = -1;
+    {
+        const auto undo_after_lane = [&](bool undo) {
+            MorphWindow window;
+            Stereo out;
+            if (window.Open(module, host, with_ends)) {
+                ClickAt(window.child, 1050, 271);   // 8 s
+                Pump(100);
+                window.Play(silence, 1.0);
+                Pump(300);
+                const int restarts = window.handler.restarts;
+                const bool undone = !undo || window.Undo();
+                Pump(150);
+                if (undo) {
+                    unrelated_shown = undone ? window.Morph() : -1.0;
+                    unrelated_restarts = window.handler.restarts - restarts;
+                }
+                out = window.Play(music, 0.0);
+            }
+            window.Close();
+            return out;
+        };
+        const Stereo undone = undo_after_lane(true);
+        unrelated_kept = undone.size() > 0 && Compare(undone, undo_after_lane(false)).samples == 0 && unrelated_shown == 1.0 && unrelated_restarts == 0;
+    }
+    Report(unrelated_kept,
+           "R-02 Undo of a step that is not Morph's after the lane took Morph to B: Morph stays at B (shown %.2f, host told %d time(s)); "
+           "the lane at A then plays the bits of the lane at A without Undo",
+           unrelated_shown, unrelated_restarts);
+
+    // R-04 and F-10 for a demo: Expression -> Morph on, a demo card - Morph shown where the pedal stands (50 %); at the heel,
+    // the window then follows Expression's lane (the processor alone) without telling the host anything.
+    double card_shown = -1.0, heel_followed = -1.0;
+    int heel_restarts = -1;
+    {
+        constexpr std::uint32_t kToMorph = 1u << 8;
+        for (const float pedal : {0.5f, 0.0f}) {
+            MorphWindow window;
+            if (window.Open(module, host, MorphStateBytes(611, a, b, 0.0f, 1, {0, 0, 0, 0}, pedal, kToMorph))) {
+                ClickAt(window.child, 888, 72);     // Demos
+                ClickAt(window.child, 570, 155);    // 01
+                Pump(150);
+                if (pedal == 0.5f) {
+                    card_shown = window.Morph();
+                } else {
+                    const int restarts = window.handler.restarts;
+                    window.Play(silence, 0.6, kExpressionParameter);
+                    Pump(300);
+                    heel_restarts = window.handler.restarts - restarts;
+                    heel_followed = window.Morph();
+                }
+            }
+            window.Close();
+        }
+    }
+    Report(card_shown == 0.5 && heel_restarts == 0 && std::fabs(heel_followed - 0.6) < 1e-6,
+           "R-04/F-10 a demo card with Expression -> Morph: Morph shown where the pedal stands (%.2f); at the heel the window "
+           "follows Expression's lane (%.2f) and tells the host nothing (%d)",
+           card_shown, heel_followed, heel_restarts);
+
+    // R-05: a sweep to B; 0.4 s in, the host recalls a project with ends and an edit by hand: the sweep's gesture ends with
+    // no value, and what is saved and plays then is the recalled project - as when no sweep ran.
+    bool recall_kept = false;
+    int recall_values = -1;
+    {
+        std::vector<unsigned char> edited;
+        {
+            MorphWindow window;
+            if (window.Open(module, host, with_ends)) {
+                apply_pattern(window);
+                Pump(150);
+                edited = window.plugin.State();
+            }
+            window.Close();
+        }
+        std::vector<unsigned char> saved[2];
+        Stereo out[2];
+        bool whole = false;
+        for (int sweep = 0; sweep < 2; ++sweep) {
+            MorphWindow window;
+            if (window.Open(module, host, with_ends)) {
+                ClickAt(window.child, 972, 271);    // 2 s
+                window.handler.Forget();
+                if (sweep == 1) ClickAt(window.child, 933, 330);    // To B
+                Pump(400);
+                const int performed = window.handler.performed;
+                window.plugin.RecallState(edited);
+                Pump(600);
+                if (sweep == 1) {
+                    recall_values = window.handler.performed - performed;
+                    whole = window.handler.begun == 1 && window.handler.ended == 1 && window.handler.in_order;
+                }
+                saved[sweep] = window.plugin.State();
+                out[sweep] = window.Play(music);
+            }
+            window.Close();
+        }
+        recall_kept = !edited.empty() && whole && recall_values == 0 && saved[1] == saved[0] && out[1].size() > 0
+            && Compare(out[1], out[0]).samples == 0;
+    }
+    Report(recall_kept,
+           "R-05 a project with ends and an edit recalled during a sweep: the gesture ends with no value (%d after the recall), the "
+           "project saved and the sound are the recalled one's",
+           recall_values);
+
+    // The window's gesture against a lane that overrides it (the processor alone, at B): while the bar is held the window
+    // keeps its value; just after it is let go too (the bar's last value is on its way); then it follows the lane.
+    bool held = false, waited = false, followed_lane = false;
+    {
+        MorphWindow window;
+        if (window.Open(module, host, with_ends)) {
+            SendMessageW(window.child, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(480, 197));
+            for (int step = 1; step <= 8; ++step) {
+                SendMessageW(window.child, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(480 + 300 * step / 8, 197));
+            }
+            const double dragged = window.Morph();
+            window.Play(silence, 1.0);
+            Pump(200);
+            held = dragged > 0.4 && dragged < 0.6 && window.Morph() == dragged;
+            SendMessageW(window.child, WM_LBUTTONUP, 0, MAKELPARAM(780, 197));
+            Stereo one_block;
+            one_block.Resize(512);
+            window.Play(one_block, 1.0);
+            Pump(60);
+            waited = window.Morph() == dragged;
+            for (int look = 0; look < 12 && window.Morph() != 1.0; ++look) {
+                window.Play(one_block, 1.0);
+                Pump(120);
+            }
+            followed_lane = window.Morph() == 1.0 && window.handler.begun == 1 && window.handler.ended == 1 && window.handler.in_order;
+        }
+        window.Close();
+    }
+    Report(held && waited && followed_lane,
+           "Morph's bar against a lane that overrides it: held, the window keeps its value %d; just let go too %d; then it follows "
+           "the lane, one whole gesture for the host %d",
+           held, waited, followed_lane);
+
+    // The host gives the controller another handler during a sweep: the new one gets a whole gesture (X5 of the review).
+    bool handed_over = false;
+    {
+        Handler second;
+        MorphWindow window;
+        if (window.Open(module, host, with_ends)) {
+            ClickAt(window.child, 972, 271);        // 2 s
+            ClickAt(window.child, 933, 330);        // To B
+            Pump(500);
+            window.plugin.controller->lpVtbl->setComponentHandler(window.plugin.controller, second.AsHandler());
+            Pump(2500);
+            handed_over = second.begun == 1 && second.ended == 1 && second.in_order;
+        }
+        window.Close();
+    }
+    Report(handed_over, "another handler during a sweep gets one whole gesture of Morph's");
+
+    // S-04: Host sync on, the host's time signature 3/4 at 120 BPM: a sweep of 1 bar takes 1.5 s; when the host gives no
+    // time signature any more, 2 s (4/4).
+    double in_three = -1.0, in_four = -1.0;
+    {
+        auto synced = with_ends;
+        synced[StateBytes(611, false, 0, std::vector<ControlBytes>(8)).size() - 4] = 1;     // Sync to host: on
+        MorphWindow window;
+        if (window.Open(module, host, synced)) {
+            Stereo one_block;
+            one_block.Resize(512);
+            Steinberg_Vst_ProcessContext context = {};
+            context.state = Steinberg_Vst_ProcessContext_StatesAndFlags_kTempoValid | Steinberg_Vst_ProcessContext_StatesAndFlags_kTimeSigValid;
+            context.sampleRate = 48000.0;
+            context.tempo = 120.0;
+            context.timeSigNumerator = 3;
+            context.timeSigDenominator = 4;
+            LARGE_INTEGER frequency = {};
+            QueryPerformanceFrequency(&frequency);
+            const auto sweep = [&](int x, double target) {
+                LARGE_INTEGER start = {}, now = {};
+                window.handler.Forget();
+                QueryPerformanceCounter(&start);
+                ClickAt(window.child, x, 330);
+                for (;;) {
+                    MSG message;
+                    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                        TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                    QueryPerformanceCounter(&now);
+                    const double seconds = static_cast<double>(now.QuadPart - start.QuadPart) / static_cast<double>(frequency.QuadPart);
+                    if (window.handler.ended > 0 && window.Morph() == target) return seconds;
+                    if (seconds > 4.0) return -1.0;
+                    Sleep(1);
+                }
+            };
+            window.Play(one_block, -1.0, kExpressionParameter + 1, &context);
+            ClickAt(window.child, 884, 301);        // 1 bar
+            in_three = sweep(933, 1.0);             // To B
+            context.state = Steinberg_Vst_ProcessContext_StatesAndFlags_kTempoValid;
+            window.Play(one_block, -1.0, kExpressionParameter + 1, &context);
+            in_four = sweep(670, 0.0);              // To A
+        }
+        window.Close();
+    }
+    Report(std::fabs(in_three - 1.5) <= 0.1 && std::fabs(in_four - 2.0) <= 0.1,
+           "S-04 a sweep of 1 bar at 120 BPM with Host sync: in the host's 3/4 %.3f s (1.5), once it gives no time signature %.3f s (2)",
+           in_three, in_four);
 }
 #endif
 

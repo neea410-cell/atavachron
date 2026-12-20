@@ -3052,9 +3052,12 @@ struct Mailbox {
     ud::Patch playing = ud::BlankPatch();
     float time_scale[ud::kBands] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
     std::uint32_t edits_taken = 0;                  // of the window's changes, up to which it has taken
-    // Morph as the host's lane has moved it (0.7): how many blocks brought a value, and the value the processor wants
-    // of Morph after them - with edits_taken, for the window to follow when the host tells only the processor.
+    // Morph in the processor (0.7): how many times it moved on its grid and how many blocks brought points of its lane,
+    // the window's changes it had taken at the last of these, and where Morph is wanted after them - for the window
+    // to follow, also when the host tells only the processor.
+    std::uint32_t morph_moved = 0;
     std::uint32_t morph_heard = 0;
+    std::uint32_t morph_event_edits = 0;
     float morph_target = 0.0f;
 };
 
@@ -4033,6 +4036,7 @@ class Plugin {
         if (ExpressionMorphShown()) {               // Expression moves it: where the pedal stands
             morph_jump_ = true;
             MirrorMorph(shown_expression(), false);
+            morph_jump_ = false;                    // posted - or Morph stood there already, and RestorePoint told it
         }
     }
     void LeaveShow(int p) {
@@ -4108,12 +4112,13 @@ class Plugin {
         Gesture(kMorphParameter, t, begin || !told_open_[0], end);  // never a value outside a begun gesture
     }
     /// The window's gesture of Morph ends: its last value and the end of the gesture - always, also when the ends went
-    /// away meanwhile (a project recalled during a sweep) or Expression took Morph over: no gesture is left open.
-    void EndMorphInWindow() {
+    /// away meanwhile or Expression took Morph over: no gesture is left open. `with_value` false: the gesture was cut
+    /// short (a project recalled, an edit, another preset): only its end - what is there now is not the sweep's.
+    void EndMorphInWindow(bool with_value = true) {
         if (!told_open_[0] || handler_ == nullptr) {
             return;                                 // nothing begun
         }
-        if (Morph().Ready() && !ExpressionMorphShown()) {
+        if (with_value && Morph().Ready() && !ExpressionMorphShown()) {
             MorphInWindow(morph_position(), false, true);
             return;
         }
@@ -4122,35 +4127,48 @@ class Plugin {
         told_wait_[0] = 0;
     }
     float morph_position() const { return compare_.morph.position; }
-    /// Where the processor's Morph has gone by the host's lane: the window's draft follows it, as automation that plays
-    /// (no step of Undo, the project not marked changed) - also when the host tells only the processor, so that what is
-    /// saved is what plays. Only once the processor has taken all the window has handed over, never while the window's
-    /// own gesture is open, and not until the processor has the gesture's last value (a few looks at most: a host
-    /// whose lane overrides the window's is followed then).
+    /// Where the processor's Morph has gone: the window's draft follows it, as automation that plays (no step of Undo,
+    /// the project not marked changed) - also when the host tells only the processor, so that what is saved is what
+    /// plays. When Morph has moved there, or a point of its lane wants it elsewhere than the window has it; a point
+    /// where Morph stands moves nothing and keeps an edit by hand. Only what the processor did with all the window had
+    /// handed over: what the window did since leads - an edit by hand ends Morph's hold on the sound. Never while the
+    /// window's own gesture is open, and not until the processor has the gesture's last value (three looks at most:
+    /// a host whose lane overrides the window's is followed then).
     void SyncAppliedMorph() {
         latch_.Take();
+        const std::uint32_t moved = mail_.morph_moved;
         const std::uint32_t heard = mail_.morph_heard;
+        const std::uint32_t event_edits = mail_.morph_event_edits;
         const float target = mail_.morph_target;
-        const bool current = mail_.edits_taken == edits_;
         latch_.Give();
-        if (heard == morph_heard_seen_) {
-            return;
-        }
+        const bool new_move = moved != morph_moved_seen_;
+        const bool new_point = heard != morph_heard_seen_;
         const int lane = expression_morph_ ? 1 : 0;
-        if (told_open_[lane]) {
+        if (told_open_[lane]) {                     // the window leads while its gesture is open
+            morph_moved_seen_ = moved;
             morph_heard_seen_ = heard;
             return;
         }
-        if (!current) {
-            return;                                 // look again once the processor has it all
-        }
-        morph_heard_seen_ = heard;
-        if (told_wait_[lane] > 0) {
-            if (target != told_[lane]) {
-                --told_wait_[lane];
-                return;
+        if (told_wait_[lane] > 0) {                 // the gesture's last value on its way: a few looks at most
+            if ((new_move || new_point) && target == told_[lane]) {
+                told_wait_[lane] = 0;
+                morph_moved_seen_ = moved;
+                morph_heard_seen_ = heard;
+            } else {
+                --told_wait_[lane];                 // what came meanwhile is looked at when the wait is over
             }
-            told_wait_[lane] = 0;
+            return;
+        }
+        if (!new_move && !new_point) {
+            return;
+        }
+        morph_moved_seen_ = moved;
+        morph_heard_seen_ = heard;
+        if (event_edits != edits_) {
+            return;                                 // the window has handed over something since: that leads
+        }
+        if (!new_move && target == compare_.morph.position) {
+            return;                                 // a point where Morph stands moves nothing: an edit by hand stays
         }
         if (compare_.morph.Ready()) {
             MirrorMorph(target, false);
@@ -4241,10 +4259,17 @@ class Plugin {
             bank_view_[target.place] = target.patch;
             tempo_view_[target.place] = target.tempo;
         }
-        // Morph put back somewhere else (Undo or Redo of a sweep, a capture, a demo): the processor goes there, the
-        // host is told.
-        morph_jump_ = morph_jump_ || to.compare.morph.position != compare_.morph.position;
+        // Morph's position as its lane: a step that did not touch Morph - its position, ends or switches - leaves it
+        // where it is now, as LEVEL and the controls (the host may have moved it since). A step that did (a sweep, a
+        // capture, a demo) puts it back; then the processor goes there and the host is told.
+        const auto& stepped_to = to.compare.morph;
+        const auto& stepped_from = from.compare.morph;
+        const bool morph_stepped = stepped_to.position != stepped_from.position || stepped_to.switches != stepped_from.switches
+            || !SameSound(stepped_to.pin[0], stepped_from.pin[0]) || !SameSound(stepped_to.pin[1], stepped_from.pin[1]);
+        const float morph_kept = compare_.morph.position;
         compare_ = to.compare;
+        if (!morph_stepped) compare_.morph.position = morph_kept;
+        morph_jump_ = morph_jump_ || compare_.morph.position != morph_kept;
         expression_morph_ = to.expression_morph;
         if (target.sync != prior.sync || comparing) sync_base_ = target.sync;
         RefreshSync();
@@ -4920,10 +4945,13 @@ class Plugin {
             plugin.shown_position_[id - kFirstControlParameter].store(PositionOfNormalized(normalized), std::memory_order_relaxed);
         } else if (id == kExpressionParameter) {
             plugin.shown_expression_.store(PositionOfNormalized(normalized), std::memory_order_relaxed);
-            if (plugin.ExpressionMorphShown()) plugin.MirrorMorph(PositionOfNormalized(normalized), false);
+            if (plugin.ExpressionMorphShown() && PositionOfNormalized(normalized) != plugin.morph_position()) {
+                plugin.MirrorMorph(PositionOfNormalized(normalized), false);   // where Morph stands: nothing moves, an edit stays
+            }
         } else if (id == kMorphParameter) {
-            if (!plugin.ExpressionMorphShown()) {
-                plugin.MirrorMorph(PositionOfNormalized(normalized), false);   // automation that plays: shown, not an edit
+            // Automation that plays: shown, not an edit. A value where Morph stands moves nothing: an edit by hand stays.
+            if (!plugin.ExpressionMorphShown() && PositionOfNormalized(normalized) != plugin.morph_position()) {
+                plugin.MirrorMorph(PositionOfNormalized(normalized), false);
             }
         } else {
             return Steinberg_kInvalidArgument;
@@ -5266,8 +5294,18 @@ class Plugin {
             if (!by_expression) {                   // Expression's own value was kept with the other parameters
                 wanted_morph_.store(static_cast<float>(value), std::memory_order_relaxed);
             }
-            ++morph_heard_;                         // the host has moved Morph: the window follows (SyncAppliedMorph)
+            ++morph_heard_;                         // for the window (SyncAppliedMorph)
+            morph_event_edits_ = edits_taken_;
         }
+    }
+    /// A call with no sound to play (a flush of parameters): the window's mail first, then Morph's lane - a point the
+    /// host gives right after a project was recalled belongs to that project's Morph, not to the one before.
+    void TakeWithoutSound() {
+        if (pedal_.powered()) {
+            const float_mode::Scope flushed(true);
+            TakeMail();
+        }
+        KeepMorphLane();
     }
     /// Point `index` of Morph's lane in this block - or the window's value at its start, when no host moves Morph: its
     /// offset in the block and its value, within 0..1. False: there is no such point.
@@ -5418,6 +5456,8 @@ class Plugin {
             return;
         }
         morph_now_ = t;
+        ++morph_moved_;                             // Morph moved: the window follows (SyncAppliedMorph)
+        morph_event_edits_ = edits_taken_;
         const MorphSound sound = BlendMorph(morph_audio_, t);
         morph_raw_ = sound.patch;
         morph_tempo_ = sound.tempo;
@@ -5833,7 +5873,7 @@ class Plugin {
     void ShowPlaying(bool realtime_block = false) {
         const bool timing = realtime_block && clock_readers_.load(std::memory_order_relaxed) != 0;
         const bool changed = playing_changes_ != shown_changes_ || edits_taken_ != shown_edits_ || asked_place_ != shown_playing_place_
-            || morph_heard_ != shown_morph_heard_;
+            || morph_moved_ != shown_morph_moved_ || morph_heard_ != shown_morph_heard_;
         if ((!changed && !timing) || !latch_.Try()) {
             return;                                 // never delay audio for the editor
         }
@@ -5852,10 +5892,13 @@ class Plugin {
                 mail_.time_scale[band] = scale_[band];
             }
             mail_.edits_taken = edits_taken_;
+            mail_.morph_moved = morph_moved_;
             mail_.morph_heard = morph_heard_;
+            mail_.morph_event_edits = morph_event_edits_;
             mail_.morph_target = MorphTarget();
             shown_changes_ = playing_changes_;
             shown_edits_ = edits_taken_;
+            shown_morph_moved_ = morph_moved_;
             shown_morph_heard_ = morph_heard_;
             shown_playing_place_ = asked_place_;
         }
@@ -5917,7 +5960,7 @@ class Plugin {
         const Steinberg_int32 frames = data->numSamples;
         ReadTransport(data->processContext, frames > 0 ? frames : 0);
         if (frames <= 0 || data->symbolicSampleSize != Steinberg_Vst_SymbolicSampleSizes_kSample32) {
-            KeepMorphLane();
+            TakeWithoutSound();
             return Steinberg_kResultOk;
         }
         const float* in[2] = {nullptr, nullptr};
@@ -5933,7 +5976,7 @@ class Plugin {
             }
         }
         if (out[0] == nullptr && out[1] == nullptr) {
-            KeepMorphLane();
+            TakeWithoutSound();
             return Steinberg_kResultOk;
         }
 
@@ -6093,7 +6136,8 @@ class Plugin {
     bool told_open_[2] = {};
     float told_[2] = {};
     int told_wait_[2] = {};
-    std::uint32_t morph_heard_seen_ = 0;            // ... and the processor's count of the host's values, as last seen
+    std::uint32_t morph_moved_seen_ = 0;            // ... and the processor's counts of Morph's moves and of its lane's
+    std::uint32_t morph_heard_seen_ = 0;            // blocks, as last seen
     std::wstring bank_path_;                        // the user's bank: its file ...
     std::uint64_t bank_stamp_ = 0;                  // ... when it was written, as last read ...
     UserBank user_;                                 // ... and what it held then
@@ -6176,7 +6220,9 @@ class Plugin {
     Steinberg_int32 morph_lane_points_ = 0;
     bool morph_window_point_ = false;               // ... or none, and the window's value at the block's start
     double morph_window_value_ = 0.0;
-    std::uint32_t morph_heard_ = 0;                 // blocks in which the host's lane gave Morph a value
+    std::uint32_t morph_moved_ = 0;                 // how many times Morph moved on its grid ...
+    std::uint32_t morph_heard_ = 0;                 // ... how many blocks brought points of the lane that moves it ...
+    std::uint32_t morph_event_edits_ = 0;           // ... and the window's changes taken at the last of these
     // The way through the block's points, grid point by grid point: the next point not reached yet (the cursor's) ...
     std::int64_t morph_way_clock_ = 0;              // the grid's clock at the block's start
     Steinberg_int32 morph_cursor_ = 0;
@@ -6203,7 +6249,7 @@ class Plugin {
     bool reload_ = false;                           // a project was loaded: its patch is to be chosen again
     std::uint32_t edits_taken_ = 0;
     std::uint32_t playing_changes_ = 0, shown_changes_ = 0xFFFFFFFFu, shown_edits_ = 0xFFFFFFFFu;
-    std::uint32_t shown_morph_heard_ = 0;
+    std::uint32_t shown_morph_moved_ = 0, shown_morph_heard_ = 0;
     int shown_playing_place_ = -1;
     int asked_place_ = 0;                           // the patch the pedal was asked for last ...
     bool asking_ = false;                           // ... and it has not arrived there yet
@@ -15019,10 +15065,12 @@ class TapView final : public EditorSurface {
         if (action == 13) return Deck(kDeckWidth / 2 - 53, 267, 106, 34);
         return Deck(kDeckWidth - 246 + (action - 14) * 58, 233, 55, 26);      // 14..17: 1, 2, 4 and 8 bars
     }
-    void StopSweep() {
+    /// `cut`: the sweep stops because something else changed (a project recalled, an edit, another preset, the panel
+    /// closed): its gesture ends without a last value.
+    void StopSweep(bool cut = false) {
         if (!running_) return;
         running_ = false;
-        EndMorphGesture();
+        EndMorphGesture(cut);
         plugin_.EndStep();
         Redraw();
     }
@@ -15031,15 +15079,15 @@ class TapView final : public EditorSurface {
         plugin_.MorphInWindow(fraction, !morph_gesture_, false);
         morph_gesture_ = true;
     }
-    void EndMorphGesture() {
+    void EndMorphGesture(bool cut = false) {
         if (!morph_gesture_) return;
         morph_gesture_ = false;
-        plugin_.EndMorphInWindow();
+        plugin_.EndMorphInWindow(!cut);
     }
     void SweepTick() {
         if (!running_) return;
         if (plugin_.shown_place() != sweep_place_ || !panel_open_ || plugin_.EditRevision() != sweep_revision_) {
-            StopSweep();
+            StopSweep(true);
             return;
         }
         // The sweep ends on the tick nearest its end, not the first after it: within half a tick either way (the

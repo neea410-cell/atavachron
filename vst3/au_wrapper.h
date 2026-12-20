@@ -428,20 +428,23 @@ class Unit {
         }
         bypass_ = controller_->lpVtbl->getParamNormalized(controller_, kBypassParameter) >= 0.5;
     }
-    /// The plug-in has changed values of its own (restartComponent with kParamValuesChanged: Morph after Capture, Use
-    /// A/B, a demo or Undo, 0.7): the host's values follow the controller's and its listeners are told - Logic then
-    /// shows and records where Morph is. The processor has them already. A value the host has just set and the window
-    /// not yet shown is newer and stays.
+    /// The plug-in has changed Morph of its own (restartComponent with kParamValuesChanged: Capture, Use A/B, a demo or
+    /// Undo, 0.7): the host's value follows the controller's and its listeners are told - Logic then shows and records
+    /// where Morph is. The processor has it already. Morph alone: the plug-in moves no other parameter without telling
+    /// the host by an edit, and LEVEL's value in the controller is its step's, not the host's. A value the host has
+    /// just set and the window not yet shown is newer and stays - also one set while this looks (compare and swap).
     void RefreshValues() {
-        for (const Shown& shown : shown_) {
-            if (pending_[shown.index].load(std::memory_order_acquire) || to_show_[shown.index].load(std::memory_order_acquire)) {
-                continue;
-            }
-            const float value = FromNormalized(shown, controller_->lpVtbl->getParamNormalized(controller_, shown.id));
-            if (value != values_[shown.index].load(std::memory_order_relaxed)) {
-                values_[shown.index].store(value, std::memory_order_relaxed);
-                Notify(shown.id);
-            }
+        const Shown* morph = Find(kMorphParameter);
+        if (morph == nullptr) {
+            return;
+        }
+        float before = values_[morph->index].load(std::memory_order_acquire);
+        if (pending_[morph->index].load(std::memory_order_acquire) || to_show_[morph->index].load(std::memory_order_acquire)) {
+            return;
+        }
+        const float value = FromNormalized(*morph, controller_->lpVtbl->getParamNormalized(controller_, morph->id));
+        if (value != before && values_[morph->index].compare_exchange_strong(before, value, std::memory_order_acq_rel)) {
+            Notify(morph->id);
         }
     }
 
