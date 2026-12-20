@@ -498,6 +498,9 @@ as saved.</p>
 25 Legacy presets have their own Expression recipe (Tape Speed, Reverb Time, Tempo and others); in any other preset,
 click the <span class="ui">EXP</span> tag of the macros Expression should move. At 50 % – double-click the strip – every
 preset sounds as saved.</p>
+<p><span class="ui">→ Morph</span> in the strip lets Expression move Morph instead: heel at A, toe at B. Its recipe and tags
+rest meanwhile, and Morph's own lane is not heard – one source moves Morph. Without both Morph ends the switch changes nothing.
+The project keeps the switch; 0.6 opens such a project with Expression's recipe.</p>
 <figure class="panel"><img src="images/panel-expression.png" alt="Expression tags"><figcaption>A preset without a recipe: Feedback (C5) tagged for Expression; the other controls are free.</figcaption></figure>
 <h3>Routing</h3>
 <p>The Routing view shows the eight host controls the way the original hardware assigns them: each can move any one
@@ -520,9 +523,19 @@ fixed by design. The mix and the routing never change.</p>
 <figure class="panel"><img src="images/panel-morph.png" alt="The Morph page"><figcaption>Morph halfway between two captured sounds.</figcaption></figure>
 <p>A smooth move between two sounds. <span class="ui">Capture A</span> and <span class="ui">Capture B</span> take the sound you
 hear for each end, or <span class="ui">Use A/B</span> takes both compare snapshots. Drag the bar to blend, or press
-<span class="ui">‹ To A</span> / <span class="ui">To B ›</span> to sweep in 0.5, 2 or 8 seconds; <span class="ui">Stop</span>
-halts a sweep. Switches and routing cannot blend, so they change <b>at start</b>, at the <b>midpoint</b> or <b>at end</b> -
-you choose. Morph edits the current preset only, and undo restores it. <span class="ui">Clear</span> forgets both ends.</p>
+<span class="ui">‹ To A</span> / <span class="ui">To B ›</span> to sweep in 0.5, 2 or 8 seconds or in 1, 2, 4 or 8 bars – of
+the host's tempo with Host sync, else of the preset's; <span class="ui">Stop</span> halts a sweep. Switches and routing cannot
+blend, so they change <b>at start</b>, at the <b>midpoint</b> or <b>at end</b> - you choose. Morph edits the current preset
+only, and undo restores it. <span class="ui">Clear</span> forgets both ends.</p>
+<p>The bar is the host's <b>Morph</b> parameter. Draw a line on its automation lane and the blend follows it exactly – the
+same in playback and in an offline export, with the window open or closed, at any buffer size. While the host records
+automation, dragging the bar or a sweep is written to the lane. Morph moves the sound of the preset, not the macros or
+Expression: they keep their own lanes. An edit of the sound, another preset, A/B or undo lets the preset's draft play again
+until Morph moves next.</p>
+<p><b>Morph and the processor.</b> While Morph moves – the bar, a sweep, a sloping lane or Expression – this instance works
+out the blend every 5 ms and takes more processor time: in our measurements about a third more, with every tap changing at
+once, and never twice as much. Standing still, Morph costs nothing: without both ends, at rest or on a flat stretch of the
+lane the plug-in works exactly as without Morph. Several instances morphing at the same moment add up.</p>
 <h3>Demos</h3>
 <figure class="panel"><img src="images/panel-demos.png" alt="The Demos page"><figcaption>Afterhours: twelve performances with two morph scenes each.</figcaption></figure>
 <p><b>Afterhours</b> is a set of 12 performances with 24 morph scenes. Click a card to load the sound with both Morph
@@ -538,6 +551,7 @@ play. Undo returns to the previous sound; your saved presets are never overwritt
     <tr><td>Level</td><td>Output, −20 to +6 dB in steps of 0.5 dB</td></tr>
     <tr><td>Control 1–8</td><td>the macros or the assigned parameters; each one's name says what it moves</td></tr>
     <tr><td>Expression</td><td>the pedal; at 50 % the preset sounds as saved</td></tr>
+    <tr><td>Morph</td><td>from end A (0 %) to end B (100 %); "—" without both ends, "by Expression" while Expression moves it</td></tr>
   </tbody>
 </table>
 <p>The names of Control 1–8 follow their assignments, so the host's automation lanes read "Control 1: Space" or
