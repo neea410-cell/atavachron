@@ -183,7 +183,7 @@ constexpr Time CurrentTime = 0;
 constexpr unsigned XC_X_cursor = 0, XC_bottom_right_corner = 14, XC_fleur = 52, XC_hand2 = 60, XC_left_ptr = 68, XC_xterm = 152;
 // Key symbols (keysymdef.h)
 constexpr KeySym XK_BackSpace = 0xff08, XK_Tab = 0xff09, XK_Return = 0xff0d, XK_Escape = 0xff1b, XK_Home = 0xff50,
-                 XK_Up = 0xff52, XK_Down = 0xff54, XK_Page_Up = 0xff55, XK_Page_Down = 0xff56, XK_End = 0xff57,
+                 XK_Left = 0xff51, XK_Up = 0xff52, XK_Right = 0xff53, XK_Down = 0xff54, XK_Page_Up = 0xff55, XK_Page_Down = 0xff56, XK_End = 0xff57,
                  XK_KP_Enter = 0xff8d, XK_Delete = 0xffff, XK_ISO_Left_Tab = 0xfe20;
 
 /// Xlib's functions the window calls, found in libX11.so.6 the first time a window opens.

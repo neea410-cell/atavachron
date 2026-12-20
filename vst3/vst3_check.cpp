@@ -4862,6 +4862,31 @@ void CheckUserPatches(Module& module, HostContext& host, const Paths& paths) {
     view->lpVtbl->onKeyDown(view, 0, kKeyReturn, 0);
     Pump(100);
     const bool renamed = SlotOf(paths.bank, 0).name == u"Lead" && label_of(u1) == "U1 Lead";
+    // The name field edits as a standard one. Right ends the initial selection at the end; Left at the start;
+    // Home, End, Backspace and Delete act at the caret; Shift extends the selection.
+    constexpr int kLeftKey = 11, kRightKey = 13, kBackKey = 1, kDeleteKey = 22, kShift = 1;
+    const auto press = [&](int code, int modifiers = 0) { view->lpVtbl->onKeyDown(view, 0, code, modifiers); };
+    ClickAt(child, kNameX, kTopMiddle);
+    ClickAt(child, ActionX(2), kActionY);
+    press(kRightKey);
+    TypeKeys(view, "1");
+    press(kKeyReturn);
+    Pump(100);
+    const bool appended = SlotOf(paths.bank, 0).name == u"Lead1";
+    ClickAt(child, kNameX, kTopMiddle);
+    ClickAt(child, ActionX(2), kActionY);
+    press(kLeftKey);
+    TypeKeys(view, "X");                            // XLead1
+    press(kKeyHome);
+    press(kRightKey, kShift);                       // "X" selected
+    press(kDeleteKey);                              // Lead1
+    press(kKeyEnd);
+    press(kBackKey);                                // Lead
+    press(kKeyReturn);
+    Pump(100);
+    const bool edited_in_place = SlotOf(paths.bank, 0).name == u"Lead" && label_of(u1) == "U1 Lead";
+    Report(appended && edited_in_place,
+           "name field: Right after the selection appends (\"Lead1\"); Left, Home, End, Shift+Right, Delete and Backspace edit at the caret");
     // Save as into U2, then Escape while the name is typed: nothing is written, U1 stays chosen.
     ClickAt(child, kNameX, kTopMiddle);
     ClickAt(child, ActionX(1), kActionY);
