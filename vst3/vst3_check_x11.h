@@ -451,10 +451,12 @@ void CheckLinuxWindow(Module& module, HostContext& host, const Paths& paths) {
         press(true);
         press(false);
         frame.Pump(450);
-        // as REAPER does: the host's window takes the focus and gives it back before the plug-in reads its events
+        // as REAPER does: the host's window takes the focus and gives it back before the plug-in reads its events -
+        // both done by the server (XSync) before the plug-in looks: a flush alone may let it see the focus away between
+        // the two, which is a real loss (once in some twenty runs on CI)
         x.X.XSetInputFocus(display, parent, x11::RevertToParent, x11::CurrentTime);
         x.X.XSetInputFocus(display, child(), x11::RevertToParent, x11::CurrentTime);
-        x.X.XFlush(display);
+        x.X.XSync(display, 0);
         frame.Pump(100);
         stroke('2');
         stroke('0');
