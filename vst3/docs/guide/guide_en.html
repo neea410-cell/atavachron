@@ -528,9 +528,12 @@ the host's tempo with Host sync, else of the preset's; <span class="ui">Stop</sp
 blend, so they change <b>at start</b>, at the <b>midpoint</b> or <b>at end</b> - you choose. Morph edits the current preset
 only, and undo restores it. <span class="ui">Clear</span> forgets both ends.</p>
 <p>The bar is the host's <b>Morph</b> parameter. Draw a line on its automation lane and the blend follows it exactly – the
-same in playback and in an offline export, with the window open or closed, at any buffer size. While the host records
+same in playback and in an offline export, with the window open or closed, at any buffer size. That holds for the VST3; an
+Audio Unit host such as Logic gives the plug-in one value per buffer, so there the blend follows the lane buffer by buffer –
+in finer steps the smaller the buffer. While the host records
 automation, dragging the bar or a sweep is written to the lane. Morph moves the sound of the preset, not the macros or
-Expression: they keep their own lanes. An edit of the sound, another preset, A/B or undo lets the preset's draft play again
+Expression: they keep their own lanes, and Host sync stays the plug-in's setting (in 0.6 Morph took it from the end it
+moved to). An edit of the sound, another preset, A/B or undo lets the preset's draft play again
 until Morph moves next.</p>
 <p><b>Morph and the processor.</b> While Morph moves – the bar, a sweep, a sloping lane or Expression – this instance works
 out the blend every 5 ms and needs more processor time: plan for up to about twice as much – with every tap changing at

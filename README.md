@@ -34,7 +34,8 @@ Get the latest build from [Releases](https://github.com/neea410-cell/atavachron/
   and GarageBand) to `~/Library/Audio/Plug-Ins/Components/`. The plug-in is not notarized by Apple, so clear macOS's
   quarantine mark once:
   `xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/Atavachron.vst3 ~/Library/Audio/Plug-Ins/Components/Atavachron.component`.
-  The Audio Unit plays the same bits as the VST3 and passes Apple's `auval`; on a Mac, Cmd does what Ctrl does elsewhere.
+  The Audio Unit plays the same bits as the VST3 and passes Apple's `auval` - only an automated Morph lane moves once per
+  buffer there, as AU hosts give one value per buffer; on a Mac, Cmd does what Ctrl does elsewhere.
 - **Linux, alpha** (`Atavachron-<version>-linux-x86_64-alpha.tar.gz`): x86-64 with glibc 2.29 or later (Ubuntu 20.04,
   Debian 11, Fedora 30 and newer) and the system's libX11 and libcairo. Copy `Atavachron.vst3` to `~/.vst3/` and rescan.
   The same plug-in, sound and presets; it passes the same automated checks and was tried in REAPER for Linux, but has
