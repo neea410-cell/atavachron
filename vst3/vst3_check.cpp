@@ -65,6 +65,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 
 #if defined(__linux__)
 #include "platform_x11.h"
@@ -7149,6 +7150,89 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
     Report(finite_blend && mid && route && one_step && round_trip && held_a && endpoint && swept && sweep_audio && timer_undo,
            "Morph: mid %d switch %d undo %d recall %d hold %d B %d sweep A %d undo %d audio %d",
            mid, route, one_step, round_trip, held_a, endpoint, swept, timer_undo, finite_blend && sweep_audio);
+    {
+        // M08: what the window does with Morph is the host's parameter 12 - a drag is one gesture (begin, perform, end),
+        // one step of Undo, and marks the project changed; the host playing its lane is none of that; Capture tells the
+        // host Morph's new value without writing automation.
+        Handler handler;
+        controller->lpVtbl->setComponentHandler(controller, handler.AsHandler());
+        const auto morph_value = [&]() { return controller->lpVtbl->getParamNormalized(controller, kExpressionParameter + 1); };
+        const auto before_drag = plugin.State();
+        const double value_before = morph_value();
+        const int dirty_before = handler.dirty;
+        handler.Forget();
+        DragFrom(child, 1075, 197, 780, 197);
+        const bool gesture = handler.begun == 1 && handler.ended == 1 && handler.performed >= 1 && handler.in_order
+            && handler.last_id == kExpressionParameter + 1 && handler.dirty > dirty_before && morph_value() < value_before;
+        const auto dragged = plugin.State();
+        const bool one_undo = ctrl_z(false) && plugin.State() == before_drag && morph_value() == value_before && ctrl_z(true)
+            && plugin.State() == dragged;
+        handler.Forget();
+        const int dirty_played = handler.dirty;
+        controller->lpVtbl->setParamNormalized(controller, kExpressionParameter + 1, 0.25);
+        Pump(60);
+        const bool played = handler.begun == 0 && handler.dirty == dirty_played && morph_value() == 0.25;
+        const int restarts_before = handler.restarts;
+        handler.Forget();
+        ClickAt(child, 528, 118);                   // Capture A
+        const bool told = handler.restarts > restarts_before && handler.begun == 0 && morph_value() == 0.0;
+        Report(gesture && one_undo && played && told,
+               "M08 Morph in the window: a drag is one gesture of parameter 12 and marks the project changed %d, one step of Undo %d; "
+               "the host's lane neither %d; Capture tells the host the new value %d",
+               gesture, one_undo, played, told);
+
+        // M10: sweeps of 0.5, 2 and 8 s and of 1, 2, 4 and 8 bars at 120 BPM end within 60 ms of their length, each
+        // one whole gesture of the host's.
+        struct Length {
+            int x, y;
+            double seconds;
+            const char* name;
+        };
+        const Length lengths[] = {{894, 271, 0.5, "0.5 s"}, {972, 271, 2.0, "2 s"}, {1050, 271, 8.0, "8 s"},
+                                  {884, 301, 2.0, "1 bar"}, {942, 301, 4.0, "2 bars"}, {1000, 301, 8.0, "4 bars"},
+                                  {1058, 301, 16.0, "8 bars"}};
+        save("morph_bars.png");
+        int on_time = 0;
+        std::string timings;
+        LARGE_INTEGER frequency = {};
+        QueryPerformanceFrequency(&frequency);
+        for (const Length& length : lengths) {
+            ClickAt(child, length.x, length.y);
+            const double target = morph_value() < 0.5 ? 1.0 : 0.0;
+            handler.Forget();
+            LARGE_INTEGER start = {}, now = {};
+            QueryPerformanceCounter(&start);
+            ClickAt(child, target == 1.0 ? 933 : 670, 330);
+            double elapsed = -1.0;
+            for (;;) {
+                MSG message;
+                while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                QueryPerformanceCounter(&now);
+                const double seconds = static_cast<double>(now.QuadPart - start.QuadPart) / static_cast<double>(frequency.QuadPart);
+                if (handler.ended > 0 && morph_value() == target) {
+                    elapsed = seconds;
+                    break;
+                }
+                if (seconds > length.seconds + 2.0) break;
+                Sleep(1);
+            }
+            const bool whole = handler.begun == 1 && handler.ended == 1 && handler.in_order && handler.last_id == kExpressionParameter + 1;
+            on_time += elapsed >= 0.0 && std::fabs(elapsed - length.seconds) <= 0.06 && whole ? 1 : 0;
+            char one[64];
+            std::snprintf(one, sizeof(one), "%s%s %.3f s%s", timings.empty() ? "" : ", ", length.name, elapsed, whole ? "" : " (gesture?)");
+            timings += one;
+        }
+        Report(on_time == 7,
+               "M10 sweeps of 0.5, 2 and 8 s and of 1, 2, 4 and 8 bars at 120 BPM: %d/7 end within 60 ms, each one whole gesture "
+               "of the host's (%s)",
+               on_time, timings.c_str());
+        controller->lpVtbl->setComponentHandler(controller, nullptr);
+        plugin.RecallState(at_start);
+        feed();
+    }
     auto damaged_pins = middle;
     damaged_pins.pop_back();
     const auto before_bad = plugin.State();
@@ -7203,6 +7287,13 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
             scenes_moved += sweep.moved > 0 ? 1 : 0;
             scenes_click = std::fmax(scenes_click, sweep.click);
             if (sweep.same != 5) scenes_apart += " [D" + std::to_string(index + 1) + " " + sweep.apart + "]";
+            // The project, for morph_check's measure of what Morph costs on the demos.
+            char name[32];
+            std::snprintf(name, sizeof(name), "morph-D%02d.state", index + 1);
+            if (std::FILE* file = std::fopen((paths.folder + kSeparator + name).c_str(), "wb")) {
+                std::fwrite(selected.data(), 1, selected.size(), file);
+                std::fclose(file);
+            }
         }
         const auto clean = hear(selected);
         ClickAt(child, 1038, 111); // Open Morph
@@ -8106,8 +8197,11 @@ int RunUnseen(const std::string& command_line, const std::string& output_path, i
 #endif  // _WIN32: the checks that drive a Win32 window
 
 /// A project with Morph's two ends: the patch at `number` as the list has it, A and B as Morph's ends, Morph at
-/// `position`, the switches at the middle. The bytes are put together here from the description (PutCompare, PutMorph).
-std::vector<unsigned char> MorphStateBytes(int number, const ud::Patch& a, const ud::Patch& b, float position) {
+/// `position`, the switches at the middle, the sweep `duration` (0..2: 0.5, 2, 8 s; 3..6: 1, 2, 4, 8 bars) and the
+/// demos' ids of SC01 (`scenes`: the preset's, Compare's, A's, B's). The bytes are put together here from the
+/// description (PutCompare, PutMorph; 0.7: MS01 after SC01, SC01 then always there, MR01 the nearest seconds).
+std::vector<unsigned char> MorphStateBytes(int number, const ud::Patch& a, const ud::Patch& b, float position, unsigned duration = 1,
+                                           std::array<unsigned char, 4> scenes = {0, 0, 0, 0}) {
     std::vector<unsigned char> bytes = StateBytes(number, false, 0, std::vector<ControlBytes>(8));
     bytes.resize(bytes.size() - 8);                 // StateBytes ends with the settings: length 4, Sync to host
     const auto compare = [](std::vector<unsigned char>& to, int other, const ud::Patch* patch) {
@@ -8141,9 +8235,19 @@ std::vector<unsigned char> MorphStateBytes(int number, const ud::Patch& a, const
     settings.insert(settings.end(), {'M', 'R', '0', '1'});
     PushFloat(settings, position);
     PushNumber(settings, 1);                        // switches at the middle
-    PushNumber(settings, 1);                        // sweep: 2 s
+    const unsigned nearest[7] = {0, 1, 2, 1, 1, 2, 2};
+    PushNumber(settings, nearest[duration < 7 ? duration : 1]);
     compare(settings, number, &a);
     compare(settings, number, &b);
+    const bool bars = duration >= 3 && duration < 7;
+    if (bars || scenes[0] || scenes[1] || scenes[2] || scenes[3]) {
+        settings.insert(settings.end(), {'S', 'C', '0', '1'});
+        settings.insert(settings.end(), scenes.begin(), scenes.end());
+    }
+    if (bars) {
+        settings.insert(settings.end(), {'M', 'S', '0', '1'});
+        PushNumber(settings, duration);
+    }
     PushNumber(bytes, static_cast<std::uint32_t>(settings.size()));
     bytes.insert(bytes.end(), settings.begin(), settings.end());
     return bytes;
@@ -8208,6 +8312,18 @@ void CheckMorph(Module& module, HostContext& host) {
             plugin.Free();
         }
     }
+
+    // 0.7's sweep in bars: MS01 after SC01 (with no demo, ids of 0), MR01 the nearest seconds; kept as it was given.
+    int bars_kept = 0;
+    for (unsigned duration = 3; duration < 7; ++duration) {
+        Instance plugin;
+        const unsigned char demo = duration == 6 ? 3 : 0;
+        const auto bars = MorphStateBytes(611, a, b, 0.25f, duration, {0, 0, demo, demo});
+        if (plugin.Make(module, host, nullptr) && plugin.RecallState(bars) && plugin.State() == bars) ++bars_kept;
+        if (plugin.component != nullptr) plugin.Free();
+    }
+    Report(bars_kept == 4, "Morph's sweep of 1, 2, 4 and 8 bars: kept in MS01 after SC01, the project read back byte for byte (%d/4)",
+           bars_kept);
 
     // M04, M06: 0 to 100 % in 4 s on each of the eight patches the sound checks use - A as the list has it, B the same
     // edited as above.

@@ -1,6 +1,6 @@
 // Morph (0.7) against 0.6.1, on Windows: what Morph costs and that standing still it changes nothing.
 //
-//   morph_check <candidate> <0.6.1> <folder>
+//   morph_check <candidate> <0.6.1> <folder> [<folder with vst3_check's morph-D01.state ... morph-D12.state>]
 //
 // M09: patch 611 at 48 kHz in blocks of 512, medians of 5 alternating passes of 60 s. Without Morph's ends, with its
 //      ends and Morph standing still, and with a lane that does not move: no more than x1.03 of 0.6.1's processor time
@@ -101,8 +101,8 @@ bool SameBits(const Stereo& one, const Stereo& other) {
 }  // namespace
 
 int main(int count, char** arguments) {
-    if (count != 4) {
-        std::printf("morph_check <candidate> <0.6.1> <folder>\n");
+    if (count != 4 && count != 5) {
+        std::printf("morph_check <candidate> <0.6.1> <folder> [<folder with morph-D01.state ...>]\n");
         return 2;
     }
     const std::string folder = arguments[3];
@@ -206,6 +206,71 @@ int main(int count, char** arguments) {
            "M09 after Morph stops (moving 20 s, then standing at B): %.3f %% of a core from a second later on, at B from the "
            "start %.3f %% (x%.3f, at most x1.03)",
            100.0 * Median(stop_after), 100.0 * Median(still_after), after_ratio);
+
+    // M03: a project of 0.7 - Morph's ends of a demo (id 3 on both), a sweep of 4 bars, Morph moved to 40 % by its
+    // parameter - opens in 0.6.1, which keeps all it knows of it (all but MS01; MR01 says 8 s) and plays its bits.
+    {
+        Instance mover;
+        std::vector<unsigned char> project;
+        if (mover.Make(candidate.module, host, nullptr) && mover.RecallState(MorphStateBytes(611, a, b, 0.0f, 5, {0, 0, 3, 3}))) {
+            mover.controller->lpVtbl->setParamNormalized(mover.controller, kExpressionParameter + 1, 0.4);
+            project = mover.State();
+        }
+        if (mover.component != nullptr) mover.Free();
+        // What 0.6.1 is to keep: the same without MS01's eight bytes.
+        std::vector<unsigned char> known = project;
+        const unsigned char ms01[4] = {'M', 'S', '0', '1'};
+        const auto record = std::search(known.begin(), known.end(), std::begin(ms01), std::end(ms01));
+        const unsigned char ab01[4] = {'A', 'B', '0', '1'};
+        const auto compare = std::search(known.begin(), known.end(), std::begin(ab01), std::end(ab01));
+        bool shaped = record != known.end() && compare != known.end() && compare - known.begin() >= 8;
+        if (shaped) {
+            const std::size_t length_at = static_cast<std::size_t>(compare - known.begin()) - 8;
+            known.erase(record, record + 8);
+            const std::uint32_t length = TakeNumber(known.data() + length_at) - 8;
+            for (int byte = 0; byte < 4; ++byte) known[length_at + byte] = static_cast<unsigned char>(length >> (8 * byte));
+        }
+        Instance old;
+        std::vector<unsigned char> kept_by_old;
+        const bool opened = old.Make(v061.module, host, nullptr) && old.RecallState(project);
+        if (opened) kept_by_old = old.State();
+        if (old.component != nullptr) old.Free();
+        const Stereo music = TestSound(48000.0, 3.0);
+        const Stereo by_new = RenderMorph(candidate.module, host, project, music, 48000.0, 512, false, MorphLane{});
+        const Stereo by_old = RenderMorph(v061.module, host, project, music, 48000.0, 512, false, MorphLane{});
+        Report(shaped && opened && kept_by_old == known && SameBits(by_new, by_old),
+               "M03 a project of 0.7 (a demo's ends, a sweep of 4 bars, Morph at 40 %%) in 0.6.1: opens %d, keeps all but MS01 %d, "
+               "plays the bits 0.7 plays %d",
+               opened, kept_by_old == known, SameBits(by_new, by_old));
+    }
+
+    // The 12 Afterhours demos (the prototype's case), as vst3_check saved them: moving all the time against standing at A.
+    if (count == 5) {
+        std::string costs;
+        double worst = 0.0, worst_core = 0.0;
+        int measured = 0;
+        for (int demo = 1; demo <= 12; ++demo) {
+            char name[32];
+            std::snprintf(name, sizeof(name), "\\morph-D%02d.state", demo);
+            const auto state = FileBytes(std::string(arguments[4]) + name);
+            if (state.empty()) continue;
+            std::vector<double> moving_runs, still_runs;
+            for (int pass = 0; pass < 3; ++pass) {
+                moving_runs.push_back(Measure(candidate, host, state, moving).sound);
+                still_runs.push_back(Measure(candidate, host, state, none).sound);
+            }
+            const double ratio = Median(moving_runs) / Median(still_runs);
+            worst = std::max(worst, ratio);
+            worst_core = std::max(worst_core, Median(moving_runs));
+            char one[48];
+            std::snprintf(one, sizeof(one), "%sD%02d x%.2f", measured ? ", " : "", demo, ratio);
+            costs += one;
+            ++measured;
+        }
+        Report(measured == 12 && worst <= 2.2 && worst_core < 0.03,
+               "M09 the 12 Afterhours demos, Morph moving all the time: at most x%.2f of standing at A and %.3f %% of a core (%s)",
+               worst, 100.0 * worst_core, costs.c_str());
+    }
 
     for (Build* build : {&candidate, &v061}) {
         Report(build->module.objects_alive == nullptr || build->module.objects_alive() == 0, "%s holds nothing at the end", build->name);

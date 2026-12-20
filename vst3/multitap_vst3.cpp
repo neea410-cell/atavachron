@@ -2125,6 +2125,19 @@ struct MixHold {
 };
 // Morph lives in the project, not the factory/user bank. Two independent pins:
 // writing the in-between sound does not move either endpoint or the Compare slot.
+// A sweep's length (MorphMemory::duration): 0, 1, 2 - 0.5, 2 and 8 s; 3 to 6 - 1, 2, 4 and 8 bars (0.7) of the host's
+// tempo, or the preset's without Host sync. MR01 keeps 0..2 (0.6 refuses more); bars are kept in MS01, and MR01 then
+// holds the nearest in seconds - at 120 BPM.
+constexpr unsigned kMorphDurations = 7;
+constexpr unsigned kMorphFirstBars = 3;
+constexpr unsigned MorphSecondsKept(unsigned duration) {
+    constexpr unsigned kNearest[kMorphDurations] = {0, 1, 2, 1, 1, 2, 2};     // 1 bar 2 s, 2 bars 4 s, 4 bars 8 s, 8 bars 16 s
+    return duration < kMorphDurations ? kNearest[duration] : 1;
+}
+constexpr int MorphBars(unsigned duration) { return duration >= kMorphFirstBars && duration < kMorphDurations ? 1 << (duration - kMorphFirstBars) : 0; }
+// What Morph costs, in the window: under its bar and in the tips of what moves it (the author's words, 0.7).
+constexpr const wchar_t* kMorphCpuNote = L"While Morph moves, this instance uses about twice the CPU. Standing still, it costs nothing.";
+
 struct MorphMemory {
     SoundSlot pin[2];
     float position = 0;
@@ -2426,12 +2439,13 @@ bool TakeCompare(const unsigned char* bytes, CompareState& compare) {
 
 // The first record is always AB01. Older v6 readers already skip unknown trailing bytes.
 constexpr int kMorphBytes = 16 + 2 * kCompareBytes;
-static_assert(kSettingsBytes + kCompareBytes + kMorphBytes + 8 <= 4096, "settings bound");
+constexpr int kBarsBytes = 8;                       // MS01: the sweep's length when it is in bars (0.7)
+static_assert(kSettingsBytes + kCompareBytes + kMorphBytes + 8 + kBarsBytes + 12 <= 4096, "settings bound");
 void PutMorph(unsigned char* at, const MorphMemory& m) {
     std::memcpy(at, "MR01", 4);
     PutFloat(at + 4, m.position);
     PutNumber(at + 8, m.switches);
-    PutNumber(at + 12, m.duration);
+    PutNumber(at + 12, MorphSecondsKept(m.duration));
     for (int i = 0; i < 2; ++i) {
         CompareState temp;
         temp.other = m.pin[i];
@@ -2454,12 +2468,13 @@ bool TakeMorph(const unsigned char* at, MorphMemory& m) {
 
 bool WriteState(Steinberg_IBStream* stream, const Kept& kept) {
     const auto& m = kept.compare.morph;
-    const bool scenes = kept.scene || kept.compare.other.scene || m.pin[0].scene || m.pin[1].scene;
+    const bool bars = MorphBars(m.duration) > 0;     // MS01 follows SC01, which is then always there (0.6 reads it at its place)
+    const bool scenes = kept.scene || kept.compare.other.scene || m.pin[0].scene || m.pin[1].scene || bars;
     const bool morph = m.Used() || scenes;
     const bool extended = morph || kept.compare.other.place >= 0 || kept.compare.hold.mask;
     const bool expression = kept.expression != 0.5f || kept.expression_macros != 0;
     const int settings = kSettingsBytes + (extended ? kCompareBytes : 0) + (morph ? kMorphBytes : 0) + (scenes ? 8 : 0)
-        + (expression ? kExpressionBytes : 0);
+        + (bars ? kBarsBytes : 0) + (expression ? kExpressionBytes : 0);
     const std::size_t edited = kept.edited_places.size(), named = kept.named_places.size();
     std::vector<unsigned char> bytes(kHeadBytes + 4 + kControls * kControlBytes + 8 + edited * kTempoEditedBytes + 8 + named * kNameBytes
                                          + 4 + settings, 0);
@@ -2509,6 +2524,11 @@ bool WriteState(Steinberg_IBStream* stream, const Kept& kept) {
         ids[5] = static_cast<unsigned char>(kept.compare.other.scene);
         ids[6] = static_cast<unsigned char>(m.pin[0].scene);
         ids[7] = static_cast<unsigned char>(m.pin[1].scene);
+    }
+    if (bars) {
+        auto* record = at + 8 + kCompareBytes + kMorphBytes + 8;
+        std::memcpy(record, "MS01", 4);
+        PutNumber(record + 4, m.duration);
     }
     if (expression) {                               // always the last record of the settings
         unsigned char* record = at + 4 + settings - kExpressionBytes;
@@ -2673,6 +2693,11 @@ bool ReadState(Steinberg_IBStream* stream, Kept& kept) {
                     read.compare.other.scene = ids[1];
                     read.compare.morph.pin[0].scene = ids[2];
                     read.compare.morph.pin[1].scene = ids[3];
+                    // 0.7: the sweep's length in bars. A length this version does not know keeps MR01's seconds.
+                    if (rest.size() >= offset + 8 + kBarsBytes && !std::memcmp(rest.data() + offset + 8, "MS01", 4)) {
+                        const std::uint32_t duration = TakeNumber(rest.data() + offset + 12);
+                        if (MorphBars(duration) > 0) read.compare.morph.duration = duration;
+                    }
                 }
                 // Expression (0.3.1): the last twelve bytes, when they are its record.
                 if (rest.size() >= kExpressionBytes && !std::memcmp(rest.data() + rest.size() - kExpressionBytes, "EX01", 4)) {
@@ -3347,6 +3372,12 @@ class Plugin {
     bool sync_host() const { return sync_host_.load(std::memory_order_relaxed); }
     /// The host's tempo as the audio thread saw it last; 0: the host gives none (or no sound has run).
     float host_bpm() const { return host_bpm_.load(std::memory_order_relaxed); }
+    /// Quarter notes in a bar, for Morph's sweeps in bars: the host's time signature with Host sync and a host that
+    /// gives one, else 4/4.
+    float bar_quarters() const {
+        const float host = host_bar_quarters_.load(std::memory_order_relaxed);
+        return sync_host() && host_bpm() > 0.0f && host > 0.0f ? host : 4.0f;
+    }
     /// The tempo a place's notes are worked out at in the window: the host's, when synced and it gives one, else the
     /// patch's own.
     float ShownBpm(int place) const {
@@ -4006,7 +4037,8 @@ class Plugin {
             m.position = static_cast<float>(side);
         } else if (action == 3) m = MorphMemory{};
         else if (action < 7) m.switches = action - 4;
-        else m.duration = action - 7;
+        else if (action < 10) m.duration = action - 7;
+        else if (action >= 14 && action < 18) m.duration = kMorphFirstBars + (action - 14);
         Post(-1, false);                            // the audio thread's ends follow; the host reads Morph anew
     }
     /// Morph moved - by the window's bar, a sweep or the host's lane: the window's draft of the preset it shows follows
@@ -5317,6 +5349,11 @@ class Plugin {
                 beat = context->projectTimeMusic;
                 rolling = (state & Steinberg_Vst_ProcessContext_StatesAndFlags_kPlaying) != 0;
             }
+            if ((state & Steinberg_Vst_ProcessContext_StatesAndFlags_kTimeSigValid) != 0 && context->timeSigNumerator > 0
+                && context->timeSigNumerator <= 64 && context->timeSigDenominator > 0 && context->timeSigDenominator <= 64) {
+                host_bar_quarters_.store(4.0f * static_cast<float>(context->timeSigNumerator) / static_cast<float>(context->timeSigDenominator),
+                                         std::memory_order_relaxed);
+            }
         }
         host_bpm_now_ = host;
         host_bpm_.store(host, std::memory_order_relaxed);
@@ -5877,6 +5914,7 @@ class Plugin {
     std::atomic<int> sample_rate_{48000};
     std::atomic<bool> sync_host_{false};            // Sync to host: the window's switch, the audio thread's to follow
     std::atomic<float> host_bpm_{0.0f};             // the host's tempo as the audio thread saw it last; 0: none
+    std::atomic<float> host_bar_quarters_{0.0f};    // ... and the quarter notes of its bar; 0: no time signature
     Latch latch_;
     Mailbox mail_;
 
@@ -9569,7 +9607,7 @@ class TapView final : public EditorSurface {
                     return hit;
                 }
                 if (deck_ == 3) {
-                    for (int i = 0; i < 14; ++i) {
+                    for (int i = 0; i < kMorphKeys; ++i) {
                         if (!Inside(MorphKey(i), x, y)) continue;
                         hit.spot = Spot::Morph;
                         hit.action = i;
@@ -13989,6 +14027,33 @@ class TapView final : public EditorSurface {
                 return {ExpressionTag(hit.control), plugin_.expression_plan(plugin_.shown_place()).macro[hit.control] != 0.f
                                                         ? L"Expression moves this macro. Click to release it."
                                                         : L"Let Expression move this macro too."};
+            case Spot::Morph: {
+                const RECT box = MorphKey(hit.action);
+                const bool ready = plugin_.Morph().Ready();
+                switch (hit.action) {
+                    case 0: return {box, L"Capture the current sound as end A."};
+                    case 1: return {box, L"Capture the current sound as end B."};
+                    case 2: return {box, L"Use the Compare A and B sounds as the two ends."};
+                    case 3: return {box, L"Forget both ends. Undo brings them back."};
+                    case 4: return {box, L"Routing, groups and switches change at the start of the way."};
+                    case 5: return {box, L"Routing, groups and switches change halfway."};
+                    case 6: return {box, L"Routing, groups and switches change at the end of the way."};
+                    case 10:
+                        return {box, ready ? L"Drag to blend A and B: the host's Morph parameter. Edits the current preset; Undo restores it. "
+                                             L"While Morph moves, this instance uses about twice the CPU."
+                                           : L"Capture a sound on each side first."};
+                    case 11:
+                    case 12:
+                        return {box, ready ? L"Sweep there in the sweep time, recorded as automation while the host writes it. "
+                                             L"While Morph moves, this instance uses about twice the CPU."
+                                           : L"Capture a sound on each side first."};
+                    case 13: return {box, L"Stop the sweep where it is."};
+                    default:
+                        return {box, hit.action < 10 ? L"Sweep in this time. While Morph moves, this instance uses about twice the CPU."
+                                                     : L"Sweep in bars of the host's tempo, or the preset's without Host sync. While "
+                                                       L"Morph moves, this instance uses about twice the CPU."};
+                }
+            }
             case Spot::PanelClose: return {PanelClose(), L"Close the automation controls.", L"Esc"};
             case Spot::Grip: return {GripBox(), L"Drag to resize. Double-click for 100%. Right-click for sizes."};
             case Spot::Sync:
@@ -14681,20 +14746,24 @@ class TapView final : public EditorSurface {
     }
     // Sweep is one undoable editor gesture. If host recall, a program change,
     // panel closure or a new gesture intervenes, never resume writing afterwards.
-    double sweep_start_ = 0, sweep_seconds_ = 0;
+    double sweep_start_ = 0, sweep_seconds_ = 0, sweep_last_tick_ = 0;
     float sweep_from_ = 0, sweep_to_ = 1;
     int sweep_place_ = -1;
     unsigned sweep_revision_ = 0;
     bool running_ = false;
+    // Morph's page: 0, 1 Capture A and B; 2 Use A/B; 3 Clear; 4..6 the switches; 7..9 0.5, 2 and 8 s; 10 the bar;
+    // 11, 12 To A and To B; 13 Stop; 14..17 1, 2, 4 and 8 bars.
+    static constexpr int kMorphKeys = 18;
     RECT MorphKey(int action) const {
         if (action == 0 || action == 1) return Deck(action ? kDeckWidth - 131 : 15, 50, 116, 28);
         if (action == 2) return Deck(kDeckWidth / 2 - 84, 50, 101, 28);
         if (action == 3) return Deck(kDeckWidth / 2 + 22, 50, 62, 28);
-        if (action < 7) return Deck(15 + (action - 4) * 78, 207, 75, 28);
-        if (action < 10) return Deck(kDeckWidth - 246 + (action - 7) * 78, 207, 75, 28);
+        if (action < 7) return Deck(15 + (action - 4) * 78, 203, 75, 26);
+        if (action < 10) return Deck(kDeckWidth - 246 + (action - 7) * 78, 203, 75, 26);
         if (action == 10) return Deck(28, 119, kDeckWidth - 56, 48);
-        if (action == 11 || action == 12) return Deck(kDeckWidth / 2 + (action == 11 ? -182 : 67), 253, 115, 37);
-        return Deck(kDeckWidth / 2 - 53, 253, 106, 37);
+        if (action == 11 || action == 12) return Deck(kDeckWidth / 2 + (action == 11 ? -182 : 67), 267, 115, 34);
+        if (action == 13) return Deck(kDeckWidth / 2 - 53, 267, 106, 34);
+        return Deck(kDeckWidth - 246 + (action - 14) * 58, 233, 55, 26);      // 14..17: 1, 2, 4 and 8 bars
     }
     void StopSweep() {
         if (!running_) return;
@@ -14719,10 +14788,17 @@ class TapView final : public EditorSurface {
             StopSweep();
             return;
         }
-        const double u = (EditorSeconds() - sweep_start_) / sweep_seconds_;
+        // The sweep ends on the tick nearest its end, not the first after it: within half a tick either way (the
+        // window's timer ticks about every 40 ms; Windows makes that some 47).
+        const double now = EditorSeconds();
+        const double tick = WithinF(static_cast<float>(sweep_last_tick_ > 0 ? now - sweep_last_tick_ : kTimerMs / 1000.0), 0.01f, 0.1f);
+        sweep_last_tick_ = now;
+        const double into = now - sweep_start_;
+        const bool last = sweep_seconds_ - into < 0.5 * tick;
+        const double u = last ? 1.0 : into / sweep_seconds_;
         const float curve = static_cast<float>(u * u * (3 - 2 * u));
-        MorphGesture(u >= 1 ? sweep_to_ : sweep_from_ + curve * (sweep_to_ - sweep_from_));
-        if (u >= 1) StopSweep();
+        MorphGesture(last ? sweep_to_ : sweep_from_ + curve * (sweep_to_ - sweep_from_));
+        if (last) StopSweep();
         Look();
     }
     void SetMorphX(int x) {
@@ -14732,7 +14808,7 @@ class TapView final : public EditorSurface {
     }
     void MorphAction(int action, int x) {
         const auto& m = plugin_.Morph();
-        if (action < 10) {
+        if (action < 10 || action >= 14) {
             plugin_.PinMorph(action);
             Redraw();
             return;
@@ -14754,21 +14830,34 @@ class TapView final : public EditorSurface {
             Look();
             return;
         }
-        sweep_seconds_ = m.duration == 0 ? .5 : m.duration == 1 ? 2.0 : 8.0;
+        sweep_seconds_ = MorphSweepSeconds(m.duration);
         running_ = true;
         sweep_start_ = EditorSeconds();
+        sweep_last_tick_ = 0;
         Redraw();
+    }
+    /// A sweep's length in seconds: 0.5, 2 or 8 - or bars at the tempo the notes play at now (the host's with Host
+    /// sync, else the preset's), in the host's time signature when it gives one, else 4/4.
+    double MorphSweepSeconds(unsigned duration) const {
+        const int bars = MorphBars(duration);
+        if (bars == 0) return duration == 0 ? .5 : duration == 2 ? 8.0 : 2.0;
+        const double bpm = state_.seen.bpm > 0.f ? state_.seen.bpm : kTempoAtFirst;
+        return bars * plugin_.bar_quarters() * 60.0 / bpm;
     }
     void PaintMorph() {
         const auto& m = plugin_.Morph();
-        const wchar_t* labels[] = {L"Capture A", L"Capture B", L"Use A/B", L"Clear", L"At start", L"Midpoint", L"At end",
-                                   L"0.5 s", L"2 s", L"8 s", L"", L"\u2039   To A", L"To B   \u203a", L"Stop"};
+        const wchar_t* labels[kMorphKeys] = {L"Capture A", L"Capture B", L"Use A/B", L"Clear", L"At start", L"Midpoint", L"At end",
+                                             L"0.5 s", L"2 s", L"8 s", L"", L"\u2039   To A", L"To B   \u203a", L"Stop",
+                                             L"1 bar", L"2 bars", L"4 bars", L"8 bars"};
         face_ = V::UiCell;
-        for (int i = 0; i < 14; ++i) {
+        for (int i = 0; i < kMorphKeys; ++i) {
             if (i == 10) continue;
+            const bool duration = i < 14 ? i == 7 + static_cast<int>(m.duration) && m.duration < kMorphFirstBars
+                                         : i == 11 + static_cast<int>(m.duration);
             const bool active = (i < 2 && m.pin[i].place >= 0) || (i == 4 + static_cast<int>(m.switches))
-                || (i == 7 + static_cast<int>(m.duration)) || (running_ && (i == 13 || i == 11 + static_cast<int>(sweep_to_)));
-            const bool disabled = (i == 2 && !plugin_.HaveOther()) || (i == 3 && !m.Used()) || (i > 10 && !m.Ready()) || (i == 13 && !running_);
+                || duration || (running_ && (i == 13 || i == 11 + static_cast<int>(sweep_to_)));
+            const bool disabled = (i == 2 && !plugin_.HaveOther()) || (i == 3 && !m.Used()) || (i > 10 && i < 14 && !m.Ready())
+                || (i == 13 && !running_);
             const RECT box = MorphKey(i);
             if (disabled) VWrite(labels[i], box, DimInkColour(), kCentred);
             else DeckKey(box, labels[i], active, hover_.spot == Spot::Morph && hover_.action == i);
@@ -14800,8 +14889,7 @@ class TapView final : public EditorSurface {
         face_ = V::UiSmall;
         VWrite(L"SWITCHES & ROUTING", Deck(15, 174, 238, 25), FaintInkColour(), kLeft);
         VWrite(L"SWEEP TIME", Deck(kDeckWidth - 246, 174, 231, 25), FaintInkColour(), kLeft);
-        DeckNote(m.Ready() ? L"Drag to blend or sweep to a pin. Editing the current preset only. Undo restores it."
-                                   : L"Capture a sound on each side, or use both snapshots from Compare A/B.");
+        DeckNote(m.Ready() ? kMorphCpuNote : L"Capture a sound on each side, or use both snapshots from Compare A/B.");
     }
 
     RECT VariationKey(int key) const {
