@@ -264,6 +264,11 @@ int main(int count, char** arguments) {
             if (found != edited_bytes.end()) std::copy(new_patch.begin(), new_patch.end(), found);
             projects.push_back({"611 with Morph's ends, moved to 40 %, then edited", edited_bytes});
         }
+        // 0.7's own: a demo's ends with a sweep of 4 bars (MS01 after SC01), and Expression -> Morph (bit 8 of EX01).
+        // 0.6.0 keeps what it knows of them; the candidate reopens what 0.6.0 saved.
+        projects.push_back({"611 with a demo's ends and a sweep of 4 bars (0.7)", MorphStateBytes(611, end_a, end_b, 0.0f, 5, {0, 0, 3, 3})});
+        projects.push_back({"611 with Expression -> Morph at 30 % (0.7)",
+                            MorphStateBytes(611, end_a, end_b, 0.3f, 1, {0, 0, 0, 0}, 0.3f, 1u << 8)});
     }
 
     // ---- S01, S02, S05, A01 at 48 kHz: each project as each old build saved it ------------------------------------------

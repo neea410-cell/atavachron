@@ -158,7 +158,10 @@ int main(int count, char** arguments) {
     at_b.drawn = true;
     at_b.value = [](std::size_t) { return 1.0; };
 
+    // One core, high priority: the passes alternate builds on the same core, so a move between cores does not show
+    // as a difference of a few per cent.
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(1) << 1);
     struct Way {
         const char* name;
         const std::vector<unsigned char>* state;
