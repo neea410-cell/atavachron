@@ -48,6 +48,7 @@
 #include <cwchar>
 #include <initializer_list>
 #include <new>
+#include <optional>
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -144,6 +145,22 @@ inline std::uint64_t NowMs() {
 namespace os {
 
 enum class Read { Ok, Missing, Failed };
+enum class LockResult { Acquired, Busy, Failed };
+#ifdef ATAVACHRON_BANK_CHECK
+namespace bank_check {
+enum class Stage { Read, Backup, Partial, Sync, Replace, Committed };
+thread_local bool (*fault)(Stage) = nullptr;
+bool Fault(Stage stage) { return fault && fault(stage); }
+}
+#endif
+
+// A distinct staging name avoids touching a file left behind by a terminated writer.
+std::wstring StageName(const std::wstring& path, unsigned long process) {
+    static std::atomic<unsigned> sequence{0};
+    const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+    return path + L".txn." + std::to_wstring(process) + L"." + std::to_wstring(tick)
+        + L"." + std::to_wstring(sequence.fetch_add(1, std::memory_order_relaxed));
+}
 
 #if defined(_WIN32)
 constexpr wchar_t kSeparator = L'\\';
@@ -188,26 +205,60 @@ Read ReadWhole(const std::wstring& path, std::vector<unsigned char>& bytes, std:
     return read ? Read::Ok : Read::Failed;
 }
 
+// The lock lives beside the bank, never on the file replaced by a transaction.
+class BankLock {
+  public:
+    BankLock() = default;
+    BankLock(const BankLock&) = delete;
+    BankLock& operator=(const BankLock&) = delete;
+    ~BankLock() { if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_); }
+    LockResult Try(const std::wstring& bank) {
+        file_ = CreateFileW((bank + L".lock").c_str(), GENERIC_READ | GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file_ == INVALID_HANDLE_VALUE) return LockResult::Failed;
+        OVERLAPPED at = {};
+        if (LockFileEx(file_, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &at)) return LockResult::Acquired;
+        return GetLastError() == ERROR_LOCK_VIOLATION ? LockResult::Busy : LockResult::Failed;
+    }
+  private:
+    HANDLE file_ = INVALID_HANDLE_VALUE;
+};
+
 /// A file written whole beside its place and then put there, so that a reader finds the old one or the new one, never
 /// half of each. The file beside is held alone from Begin on: another writer of the same file fails meanwhile.
 class Replacement {
   public:
     ~Replacement() { Abandon(); }
-    bool Begin(const std::wstring& path) {
+    bool Begin(const std::wstring& path, bool unique = false) {
         path_ = path;
-        beside_ = path + L".new";
-        file_ = CreateFileW(beside_.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        beside_ = unique ? StageName(path, GetCurrentProcessId()) : path + L".new";
+        file_ = CreateFileW(beside_.c_str(), GENERIC_WRITE, 0, nullptr, unique ? CREATE_NEW : CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
         return file_ != INVALID_HANDLE_VALUE;
     }
-    bool Commit(const unsigned char* bytes, std::size_t count) {
+    bool Commit(const unsigned char* bytes, std::size_t count, [[maybe_unused]] bool bank = false) {
         if (file_ == INVALID_HANDLE_VALUE) {
             return false;
         }
         DWORD written = 0;
-        const bool whole = WriteFile(file_, bytes, static_cast<DWORD>(count), &written, nullptr) && written == count && FlushFileBuffers(file_);
+#ifdef ATAVACHRON_BANK_CHECK
+        if (bank && bank_check::Fault(bank_check::Stage::Partial)) {
+            WriteFile(file_, bytes, static_cast<DWORD>(count / 2), &written, nullptr);
+            return false;
+        }
+#endif
+        const bool whole = WriteFile(file_, bytes, static_cast<DWORD>(count), &written, nullptr) && written == count
+#ifdef ATAVACHRON_BANK_CHECK
+            && (!bank || !bank_check::Fault(bank_check::Stage::Sync))
+#endif
+            && FlushFileBuffers(file_);
         CloseHandle(file_);
         file_ = INVALID_HANDLE_VALUE;
-        if (!whole || !MoveFileExW(beside_.c_str(), path_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        if (!whole
+#ifdef ATAVACHRON_BANK_CHECK
+            || (bank && bank_check::Fault(bank_check::Stage::Replace))
+#endif
+            || !MoveFileExW(beside_.c_str(), path_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             DeleteFileW(beside_.c_str());
             return false;
         }
@@ -356,31 +407,54 @@ Read ReadWhole(const std::wstring& path, std::vector<unsigned char>& bytes, std:
     return read_all ? Read::Ok : Read::Failed;
 }
 
+class BankLock {
+  public:
+    BankLock() = default;
+    BankLock(const BankLock&) = delete;
+    BankLock& operator=(const BankLock&) = delete;
+    ~BankLock() { if (file_ >= 0) close(file_); }
+    LockResult Try(const std::wstring& bank) {
+        file_ = open(Utf8(bank + L".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (file_ < 0) return LockResult::Failed;
+        if (flock(file_, LOCK_EX | LOCK_NB) == 0) return LockResult::Acquired;
+        return errno == EWOULDBLOCK || errno == EAGAIN ? LockResult::Busy : LockResult::Failed;
+    }
+  private:
+    int file_ = -1;
+};
+
 /// A file written whole beside its place and then put there (rename is atomic), so that a reader finds the old one or
 /// the new one, never half of each. The file beside is locked from Begin on: another writer of the same file fails
 /// meanwhile, as on Windows.
 class Replacement {
   public:
     ~Replacement() { Abandon(); }
-    bool Begin(const std::wstring& path) {
+    bool Begin(const std::wstring& path, bool unique = false) {
         path_ = Utf8(path);
-        beside_ = path_ + ".new";
-        file_ = open(beside_.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+        beside_ = unique ? Utf8(StageName(path, static_cast<unsigned long>(getpid()))) : path_ + ".new";
+        file_ = open(beside_.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | (unique ? O_EXCL : 0), 0644);
         if (file_ < 0) {
             return false;
         }
         if (flock(file_, LOCK_EX | LOCK_NB) != 0 || ftruncate(file_, 0) != 0) {
+            if (unique) unlink(beside_.c_str());
             close(file_);
             file_ = -1;
             return false;
         }
         return true;
     }
-    bool Commit(const unsigned char* bytes, std::size_t count) {
+    bool Commit(const unsigned char* bytes, std::size_t count, [[maybe_unused]] bool bank = false) {
         if (file_ < 0) {
             return false;
         }
         std::size_t done = 0;
+#ifdef ATAVACHRON_BANK_CHECK
+        if (bank && bank_check::Fault(bank_check::Stage::Partial)) {
+            write(file_, bytes, count / 2);
+            return false;
+        }
+#endif
         while (done < count) {
             const ssize_t part = write(file_, bytes + done, count - done);
             if (part <= 0) {
@@ -391,7 +465,15 @@ class Replacement {
             }
             done += static_cast<std::size_t>(part);
         }
-        const bool whole = done == count && fsync(file_) == 0 && rename(beside_.c_str(), path_.c_str()) == 0;
+        const bool whole = done == count
+#ifdef ATAVACHRON_BANK_CHECK
+            && (!bank || !bank_check::Fault(bank_check::Stage::Sync))
+#endif
+            && fsync(file_) == 0
+#ifdef ATAVACHRON_BANK_CHECK
+            && (!bank || !bank_check::Fault(bank_check::Stage::Replace))
+#endif
+            && rename(beside_.c_str(), path_.c_str()) == 0;
         if (!whole) {
             unlink(beside_.c_str());
         }
@@ -2600,8 +2682,11 @@ std::wstring BankPath() {
     const std::wstring before = config + s + L"MultiTap Delay" + s + L"user.bank";
     if (!os::Exists(folder) && (os::Exists(before) || os::Exists(before + L".favorites"))) {
         MakeFoldersFor(bank);
-        os::CopyIfAbsent(before, bank);
-        os::CopyIfAbsent(before + L".favorites", bank + L".favorites");
+        os::BankLock lock;
+        if (lock.Try(bank) == os::LockResult::Acquired) {
+            os::CopyIfAbsent(before, bank);
+            os::CopyIfAbsent(before + L".favorites", bank + L".favorites");
+        }
     }
     return bank;
 }
@@ -2609,63 +2694,121 @@ std::wstring BankPath() {
 /// When the file was written last; zero when there is none.
 std::uint64_t BankStamp(const std::wstring& path) { return os::Stamp(path); }
 
-/// The bank from its file. No file: an empty bank, and true. False: the file is there but cannot be read or is no bank
-/// - `bank` is then untouched.
-bool LoadBank(const std::wstring& path, UserBank& bank) {
-    if (path.empty()) {
-        return false;
-    }
-    std::vector<unsigned char> bytes;
-    const os::Read read = os::ReadWhole(path, bytes, 1u << 24);
-    if (read == os::Read::Missing) {
-        bank = UserBank{};
-        return true;
-    }
-    if (read != os::Read::Ok || bytes.size() < 16 || std::memcmp(bytes.data(), "UDUB", 4) != 0 || TakeNumber(bytes.data() + 4) < 1) {
-        return false;
-    }
-    const std::uint32_t count = TakeNumber(bytes.data() + 8), record = TakeNumber(bytes.data() + 12);
-    if (record < static_cast<std::uint32_t>(kSlotFirstBytes) || count > 4096 || 16 + static_cast<std::uint64_t>(count) * record > bytes.size()) {
-        return false;
-    }
+enum class BankResult { Ok, Missing, Unreadable, Unsupported, Busy, Conflict, BackupFailed, WriteFailed };
+
+// Accept only the two known, complete layouts for writing. Never drop trailing bytes or unknown fields.
+BankResult ReadBank(const std::wstring& path, UserBank& bank, std::vector<unsigned char>& bytes) {
+    if (path.empty()) return BankResult::Unreadable;
+#ifdef ATAVACHRON_BANK_CHECK
+    if (os::bank_check::Fault(os::bank_check::Stage::Read)) return BankResult::Unreadable;
+#endif
+    const auto read = os::ReadWhole(path, bytes, 1u << 24);
+    if (read == os::Read::Missing) return BankResult::Missing;
+    if (read != os::Read::Ok) return BankResult::Unreadable;
+    if (bytes.size() < 16 || std::memcmp(bytes.data(), "UDUB", 4) != 0) return BankResult::Unsupported;
+    const auto version = TakeNumber(bytes.data() + 4);
+    const auto count = TakeNumber(bytes.data() + 8);
+    const auto record = TakeNumber(bytes.data() + 12);
+    if ((version != 1 && version != 2) || count != kUserPlaces
+            || record != static_cast<unsigned>(version == 1 ? kSlotFirstBytes : kSlotBytes)
+            || bytes.size() != 16 + static_cast<std::size_t>(count) * record) return BankResult::Unsupported;
     UserBank taken;
-    for (std::uint32_t index = 0; index < count && index < static_cast<std::uint32_t>(kUserPlaces); ++index) {
-        const unsigned char* at = bytes.data() + 16 + index * record;
-        UserSlot& slot = taken.slot[index];
-        slot.used = TakeNumber(at) == 1;
+    for (unsigned index = 0; index < count; ++index) {
+        const auto* at = bytes.data() + 16 + index * record;
+        const auto used = TakeNumber(at);
+        if (used > 1) return BankResult::Unsupported;
+        auto& slot = taken.slot[index];
+        slot.used = used == 1;
         slot.name = TakeName(at + 4, kNameRoom - 1);
         slot.patch = slot.used ? TakePatch(at + 4 + 2 * kNameRoom) : ud::BlankPatch();
-        slot.tempo = slot.used && record >= static_cast<std::uint32_t>(kSlotBytes) ? TakeTempo(at + kSlotFirstBytes) : Tempo{};
+        slot.tempo = slot.used && version == 2 ? TakeTempo(at + kSlotFirstBytes) : Tempo{};
     }
-    bank = taken;
-    return true;
+    bank = std::move(taken);
+    return BankResult::Ok;
 }
 
-/// The bank into its file, the folder made when there is none. False: it could not be written; the file is then as it
-/// was.
-bool SaveBank(const std::wstring& path, const UserBank& bank) {
-    if (path.empty()) {
-        return false;
+bool SameSlot(const UserSlot& a, const UserSlot& b) {
+    return a.used == b.used && a.name == b.name && SamePatch(a.patch, b.patch) && SameTempo(a.tempo, b.tempo);
+}
+
+void PutSlot(unsigned char* at, const UserSlot& slot) {
+    std::memset(at, 0, kSlotBytes);
+    PutNumber(at, slot.used ? 1u : 0u);
+    for (int i = 0; i < kNameRoom - 1 && i < static_cast<int>(slot.name.size()); ++i) {
+        at[4 + 2 * i] = static_cast<unsigned char>(slot.name[i] & 0xFF);
+        at[5 + 2 * i] = static_cast<unsigned char>((slot.name[i] >> 8) & 0xFF);
     }
+    PutPatch(at + 4 + 2 * kNameRoom, slot.used ? slot.patch : ud::BlankPatch());
+    PutTempo(at + kSlotFirstBytes, slot.used ? slot.tempo : Tempo{});
+}
+
+enum class BankAction { Save, Rename, Empty };
+
+// This runs on the editing thread. No host callbacks occur while the file lock is held.
+BankResult ChangeBank(const std::wstring& path, bool& known, int index, const UserSlot& expected,
+                      BankAction action, const UserSlot& request, UserBank& bank, std::uint64_t& stamp) {
+    if (path.empty() || index < 0 || index >= kUserPlaces) return BankResult::WriteFailed;
     MakeFoldersFor(path);
-    std::vector<unsigned char> bytes(16 + static_cast<std::size_t>(kUserPlaces) * kSlotBytes, 0);
-    std::memcpy(bytes.data(), "UDUB", 4);
-    PutNumber(bytes.data() + 4, 2u);
-    PutNumber(bytes.data() + 8, static_cast<std::uint32_t>(kUserPlaces));
-    PutNumber(bytes.data() + 12, static_cast<std::uint32_t>(kSlotBytes));
-    for (int index = 0; index < kUserPlaces; ++index) {
-        unsigned char* at = bytes.data() + 16 + static_cast<std::size_t>(index) * kSlotBytes;
-        const UserSlot& slot = bank.slot[index];
-        PutNumber(at, slot.used ? 1u : 0u);
-        for (int sign = 0; sign < kNameRoom - 1 && sign < static_cast<int>(slot.name.size()); ++sign) {
-            at[4 + 2 * sign] = static_cast<unsigned char>(slot.name[sign] & 0xFF);
-            at[5 + 2 * sign] = static_cast<unsigned char>((slot.name[sign] >> 8) & 0xFF);
-        }
-        PutPatch(at + 4 + 2 * kNameRoom, slot.used ? slot.patch : ud::BlankPatch());
-        PutTempo(at + kSlotFirstBytes, slot.used ? slot.tempo : Tempo{});
+    os::BankLock lock;
+    switch (lock.Try(path)) {
+        case os::LockResult::Busy: return BankResult::Busy;
+        case os::LockResult::Failed: return BankResult::WriteFailed;
+        case os::LockResult::Acquired: break;
     }
-    os::Replacement file;
-    return file.Begin(path) && file.Commit(bytes.data(), bytes.size());
+    std::vector<unsigned char> original;
+    const auto status = ReadBank(path, bank, original);
+    const auto backup = path + L".bak";
+    if (status == BankResult::Missing) {
+        std::vector<unsigned char> recovery;
+        if (known || os::ReadWhole(backup, recovery, 1u << 24) != os::Read::Missing) return BankResult::Missing;
+    } else {
+        known = true;
+        if (status != BankResult::Ok) return status;
+    }
+    auto& slot = bank.slot[index];
+    if (!SameSlot(slot, expected) || (action != BankAction::Save && !slot.used)) return BankResult::Conflict;
+
+    std::vector<unsigned char> bytes(16 + static_cast<std::size_t>(kUserPlaces) * kSlotBytes, 0);
+    if (status == BankResult::Ok && TakeNumber(original.data() + 4) == 2) {
+        bytes = original;
+    } else {
+        std::memcpy(bytes.data(), "UDUB", 4);
+        PutNumber(bytes.data() + 4, 2);
+        PutNumber(bytes.data() + 8, kUserPlaces);
+        PutNumber(bytes.data() + 12, kSlotBytes);
+        for (int i = 0; i < kUserPlaces; ++i) {
+            auto* record = bytes.data() + 16 + static_cast<std::size_t>(i) * kSlotBytes;
+            PutSlot(record, bank.slot[i]);
+            if (status == BankResult::Ok) {
+                std::memcpy(record, original.data() + 16 + static_cast<std::size_t>(i) * kSlotFirstBytes, kSlotFirstBytes);
+            }
+        }
+    }
+    auto* record = bytes.data() + 16 + static_cast<std::size_t>(index) * kSlotBytes;
+    if (action == BankAction::Rename) {
+        slot.name = request.name;
+        unsigned char slot_bytes[kSlotBytes];
+        PutSlot(slot_bytes, slot);
+        std::memcpy(record + 4, slot_bytes + 4, 2 * kNameRoom);
+    } else {
+        slot = action == BankAction::Save ? request : UserSlot{};
+        PutSlot(record, slot);
+    }
+    if (status == BankResult::Ok) {
+#ifdef ATAVACHRON_BANK_CHECK
+        if (os::bank_check::Fault(os::bank_check::Stage::Backup)) return BankResult::BackupFailed;
+#endif
+        os::Replacement reserve;
+        if (!reserve.Begin(backup, true) || !reserve.Commit(original.data(), original.size())) return BankResult::BackupFailed;
+    }
+    os::Replacement write;
+    if (!write.Begin(path, true) || !write.Commit(bytes.data(), bytes.size(), true)) return BankResult::WriteFailed;
+#ifdef ATAVACHRON_BANK_CHECK
+    os::bank_check::Fault(os::bank_check::Stage::Committed);
+#endif
+    known = true;
+    stamp = BankStamp(path);
+    return BankResult::Ok;
 }
 
 /// A name as typed: spaces at its ends gone, at most kNameRoom - 1 characters.
@@ -3200,47 +3343,44 @@ class Plugin {
     /// Another plug-in - or this one in another project - may have written the user's bank: when its file is newer
     /// than what was read, it is read again. A user patch the window has not changed follows it; one it has changed
     /// keeps its changes, its star now saying how it stands against the new one. True: the bank was read again.
-    bool RefreshBank() {
-        const std::uint64_t stamp = BankStamp(bank_path_);
-        if (stamp == bank_stamp_) {
-            return false;
-        }
+    bool RefreshBank(bool force = false) {
+        const auto stamp = BankStamp(bank_path_);
+        if (!force && stamp == bank_stamp_) return false;
         UserBank read;
-        if (!LoadBank(bank_path_, read)) {
-            return false;                           // being written just now, perhaps: the next look
-        }
+        std::vector<unsigned char> bytes;
+        const auto result = ReadBank(bank_path_, read, bytes);
+        if (result == BankResult::Missing) return false;
+        bank_known_ = true;
+        if (result != BankResult::Ok) return false;
         bank_stamp_ = stamp;
         TakeBank(read);
         return true;
     }
 
-    /// The patch the window shows at `from` goes into the user's slot at `to`, with a name. The bank is read anew first
-    /// and only that slot changes in it. The place it came from is kept as before (a factory patch goes back to the
-    /// factory's: what was changed in it is in the slot now). False: the file could not be written - nothing changes.
-    bool SaveInWindow(int from, int to, const std::wstring& name) {
-        if (!IsUser(to) || from < 0 || from >= kPlaces) {
-            return false;
-        }
+    const UserSlot& SavedSlot(int place) const { return user_.slot[UserIndex(place)]; }
+    const UserSlot& SaveBase(int place) const {
+        const auto& draft = draft_base_[UserIndex(place)];
+        return draft ? *draft : SavedSlot(place);
+    }
+    BankResult bank_result() const { return bank_result_; }
+
+    bool SaveInWindow(int from, int to, const std::wstring& name, const UserSlot* seen = nullptr) {
+        if (!IsUser(to) || to >= kPlaces || from < 0 || from >= kPlaces) return false;
         ud::Patch patch = bank_view_[from];
         if (from == shown_place()) PreviewMacros(patch, tempo_view_[from], from);
         const Tempo tempo = tempo_view_[from];
-        UserBank bank = user_;
-        LoadBank(bank_path_, bank);
-        UserSlot& slot = bank.slot[UserIndex(to)];
-        slot.used = true;
-        slot.name = TidyName(name);
-        slot.patch = patch;
-        slot.tempo = tempo;
-        if (!SaveBank(bank_path_, bank)) {
-            return false;
-        }
+        UserBank bank;
+        const UserSlot request{true, TidyName(name), patch, tempo};
+        bank_result_ = ChangeBank(bank_path_, bank_known_, UserIndex(to), seen ? *seen : SaveBase(to),
+                                  BankAction::Save, request, bank, bank_stamp_);
+        if (bank_result_ != BankResult::Ok) return false;
         if (from == shown_place()) SetupMacros(false);
         LeaveShow(from);
-        bank_stamp_ = BankStamp(bank_path_);
         bank_view_[to] = patch;
         tempo_view_[to] = tempo;
         Post(to, false);
         TakeBank(bank);
+        draft_base_[UserIndex(to)].reset();
         if (from != to) {
             bank_view_[from] = Stored(from);
             tempo_view_[from] = StoredTempo(from);
@@ -3249,38 +3389,25 @@ class Plugin {
         return true;
     }
 
-    /// A user patch named anew, in the bank.
-    bool RenameInWindow(int place, const std::wstring& name) {
-        if (!user_used(place)) {
-            return false;
-        }
-        UserBank bank = user_;
-        LoadBank(bank_path_, bank);
-        if (!bank.slot[UserIndex(place)].used) {
-            return false;
-        }
-        bank.slot[UserIndex(place)].name = TidyName(name);
-        if (!SaveBank(bank_path_, bank)) {
-            return false;
-        }
-        bank_stamp_ = BankStamp(bank_path_);
+    bool RenameInWindow(int place, const std::wstring& name, const UserSlot* seen = nullptr) {
+        if (!IsUser(place) || place >= kPlaces) return false;
+        UserBank bank;
+        UserSlot request;
+        request.name = TidyName(name);
+        bank_result_ = ChangeBank(bank_path_, bank_known_, UserIndex(place), seen ? *seen : SavedSlot(place),
+                                  BankAction::Rename, request, bank, bank_stamp_);
+        if (bank_result_ != BankResult::Ok) return false;
         TakeBank(bank);
         TitlesChanged();
         return true;
     }
 
-    /// A user slot emptied, in the bank: its patch is gone - also from the window, which then plays the input alone.
-    bool ClearInWindow(int place) {
-        if (!IsUser(place)) {
-            return false;
-        }
-        UserBank bank = user_;
-        LoadBank(bank_path_, bank);
-        bank.slot[UserIndex(place)] = UserSlot{};
-        if (!SaveBank(bank_path_, bank)) {
-            return false;
-        }
-        bank_stamp_ = BankStamp(bank_path_);
+    bool ClearInWindow(int place, const UserSlot* seen = nullptr) {
+        if (!IsUser(place) || place >= kPlaces) return false;
+        UserBank bank;
+        bank_result_ = ChangeBank(bank_path_, bank_known_, UserIndex(place), seen ? *seen : SavedSlot(place),
+                                  BankAction::Empty, UserSlot{}, bank, bank_stamp_);
+        if (bank_result_ != BankResult::Ok) return false;
         LeaveShow(place);
         kept_name_[UserIndex(place)].clear();
         TakeBank(bank);
@@ -4620,6 +4747,11 @@ class Plugin {
         }
         if (place >= 0) {
             edited_[place] = !SamePatch(bank_view_[place], Stored(place)) || !SameTempo(tempo_view_[place], StoredTempo(place));
+            if (IsUser(place)) {
+                auto& base = draft_base_[UserIndex(place)];
+                if (!edited_[place]) base.reset();
+                else if (!base) base = SavedSlot(place);
+            }
         }
         latch_.Take();
         mail_.hold = compare_.hold;
@@ -4672,6 +4804,7 @@ class Plugin {
         ClearHistory();
         for (int index = 0; index < kUserPlaces; ++index) {
             kept_name_[index].clear();
+            draft_base_[index].reset();
         }
         for (std::size_t index = 0; index < kept.named_places.size(); ++index) {
             kept_name_[UserIndex(kept.named_places[index])] = kept.names[index];
@@ -4717,6 +4850,7 @@ class Plugin {
         bool was_kept[kUserPlaces];
         for (int index = 0; index < kUserPlaces; ++index) {
             was_kept[index] = !edited_[kFactoryPlaces + index];
+            if (!was_kept[index] && !draft_base_[index]) draft_base_[index] = user_.slot[index];
         }
         user_ = bank;
         for (int index = 0; index < kUserPlaces; ++index) {
@@ -4728,6 +4862,7 @@ class Plugin {
             } else {
                 edited_[place] = !SamePatch(bank_view_[place], Stored(place)) || !SameTempo(tempo_view_[place], StoredTempo(place));
             }
+            if (!edited_[place]) draft_base_[index].reset();
         }
         if (handler_ != nullptr) {
             handler_->lpVtbl->restartComponent(handler_, Steinberg_Vst_RestartFlags_kParamValuesChanged);
@@ -5329,6 +5464,9 @@ class Plugin {
     std::wstring bank_path_;                        // the user's bank: its file ...
     std::uint64_t bank_stamp_ = 0;                  // ... when it was written, as last read ...
     UserBank user_;                                 // ... and what it held then
+    bool bank_known_ = false;
+    BankResult bank_result_ = BankResult::Ok;
+    std::optional<UserSlot> draft_base_[kUserPlaces];
     std::wstring kept_name_[kUserPlaces];           // names a project brought for user patches
     Tempo tempo_view_[kPlaces];                     // every place's tempo and notes, as the window has them
 
@@ -5432,7 +5570,8 @@ Plugin::Plugin() {
     requirements_ = Face{&kRequirementsTable, this};
     bank_path_ = BankPath();
     bank_stamp_ = BankStamp(bank_path_);
-    LoadBank(bank_path_, user_);
+    std::vector<unsigned char> bank_bytes;
+    bank_known_ = ReadBank(bank_path_, user_, bank_bytes) != BankResult::Missing;
     for (int place = 0; place < kPlaces; ++place) {
         bank_view_[place] = Stored(place);
         tempo_view_[place] = StoredTempo(place);
@@ -7867,6 +8006,7 @@ class TapView final : public EditorSurface {
         int control = -1;
         int place = -1;
         bool rule_next = false;
+        std::optional<UserSlot> slot_at_open;
     };
 
     // ---- where everything is --------------------------------------------------------------------------------------------
@@ -9157,7 +9297,7 @@ class TapView final : public EditorSurface {
         if (!open) SearchFocus(false);
         list_open_ = open;
         if (open) {
-            if (plugin_.RefreshBank()) {
+            if (plugin_.RefreshBank(true)) {
                 Look();
             }
             browser_error_ = !state_.library.Load(PresetLibrary::PathFor(plugin_));
@@ -9241,7 +9381,7 @@ class TapView final : public EditorSurface {
             return;
         }
         if (!plugin_.SaveInWindow(place, place, plugin_.UserName(place))) {
-            CannotWrite();
+            CannotWrite(place);
         }
         OpenList(false);
         Look();
@@ -9272,6 +9412,7 @@ class TapView final : public EditorSurface {
         naming_to_ = to;
         naming_from_ = from;
         naming_rename_ = rename;
+        naming_base_ = rename || from != to ? plugin_.SavedSlot(to) : plugin_.SaveBase(to);
         name_text_ = rename ? plugin_.Name(from) : plugin_.DraftName(from);
         if (name_text_.empty()) {
             name_text_ = DefaultName(to);
@@ -9298,9 +9439,10 @@ class TapView final : public EditorSurface {
             if (name.empty()) {
                 name = DefaultName(naming_to_);
             }
-            const bool written = naming_rename_ ? plugin_.RenameInWindow(naming_to_, name) : plugin_.SaveInWindow(naming_from_, naming_to_, name);
+            const bool written = naming_rename_ ? plugin_.RenameInWindow(naming_to_, name, &naming_base_)
+                : plugin_.SaveInWindow(naming_from_, naming_to_, name, &naming_base_);
             if (!written) {
-                CannotWrite();
+                CannotWrite(naming_to_);
             } else if (!naming_rename_) {
                 Choose(naming_to_);
                 CommitAction();
@@ -9350,8 +9492,22 @@ class TapView final : public EditorSurface {
         }
     }
 
-    void CannotWrite() {
-        notice_ = L"The user bank could not be written: " + plugin_.bank_path();
+    void CannotWrite(int place) {
+        const auto result = plugin_.bank_result();
+        switch (result) {
+            case BankResult::Busy: notice_ = L"Bank busy. Retry the save."; break;
+            case BankResult::Conflict: {
+                wchar_t slot[16];
+                CountOf(place, slot, 16);
+                notice_ = std::wstring(slot) + L" changed. Use Save As for a copy.";
+                break;
+            }
+            case BankResult::Missing: notice_ = L"Bank missing. Check the .bak copy."; break;
+            case BankResult::Unreadable: notice_ = L"Cannot read bank. Check access."; break;
+            case BankResult::Unsupported: notice_ = L"Bank damaged or unsupported. Check .bak."; break;
+            case BankResult::BackupFailed: notice_ = L"Not saved: cannot create bank backup."; break;
+            default: notice_ = L"Bank not saved. Check access and retry."; break;
+        }
         notice_ticks_ = 125;
         Redraw();
     }
@@ -11165,6 +11321,7 @@ class TapView final : public EditorSurface {
         menu_ = Menu{};
         const int place = plugin_.shown_place();
         menu_.place = place;
+        if (IsUser(place)) menu_.slot_at_open = plugin_.SavedSlot(place);
         wchar_t count[16], line[64];
         CountOf(place, count, 16);
         if (!only_clear) {
@@ -11250,6 +11407,7 @@ class TapView final : public EditorSurface {
                 }
                 menu_ = Menu{};
                 menu_.place = hit.place;
+                if (IsUser(hit.place)) menu_.slot_at_open = plugin_.SavedSlot(hit.place);
                 wchar_t count[16], line[64];
                 CountOf(hit.place, count, 16);
                 WideFormat(line, 64, IsUser(hit.place) ? L"%ls back to the saved" : L"%ls back to the factory's", count);
@@ -11330,11 +11488,10 @@ class TapView final : public EditorSurface {
                 BeginNaming(item.value, item.value, true);
                 return;
             case Action::Clear:
-                if (!plugin_.ClearInWindow(item.value)) {
-                    CannotWrite();
-                } else {
-                    if (state_.library.star[item.value]) state_.library.SetStar(plugin_, item.value, false);
-                    if (list_open_) Results(false);
+                if (!plugin_.ClearInWindow(item.value, menu_.slot_at_open ? &*menu_.slot_at_open : nullptr)) {
+                    CannotWrite(item.value);
+                } else if (list_open_) {
+                    Results(false);
                 }
                 break;
             case Action::SwitchOn:
@@ -15113,6 +15270,7 @@ class TapView final : public EditorSurface {
     bool naming_ = false;                           // a name is typed in the patch's box ...
     int naming_to_ = 0, naming_from_ = 0;           // ... for this slot, of the patch at this place ...
     bool naming_rename_ = false;                    // ... only to rename it
+    UserSlot naming_base_;
     std::wstring name_text_;                        // what is typed so far ...
     bool name_fresh_ = false;                       // ... all of it marked: the first key replaces it
     bool keys_by_host_ = false, keys_by_window_ = false;   // which way the keys come (IPlugView::onKeyDown, or Windows)

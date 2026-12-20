@@ -4,8 +4,11 @@ name: macOS
 
 on:
   push:
-    branches: [macos]
+    branches: [macos, 'ci/0.6.1-bank-qa']
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   mac:
@@ -53,11 +56,68 @@ jobs:
         run: bash vst3/build_mac.sh --check --validate
 
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && github.ref == 'refs/heads/macos'
         with:
           name: atavachron-${{ matrix.runner }}
           path: |
             vst3/build/mac/*.txt
             vst3/build/mac/*.zip
             vst3/build/mac/check/*.png
+          if-no-files-found: warn
+
+      - uses: actions/upload-artifact@v4
+        if: always() && github.ref == 'refs/heads/ci/0.6.1-bank-qa'
+        with:
+          name: bank-qa-${{ matrix.runner }}-logs
+          path: vst3/build/mac/*.txt
+          if-no-files-found: warn
+
+  linux-bank-qa:
+    if: github.ref == 'refs/heads/ci/0.6.1-bank-qa'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: X11 test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth libx11-6 libcairo2 libxtst6 fonts-noto-core fonts-dejavu-core
+
+      - name: Zig 0.17.1
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/zig-linux.tar.xz"
+          curl -fsSL --retry 4 -o "$archive" https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $archive" | sha256sum -c -
+          tar -xJf "$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+
+      - name: Build and test Linux VST3 and bank on native filesystem
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ci-logs
+          out=$(mktemp -d "$RUNNER_TEMP/atavachron-qa.XXXXXX")
+          module="$out/Atavachron.vst3/Contents/x86_64-linux/Atavachron.so"
+          mkdir -p "$(dirname "$module")"
+          flags=(-std=c++17 -O2 -ffp-contract=off -Wall -Wextra -target x86_64-linux-gnu.2.31 -mcpu=baseline)
+          (
+            uname -a
+            stat -f -c 'Test filesystem: %T' "$out"
+            zig version
+            zig c++ "${flags[@]}" -shared -fPIC -fvisibility=hidden vst3/multitap_vst3.cpp -o "$module"
+            zig c++ "${flags[@]}" vst3/vst3_check.cpp -o "$out/vst3_check" -ldl
+            zig c++ "${flags[@]}" vst3/bank_check.cpp -o "$out/bank_check" -ldl -pthread
+          ) 2>&1 | tee ci-logs/linux-build.txt
+          code=0
+          python3 vst3/bank_check_processes.py "$out/bank_check" "$out" 2>&1 | tee ci-logs/linux-bank.txt || code=1
+          xvfb-run -a -s '-screen 0 1920x1200x24' "$out/vst3_check" "$module" "$out/check" 2>&1 | tee ci-logs/linux-vst3.txt || code=1
+          exit "$code"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bank-qa-linux-x86-64-logs
+          path: ci-logs/*.txt
           if-no-files-found: warn

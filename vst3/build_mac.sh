@@ -83,6 +83,19 @@ if [ $check = 1 ]; then
     grep '^FAIL' "$out/check.txt" || true
     echo "vst3_check ($(uname -m)): $(tail -n 1 "$out/check.txt")"
     [ $code = 0 ] || failures=$((failures + 1))
+
+    # The bank harness includes process interruption and two real process writers.
+    if [ "$(uname -m)" = arm64 ]; then bank_target=aarch64-macos.11.0; else bank_target=x86_64-macos.10.13; fi
+    if "$zig" c++ "${flags[@]}" -target "$bank_target" "$here/bank_check.cpp" -o "$out/obj/bank_check" > "$out/bank-build.txt" 2>&1 \
+        && codesign --force --sign - --timestamp=none "$out/obj/bank_check" >> "$out/bank-build.txt" 2>&1; then
+        if ! python3 "$here/bank_check_processes.py" "$out/obj/bank_check" "$out" > "$out/bank-check.txt" 2>&1; then
+            failures=$((failures + 1))
+        fi
+        echo "bank_check ($(uname -m)): $(tail -n 1 "$out/bank-check.txt")"
+    else
+        cat "$out/bank-build.txt"
+        failures=$((failures + 1))
+    fi
 fi
 
 if [ $validate = 1 ]; then

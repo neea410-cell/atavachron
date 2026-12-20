@@ -89,3 +89,19 @@ https://boosty.to/a_nee/donate (also the button and QR code in the About window)
 
 LICENSE
 Free to use - see LICENSE.txt. Third-party notices: THIRD-PARTY-NOTICES.txt.
+
+USER BANK BACKUP AND RECOVERY
+When changing an existing bank, Atavachron saves its preceding version next to
+it with the .bak suffix. The first bank creation does not produce a backup.
+A read failure or conflict does not overwrite the slot. If another instance
+changed the slot, review the current contents or use Save As to keep your draft
+separately. Atavachron does not restore the backup automatically.
+
+1. Close all audio hosts and their helper processes.
+2. Copy both the current bank (even if it is damaged) and the backup to a safe
+   directory. Keep both copies until you have verified recovery.
+3. Copy the preserved backup over the main bank, without the .bak suffix.
+4. Reopen the plug-in and check the names and sound of several presets. Do not
+   save new edits over the restored bank until you are satisfied with the result.
+
+Only one preceding version is retained. Keep separate archives as needed.
