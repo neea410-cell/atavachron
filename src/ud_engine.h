@@ -120,10 +120,14 @@ class Engine {
     constexpr bool Emptied() const { return halted_ && empty_from_ >= segment_ * kBands; }
 
     /// One band edited while the sound goes on. `band` is 0..7. A change of GROUP empties the bands involved.
-    constexpr void SetBand(int band, const BandParams& params) {
+    /// Without `rebuild` the band is only kept: more bands follow, and the lines are worked out with the last of them
+    /// (an editor's: the plug-in's Morph changes every band at once; the firmware always rebuilds).
+    constexpr void SetBand(int band, const BandParams& params, bool rebuild = true) {
         if (band >= 0 && band < kBands) {
             patch_.band[band] = params;
-            Rebuild(false);
+            if (rebuild) {
+                Rebuild(false);
+            }
         }
     }
 

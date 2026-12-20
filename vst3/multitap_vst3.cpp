@@ -4332,6 +4332,7 @@ class Plugin {
         plugin.morph_clock_ = 0;
         plugin.staged_first_ = 0;
         plugin.staged_count_ = 0;
+        plugin.unbuilt_ = false;
         plugin.LoadPlaying(place);
         if (plugin.SendChanges()) {
             try {
@@ -5415,6 +5416,7 @@ class Plugin {
     /// do to it is to follow (SendChanges).
     void LoadPlaying(int place) {
         sent_ = bank_[place];
+        unbuilt_ = false;                           // the pedal works the whole patch out when it loads it
         for (int band = 0; band < ud::kBands; ++band) {
             sent_scale_[band] = 1.0f;
         }
@@ -5491,6 +5493,29 @@ class Plugin {
         bool asked = false;
         ud::Request request;
         request.kind = ud::Request::Kind::Change;
+        // While Morph holds the sound it changes every band at once: the engine works its lines out once, with the
+        // last band asked (Command::flag on the others). Should that last one not get through, the next call ends
+        // with a band that is worked out - if need be, one that has not changed.
+        const bool together = morph_engaged_ || unbuilt_;
+        int last_band = -1;
+        if (together) {
+            for (int band = 0; band < ud::kBands; ++band) {
+                if (!SameBand(playing_.band[band], sent_.band[band])) {
+                    last_band = band;
+                }
+            }
+            if (last_band < 0 && unbuilt_) {
+                request.command.kind = ud::Command::Kind::SetBand;
+                request.command.band = 0;
+                request.command.params = sent_.band[0];
+                request.command.flag = false;
+                if (!AskPedal(request)) {
+                    return asked;
+                }
+                unbuilt_ = false;
+                asked = true;
+            }
+        }
         for (int band = 0; band < ud::kBands; ++band) {
             if (SameBand(playing_.band[band], sent_.band[band])) {
                 continue;
@@ -5498,9 +5523,11 @@ class Plugin {
             request.command.kind = ud::Command::Kind::SetBand;
             request.command.band = static_cast<std::uint8_t>(band);
             request.command.params = playing_.band[band];
+            request.command.flag = together && band != last_band;
             if (!AskPedal(request)) {
                 return asked;
             }
+            unbuilt_ = request.command.flag;
             const bool regrouped = playing_.band[band].group_first != sent_.band[band].group_first
                 || playing_.band[band].group_last != sent_.band[band].group_last;
             sent_.band[band] = playing_.band[band];
@@ -5511,6 +5538,7 @@ class Plugin {
                 }
             }
         }
+        request.command.flag = false;
         if (playing_.effect_level != sent_.effect_level) {
             request.command.kind = ud::Command::Kind::SetEffectLevel;
             request.command.value = playing_.effect_level;
@@ -5897,6 +5925,7 @@ class Plugin {
     static constexpr int kStaged = 64;
     ud::Request staged_[kStaged] = {};
     int staged_first_ = 0, staged_count_ = 0;
+    bool unbuilt_ = false;                          // a band was asked without its lines worked out (SendChanges)
     bool reload_ = false;                           // a project was loaded: its patch is to be chosen again
     std::uint32_t edits_taken_ = 0;
     std::uint32_t playing_changes_ = 0, shown_changes_ = 0xFFFFFFFFu, shown_edits_ = 0xFFFFFFFFu;

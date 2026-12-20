@@ -1171,6 +1171,128 @@ double Peak(const Stereo& sound) {
     return peak;
 }
 
+/// Plucked notes, 4 a second, each a sine that dies away - nothing in it that steps: what a click of Morph would stand
+/// out of (the prototype's signal; TestSound has clicks of its own).
+Stereo PluckedSound(double rate, double seconds) {
+    Stereo sound;
+    sound.Resize(static_cast<std::size_t>(rate * seconds));
+    const std::size_t every = static_cast<std::size_t>(rate / 4.0);
+    for (std::size_t note = 0; note * every < sound.size(); ++note) {
+        const double hz = 196.0 * std::pow(2.0, static_cast<double>(note % 8) / 12.0);
+        for (std::size_t n = 0; n < static_cast<std::size_t>(0.1875 * rate) && note * every + n < sound.size(); ++n) {
+            const double value = 0.3 * std::sin(2.0 * 3.14159265358979 * hz * static_cast<double>(n) / rate)
+                * std::exp(-static_cast<double>(n) / (0.05 * rate));
+            sound.left[note * every + n] = static_cast<float>(value);
+            sound.right[note * every + n] = static_cast<float>(0.8 * value);
+        }
+    }
+    return sound;
+}
+
+/// The largest step from one sample to the next, either side: where a click would show.
+double LargestStep(const Stereo& sound) {
+    double largest = 0.0;
+    for (std::size_t n = 1; n < sound.size(); ++n) {
+        largest = std::fmax(largest, std::fabs(static_cast<double>(sound.left[n]) - sound.left[n - 1]));
+        largest = std::fmax(largest, std::fabs(static_cast<double>(sound.right[n]) - sound.right[n - 1]));
+    }
+    return largest;
+}
+
+/// Morph's lane (0.7, the host's parameter 12) in a check: none, a line from 0 to 1 that starts at `from` seconds and
+/// takes `ramp` seconds, or standing at `still` all the way.
+struct MorphLane {
+    enum class Kind { None, Line, Still };
+    Kind kind = Kind::None;
+    double from = 0.5, ramp = 2.0, still = 0.0;
+    double At(std::size_t frame, double rate) const {
+        if (kind == Kind::Still) return still;
+        const double t = (static_cast<double>(frame) - from * rate) / (ramp * rate);
+        return t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+    }
+};
+
+/// `music` through a plug-in that is given `state`, in blocks of `block`, Morph's lane as a host sends it: a point at
+/// the block's first and last sample, and at the line's corners in between.
+Stereo RenderMorph(Module& module, HostContext& host, const std::vector<unsigned char>& state, const Stereo& music, double rate,
+                   int block, bool offline, const MorphLane& lane) {
+    Instance plugin;
+    Stereo out;
+    if (plugin.Make(module, host, nullptr) && plugin.RecallState(state) && plugin.Start(rate, block)) {
+        out.Resize(music.size());
+        const std::size_t corners[2] = {static_cast<std::size_t>(lane.from * rate), static_cast<std::size_t>((lane.from + lane.ramp) * rate)};
+        for (std::size_t at = 0; at < music.size(); at += static_cast<std::size_t>(block)) {
+            const int count = static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(block), music.size() - at));
+            Changes changes;
+            if (lane.kind != MorphLane::Kind::None) {
+                std::vector<std::pair<Steinberg_int32, double>> points = {{0, lane.At(at, rate)}};
+                if (lane.kind == MorphLane::Kind::Line) {
+                    for (const std::size_t corner : corners) {
+                        if (corner > at && corner < at + static_cast<std::size_t>(count) - 1) {
+                            points.push_back({static_cast<Steinberg_int32>(corner - at), lane.At(corner, rate)});
+                        }
+                    }
+                }
+                if (count > 1) {
+                    points.push_back({count - 1, lane.At(at + static_cast<std::size_t>(count) - 1, rate)});
+                }
+                changes.Line(kExpressionParameter + 1, points);
+            }
+            plugin.Play(music.left.data() + at, music.right.data() + at, out.left.data() + at, out.right.data() + at, count,
+                        &changes, nullptr, nullptr, offline);
+        }
+        plugin.Stop();
+    }
+    if (plugin.component != nullptr) plugin.Free();
+    return out;
+}
+
+/// Morph drawn from A to B (M04, M06): the same bits in blocks of 1, 64, 127, 512 and 2048 and offline; numbers all
+/// the way; the sound moves; and no step from one sample to the next more than 1.5 times the largest of A and of B
+/// standing still.
+struct MorphSweep {
+    int same = 0;                                   // of 5: blocks of 1, 64, 127, 2048 and offline against 512
+    std::string apart;                              // those that were not
+    bool finite = false;
+    std::size_t moved = 0;                          // samples apart from A standing still
+    double click = 0.0;                             // the sweep's largest step / that of A or B standing still
+};
+MorphSweep SweepMorph(Module& module, HostContext& host, const std::vector<unsigned char>& state, double from, double ramp,
+                      double seconds) {
+    const double rate = 48000.0;
+    const Stereo music = TestSound(rate, seconds);
+    MorphLane line;
+    line.kind = MorphLane::Kind::Line;
+    line.from = from;
+    line.ramp = ramp;
+    MorphSweep sweep;
+    const Stereo by_512 = RenderMorph(module, host, state, music, rate, 512, false, line);
+    for (const int block : {1, 64, 127, 2048, 512}) {
+        const bool offline = block == 512;
+        const auto apart = Compare(by_512, RenderMorph(module, host, state, music, rate, block, offline, line));
+        if (by_512.size() > 0 && apart.samples == 0) {
+            ++sweep.same;
+        } else {
+            sweep.apart += (sweep.apart.empty() ? "" : ", ") + (offline ? std::string("offline") : std::to_string(block))
+                + ": " + std::to_string(apart.samples);
+        }
+    }
+    sweep.finite = by_512.size() > 0 && AllNumbers(by_512);
+    sweep.moved = Compare(by_512, RenderMorph(module, host, state, music, rate, 512, false, MorphLane{})).samples;
+    // Clicks: with plucked notes, the sweep against A and B standing still (B from the first block on).
+    const Stereo plucked = PluckedSound(rate, seconds);
+    MorphLane at_b;
+    at_b.kind = MorphLane::Kind::Still;
+    at_b.still = 1.0;
+    const Stereo a = RenderMorph(module, host, state, plucked, rate, 512, false, MorphLane{});
+    const Stereo b = RenderMorph(module, host, state, plucked, rate, 512, false, at_b);
+    const Stereo swept = RenderMorph(module, host, state, plucked, rate, 512, false, line);
+    const double still_step = std::fmax(LargestStep(a), LargestStep(b));
+    sweep.click = still_step > 0.0 && swept.size() > 0 ? LargestStep(swept) / still_step : 99.0;
+    sweep.finite = sweep.finite && AllNumbers(swept);
+    return sweep;
+}
+
 std::vector<unsigned char> FileBytes(const std::string& path) {
     std::vector<unsigned char> bytes;
     std::FILE* file = std::fopen(path.c_str(), "rb");
@@ -7055,6 +7177,9 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
     ClickAt(child, 420, 104);
     const auto before_show = plugin.State();
     int cards = 0;
+    int scenes_same = 0, scenes_finite = 0, scenes_moved = 0;
+    double scenes_click = 0.0;
+    std::string scenes_apart;
     for (int index = 0; index < 12; ++index) {
         const int x = 554 + 212 * (index % 3), y = 155 + 51 * (index / 3);
         ClickAt(child, x, y);
@@ -7070,6 +7195,15 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
         ok &= ctrl_z(true) && plugin.State() == selected;
         ok &= plugin.RecallState(selected) && plugin.State() == selected;
         feed();
+        {
+            // M04, M06: the demo's two ends, Morph drawn 0 to 100 % in 4 s on the host's lane.
+            const MorphSweep sweep = SweepMorph(module, host, selected, 0.5, 4.0, 5.0);
+            scenes_same += sweep.same == 5 ? 1 : 0;
+            scenes_finite += sweep.finite ? 1 : 0;
+            scenes_moved += sweep.moved > 0 ? 1 : 0;
+            scenes_click = std::fmax(scenes_click, sweep.click);
+            if (sweep.same != 5) scenes_apart += " [D" + std::to_string(index + 1) + " " + sweep.apart + "]";
+        }
         const auto clean = hear(selected);
         ClickAt(child, 1038, 111); // Open Morph
         DragFrom(child, 480, 197, 1090, 197);
@@ -7120,6 +7254,11 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
         feed();
     }
     Report(cards == 12 && plugin.State() == before_show, "Afterhours: %d/12 demos, 24 endpoints, program numbering intact", cards);
+    Report(scenes_same == 12 && scenes_finite == 12 && scenes_moved == 12 && scenes_click <= 1.5,
+           "M04/M06 Morph drawn 0 to 100 %% in 4 s between the ends of the 12 Afterhours demos: the same bits in blocks of 1, 64, "
+           "127, 512 and 2048 and offline (%d/12), numbers only (%d/12), the sound moves (%d/12); the largest step x%.2f of A's "
+           "or B's standing still (at most x1.5)%s",
+           scenes_same, scenes_finite, scenes_moved, scenes_click, scenes_apart.c_str());
     plugin.RecallState(before_morph);
     feed();
     ClickAt(child, 500, 71);
@@ -8070,72 +8209,52 @@ void CheckMorph(Module& module, HostContext& host) {
         }
     }
 
-    // A line on Morph's lane, 0 to 1 from 0.5 s to 2.5 s, as a host gives it: two points a block.
+    // M04, M06: 0 to 100 % in 4 s on each of the eight patches the sound checks use - A as the list has it, B the same
+    // edited as above.
+    int patches_same = 0, patches_finite = 0, patches_moved = 0;
+    double worst_click = 0.0;
+    std::string patches_apart;
+    for (const char* number : {"011", "222", "231", "313", "431", "533", "611", "923"}) {
+        const ud::Patch end_a = ud::kPedalPatches.patch[PlaceOfName(number)];
+        ud::Patch end_b = end_a;
+        for (ud::BandParams& band : end_b.band) {
+            band.time_ms *= 0.5f;
+            band.feedback *= 0.5f;
+            band.depth *= 0.5f;
+            band.pan = -band.pan;
+        }
+        end_b.effect_level *= 0.8f;
+        const MorphSweep sweep = SweepMorph(module, host, MorphStateBytes(std::atoi(number), end_a, end_b, 0.0f), 0.5, 4.0, 5.0);
+        patches_same += sweep.same == 5 ? 1 : 0;
+        patches_finite += sweep.finite ? 1 : 0;
+        patches_moved += sweep.moved > 0 ? 1 : 0;
+        worst_click = std::fmax(worst_click, sweep.click);
+        if (sweep.same != 5) patches_apart += std::string(" [") + number + " " + sweep.apart + "]";
+    }
+
+    // Standing still: a lane that does not move, one with no ends to blend, ends that never move.
     const double rate = 48000.0;
     const Stereo music = TestSound(rate, 3.0);
-    const auto lane = [&](std::size_t frame) {
-        const double t = (static_cast<double>(frame) - 0.5 * rate) / (2.0 * rate);
-        return t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
-    };
-    const std::size_t corner_in = static_cast<std::size_t>(0.5 * rate), corner_out = static_cast<std::size_t>(2.5 * rate);
-    enum class Lane { None, Line, Still };
-    const auto render = [&](const std::vector<unsigned char>& state, int block, bool offline, Lane drawn) {
-        Instance plugin;
-        Stereo out;
-        if (plugin.Make(module, host, nullptr) && plugin.RecallState(state) && plugin.Start(rate, block)) {
-            out.Resize(music.size());
-            for (std::size_t at = 0; at < music.size(); at += static_cast<std::size_t>(block)) {
-                const int count = static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(block), music.size() - at));
-                Changes changes;
-                if (drawn == Lane::Line) {
-                    // The block's first and last sample, and the line's corners in between - as a host sends them.
-                    std::vector<std::pair<Steinberg_int32, double>> points = {{0, lane(at)}};
-                    for (const std::size_t corner : {corner_in, corner_out}) {
-                        if (corner > at && corner < at + static_cast<std::size_t>(count) - 1) {
-                            points.push_back({static_cast<Steinberg_int32>(corner - at), lane(corner)});
-                        }
-                    }
-                    if (count > 1) {
-                        points.push_back({count - 1, lane(at + static_cast<std::size_t>(count) - 1)});
-                    }
-                    changes.Line(kExpressionParameter + 1, points);
-                } else if (drawn == Lane::Still) {
-                    changes.Ramp(kExpressionParameter + 1, 0.0, count - 1, 0.0);
-                }
-                plugin.Play(music.left.data() + at, music.right.data() + at, out.left.data() + at, out.right.data() + at, count,
-                            &changes, nullptr, nullptr, offline);
-            }
-            plugin.Stop();
-        }
-        if (plugin.component != nullptr) plugin.Free();
-        return out;
-    };
-    const Stereo line = render(with_ends, 512, false, Lane::Line);
-    int same_line = 0;
-    for (const int block : {1, 64, 127, 2048}) {
-        const auto apart = Compare(line, render(with_ends, block, false, Lane::Line));
-        same_line += line.size() > 0 && apart.samples == 0 ? 1 : 0;
-        if (apart.samples != 0) {
-            std::printf("note  Morph in blocks of %d: %zu samples apart from blocks of 512\n", block, apart.samples);
-        }
-    }
-    same_line += line.size() > 0 && Compare(line, render(with_ends, 512, true, Lane::Line)).samples == 0 ? 1 : 0;
-    const Stereo plain = render(with_ends, 512, false, Lane::None);
-    const auto moved = Compare(line, plain);
     const auto same = [](const Stereo& one, const Stereo& other) {
         return one.size() > 0 && one.size() == other.size() && Compare(one, other).samples == 0;
     };
-    const Stereo plain_alone = render(without_ends, 512, false, Lane::None);
-    const bool still = same(render(with_ends, 512, false, Lane::Still), plain);
-    const bool idle_alone = same(render(without_ends, 512, false, Lane::Line), plain_alone);
+    MorphLane line;
+    line.kind = MorphLane::Kind::Line;
+    MorphLane flat;
+    flat.kind = MorphLane::Kind::Still;
+    const Stereo plain = RenderMorph(module, host, with_ends, music, rate, 512, false, MorphLane{});
+    const Stereo plain_alone = RenderMorph(module, host, without_ends, music, rate, 512, false, MorphLane{});
+    const bool still = same(RenderMorph(module, host, with_ends, music, rate, 512, false, flat), plain);
+    const bool idle_alone = same(RenderMorph(module, host, without_ends, music, rate, 512, false, line), plain_alone);
     const bool as_before = same(plain, plain_alone);
-    bool finite = AllNumbers(line);
     Report(described && texts && typed && recalled,
            "Morph, parameter 12: automatable, 0..100 %% from 0, \"A\" / \"37%%\" / \"B\" and \"\xE2\x80\x94\" without ends, typed A, B and %% read back (%d %d %d %d; taken %d; \"%s\", \"%s\")",
            described, texts, typed, recalled, recall_taken, none_text.c_str(), shown_texts.c_str());
-    Report(same_line == 5 && moved.samples > 0 && finite,
-           "Morph drawn from A to B over 2 s: the same bits in blocks of 1, 64, 127, 512 and 2048 and offline (%d/5); the sound moves (%zu samples differ)",
-           same_line, moved.samples);
+    Report(patches_same == 8 && patches_finite == 8 && patches_moved == 8 && worst_click <= 1.5,
+           "M04/M06 Morph drawn 0 to 100 %% in 4 s on 8 patches: the same bits in blocks of 1, 64, 127, 512 and 2048 and offline "
+           "(%d/8), numbers only (%d/8), the sound moves (%d/8); the largest step x%.2f of A's or B's standing still (at most "
+           "x1.5)%s",
+           patches_same, patches_finite, patches_moved, worst_click, patches_apart.c_str());
     Report(still && idle_alone && as_before,
            "Morph standing still: a lane that does not move, a lane with no ends to blend and ends that never move play the bits of none at all (%d %d %d)",
            still, idle_alone, as_before);

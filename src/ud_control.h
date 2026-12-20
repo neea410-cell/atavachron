@@ -237,7 +237,7 @@ struct Command {
     };
     Kind kind = Kind::None;
     std::uint8_t band = 0;            ///< 0..7
-    bool flag = false;
+    bool flag = false;                ///< SetBand: more bands follow, the lines are worked out with the last of them
     float value = 0.0f;
     float ceiling = 1.0f;             ///< SetOutput only: `value` is the gain
     BandParams params = BandOff(1);
@@ -246,7 +246,7 @@ struct Command {
 /// Carries a command out. Called from the audio interrupt.
 constexpr void Execute(const Command& command, Engine& engine) {
     switch (command.kind) {
-        case Command::Kind::SetBand:          engine.SetBand(command.band, command.params);       break;
+        case Command::Kind::SetBand:          engine.SetBand(command.band, command.params, !command.flag); break;
         case Command::Kind::SetTimeMs:        engine.SetTimeMs(command.band, command.value);      break;
         case Command::Kind::SetTimeScale:     engine.SetTimeScale(command.band, command.value);   break;
         case Command::Kind::SetEffectLevel:   engine.SetEffectLevel(command.value);               break;

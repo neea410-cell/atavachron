@@ -230,6 +230,42 @@ int main(int count, char** arguments) {
     projects.push_back({"431 with Sync to host", StateBytes(431, false, 0, std::vector<ControlBytes>(8), {}, 6, 404, {}, true)});
     projects.push_back({"611 with Expression at 80 % on macros 1 and 3", WithExpression(StateBytes(611, false, 0), 0.8f, 5)});
 
+    // M02: projects with Morph's ends - at A; moved to 40 % and nothing else (the draft is the blend); moved, then
+    // edited. The blend is the candidate's own: Morph's parameter moved, the state read back.
+    {
+        const ud::Patch end_a = ud::kPedalPatches.patch[PlaceOfName("611")];
+        ud::Patch end_b = end_a;
+        for (ud::BandParams& band : end_b.band) {
+            band.time_ms *= 0.5f;
+            band.feedback *= 0.5f;
+            band.pan = -band.pan;
+        }
+        end_b.effect_level *= 0.8f;
+        const auto at_a = MorphStateBytes(611, end_a, end_b, 0.0f);
+        projects.push_back({"611 with Morph's ends, at A", at_a});
+        Instance mover;
+        std::vector<unsigned char> moved;
+        if (MakeWith(candidate, host, mover, bank) && mover.RecallState(at_a)) {
+            mover.controller->lpVtbl->setParamNormalized(mover.controller, kExpressionParameter + 1, 0.4);
+            moved = mover.State();
+        }
+        if (mover.component != nullptr) mover.Free();
+        std::vector<std::pair<int, ud::Patch>> drafts;
+        EditedIn(moved, &drafts);
+        const bool blended = drafts.size() == 1 && drafts[0].first == 611 && moved != at_a;
+        Report(blended, "M02 Morph moved to 40 %% by its parameter: the draft of 611 is the blend (%zu draft)", drafts.size());
+        projects.push_back({"611 with Morph's ends, moved to 40 %", moved});
+        if (blended) {
+            ud::Patch edited_after = drafts[0].second;
+            edited_after.band[0].feedback = 7.5f;
+            auto edited_bytes = moved;
+            const auto old_patch = PatchBytes(drafts[0].second), new_patch = PatchBytes(edited_after);
+            const auto found = std::search(edited_bytes.begin(), edited_bytes.end(), old_patch.begin(), old_patch.end());
+            if (found != edited_bytes.end()) std::copy(new_patch.begin(), new_patch.end(), found);
+            projects.push_back({"611 with Morph's ends, moved to 40 %, then edited", edited_bytes});
+        }
+    }
+
     // ---- S01, S02, S05, A01 at 48 kHz: each project as each old build saved it ------------------------------------------
     for (Build* old : {&v060, &v045}) {
         int reopened = 0, same_sound = 0, back = 0;
