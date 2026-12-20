@@ -1206,6 +1206,7 @@ struct MorphLane {
     enum class Kind { None, Line, Still };
     Kind kind = Kind::None;
     double from = 0.5, ramp = 2.0, still = 0.0;
+    Steinberg_Vst_ParamID id = kExpressionParameter + 1;     // Morph's; Expression's for Expression -> Morph
     double At(std::size_t frame, double rate) const {
         if (kind == Kind::Still) return still;
         const double t = (static_cast<double>(frame) - from * rate) / (ramp * rate);
@@ -1237,7 +1238,7 @@ Stereo RenderMorph(Module& module, HostContext& host, const std::vector<unsigned
                 if (count > 1) {
                     points.push_back({count - 1, lane.At(at + static_cast<std::size_t>(count) - 1, rate)});
                 }
-                changes.Line(kExpressionParameter + 1, points);
+                changes.Line(lane.id, points);
             }
             plugin.Play(music.left.data() + at, music.right.data() + at, out.left.data() + at, out.right.data() + at, count,
                         &changes, nullptr, nullptr, offline);
@@ -7229,6 +7230,27 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
                "M10 sweeps of 0.5, 2 and 8 s and of 1, 2, 4 and 8 bars at 120 BPM: %d/7 end within 60 ms, each one whole gesture "
                "of the host's (%s)",
                on_time, timings.c_str());
+        // Expression -> Morph in the window (M13): the switch in the Macros page's EXPRESSION strip is a step of Undo
+        // and marks the project changed; Morph's text then says what moves it.
+        ClickAt(child, 500, 71);                    // Macros
+        const auto before_switch = plugin.State();
+        const int dirty_switch = handler.dirty;
+        ClickAt(child, 688, 111);                   // -> Morph
+        Steinberg_Vst_String128 morph_text = {}, expression_text = {};
+        controller->lpVtbl->getParamStringByValue(controller, kExpressionParameter + 1, 0.5, morph_text);
+        controller->lpVtbl->getParamStringByValue(controller, kExpressionParameter, 0.63, expression_text);
+        const auto switched_on = plugin.State();
+        save("expression_morph.png");
+        const bool texts = Narrow(morph_text) == "by Expression" && Narrow(expression_text) == "Morph 63%";
+        const bool step = switched_on != before_switch && handler.dirty > dirty_switch && ctrl_z(false) && plugin.State() == before_switch
+            && ctrl_z(true) && plugin.State() == switched_on;
+        ClickAt(child, 688, 111);                   // off again
+        const bool off = plugin.State() != switched_on;
+        ClickAt(child, 798, 72);                    // back to Morph
+        Report(texts && step && off,
+               "M13 Expression -> Morph in the window: Morph \"%s\", Expression \"%s\" %d; one step of Undo that marks the project "
+               "changed %d; off again %d",
+               Narrow(morph_text).c_str(), Narrow(expression_text).c_str(), texts, step, off);
         controller->lpVtbl->setComponentHandler(controller, nullptr);
         plugin.RecallState(at_start);
         feed();
@@ -8201,7 +8223,8 @@ int RunUnseen(const std::string& command_line, const std::string& output_path, i
 /// demos' ids of SC01 (`scenes`: the preset's, Compare's, A's, B's). The bytes are put together here from the
 /// description (PutCompare, PutMorph; 0.7: MS01 after SC01, SC01 then always there, MR01 the nearest seconds).
 std::vector<unsigned char> MorphStateBytes(int number, const ud::Patch& a, const ud::Patch& b, float position, unsigned duration = 1,
-                                           std::array<unsigned char, 4> scenes = {0, 0, 0, 0}) {
+                                           std::array<unsigned char, 4> scenes = {0, 0, 0, 0}, float expression = 0.5f,
+                                           std::uint32_t expression_macros = 0) {
     std::vector<unsigned char> bytes = StateBytes(number, false, 0, std::vector<ControlBytes>(8));
     bytes.resize(bytes.size() - 8);                 // StateBytes ends with the settings: length 4, Sync to host
     const auto compare = [](std::vector<unsigned char>& to, int other, const ud::Patch* patch) {
@@ -8247,6 +8270,11 @@ std::vector<unsigned char> MorphStateBytes(int number, const ud::Patch& a, const
     if (bars) {
         settings.insert(settings.end(), {'M', 'S', '0', '1'});
         PushNumber(settings, duration);
+    }
+    if (expression != 0.5f || expression_macros != 0) {      // EX01, the last record; bit 8: Expression moves Morph (0.7)
+        settings.insert(settings.end(), {'E', 'X', '0', '1'});
+        PushFloat(settings, expression);
+        PushNumber(settings, expression_macros);
     }
     PushNumber(bytes, static_cast<std::uint32_t>(settings.size()));
     bytes.insert(bytes.end(), settings.begin(), settings.end());
@@ -8324,6 +8352,62 @@ void CheckMorph(Module& module, HostContext& host) {
     }
     Report(bars_kept == 4, "Morph's sweep of 1, 2, 4 and 8 bars: kept in MS01 after SC01, the project read back byte for byte (%d/4)",
            bars_kept);
+
+    // M13: Expression -> Morph on patch 431, whose sheet gives Expression a recipe (Delay Time). Expression drawn 0 to
+    // 100 % with the switch on plays the bits of Morph drawn so - the recipe does nothing meanwhile; without Morph's two
+    // ends the switch changes nothing; the project keeps it.
+    bool m13_same = false, m13_recipe_off = false, m13_no_ends = false, m13_kept = false;
+    {
+        const ud::Patch end_a = ud::kPedalPatches.patch[PlaceOfName("431")];
+        ud::Patch end_b = end_a;
+        for (ud::BandParams& band : end_b.band) {
+            band.time_ms *= 0.5f;
+            band.feedback *= 0.5f;
+            band.pan = -band.pan;
+        }
+        constexpr std::uint32_t kToMorph = 1u << 8;
+        const auto switched = MorphStateBytes(431, end_a, end_b, 0.0f, 1, {0, 0, 0, 0}, 0.0f, kToMorph);
+        const auto plain_ends = MorphStateBytes(431, end_a, end_b, 0.0f);
+        const Stereo sound = TestSound(48000.0, 5.0);
+        MorphLane by_expression;
+        by_expression.kind = MorphLane::Kind::Line;
+        by_expression.ramp = 4.0;
+        by_expression.id = kExpressionParameter;
+        MorphLane by_morph = by_expression;
+        by_morph.id = kExpressionParameter + 1;
+        const Stereo moved_by_expression = RenderMorph(module, host, switched, sound, 48000.0, 512, false, by_expression);
+        m13_same = moved_by_expression.size() > 0 && Compare(moved_by_expression, RenderMorph(module, host, plain_ends, sound, 48000.0, 512, false, by_morph)).samples == 0;
+        // The same Expression lane with the switch off: the recipe moves Delay Time and Morph stays at A - another sound.
+        const auto recipe_on = MorphStateBytes(431, end_a, end_b, 0.0f, 1, {0, 0, 0, 0}, 0.0f, 0);
+        m13_recipe_off = Compare(moved_by_expression, RenderMorph(module, host, recipe_on, sound, 48000.0, 512, false, by_expression)).samples > 0;
+        // No ends: Expression does what it always did - the bits with the switch and without.
+        std::vector<unsigned char> alone = StateBytes(431, false, 0);
+        alone.resize(alone.size() - 8);
+        PushNumber(alone, 4 + 12);
+        PushNumber(alone, 0);
+        auto alone_switched = alone;
+        for (auto* bytes : {&alone, &alone_switched}) {
+            bytes->insert(bytes->end(), {'E', 'X', '0', '1'});
+            PushFloat(*bytes, 0.0f);
+            PushNumber(*bytes, bytes == &alone_switched ? kToMorph : 0u);
+        }
+        const Stereo without = RenderMorph(module, host, alone, sound, 48000.0, 512, false, by_expression);
+        m13_no_ends = without.size() > 0 && Compare(without, RenderMorph(module, host, alone_switched, sound, 48000.0, 512, false, by_expression)).samples == 0;
+        // Kept: EX01 is the last record with bit 8 set, and the project saved again reads back byte for byte. (The
+        // list's 431 is not byte for byte what the plug-in keeps of it: it sets its groups right when it reads it.)
+        Instance keeper;
+        if (keeper.Make(module, host, nullptr) && keeper.RecallState(switched)) {
+            const auto back = keeper.State();
+            const std::size_t record = back.size() >= 12 ? back.size() - 12 : 0;
+            m13_kept = back.size() == switched.size() && std::memcmp(back.data() + record, "EX01", 4) == 0
+                && TakeNumber(back.data() + record + 8) == kToMorph && keeper.RecallState(back) && keeper.State() == back;
+        }
+        if (keeper.component != nullptr) keeper.Free();
+    }
+    Report(m13_same && m13_recipe_off && m13_no_ends && m13_kept,
+           "M13 Expression -> Morph (431, its recipe Delay Time): Expression drawn 0 to 100 %% plays the bits of Morph drawn so %d, "
+           "not those of the recipe %d; without Morph's ends the switch changes nothing %d; the project keeps it %d",
+           m13_same, m13_recipe_off, m13_no_ends, m13_kept);
 
     // M04, M06: 0 to 100 % in 4 s on each of the eight patches the sound checks use - A as the list has it, B the same
     // edited as above.

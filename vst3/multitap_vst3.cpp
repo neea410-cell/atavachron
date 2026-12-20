@@ -2156,6 +2156,7 @@ struct EditPoint {
     CompareState compare;
     int output = kLevelZeroStep;
     bool bypass = false;
+    bool expression_morph = false;                  // Expression moves Morph (0.7)
 };
 struct EditStep {
     bool background = false, navigation = false;
@@ -2246,7 +2247,9 @@ struct Kept {
     bool sync = false;                              // Sync to host
     float expression = 0.5f;                        // where Expression stands (0.3.1) ...
     unsigned expression_macros = 0;                 // ... and the macros the user has given it
+    bool expression_morph = false;                  // 0.7: Expression moves Morph instead (bit 8 of EX01's macros)
 };
+constexpr unsigned kExpressionMorphBit = 1u << 8;   // 0.6 reads bits 0..7 only: it opens the project with the recipe
 
 void PutNumber(unsigned char* to, std::uint32_t value) {
     for (int byte = 0; byte < 4; ++byte) {
@@ -2472,7 +2475,7 @@ bool WriteState(Steinberg_IBStream* stream, const Kept& kept) {
     const bool scenes = kept.scene || kept.compare.other.scene || m.pin[0].scene || m.pin[1].scene || bars;
     const bool morph = m.Used() || scenes;
     const bool extended = morph || kept.compare.other.place >= 0 || kept.compare.hold.mask;
-    const bool expression = kept.expression != 0.5f || kept.expression_macros != 0;
+    const bool expression = kept.expression != 0.5f || kept.expression_macros != 0 || kept.expression_morph;
     const int settings = kSettingsBytes + (extended ? kCompareBytes : 0) + (morph ? kMorphBytes : 0) + (scenes ? 8 : 0)
         + (bars ? kBarsBytes : 0) + (expression ? kExpressionBytes : 0);
     const std::size_t edited = kept.edited_places.size(), named = kept.named_places.size();
@@ -2534,7 +2537,7 @@ bool WriteState(Steinberg_IBStream* stream, const Kept& kept) {
         unsigned char* record = at + 4 + settings - kExpressionBytes;
         std::memcpy(record, "EX01", 4);
         PutFloat(record + 4, kept.expression);
-        PutNumber(record + 8, kept.expression_macros);
+        PutNumber(record + 8, kept.expression_macros | (kept.expression_morph ? kExpressionMorphBit : 0u));
     }
     const Steinberg_int32 size = static_cast<Steinberg_int32>(bytes.size());
     Steinberg_int32 written = 0;
@@ -2705,6 +2708,7 @@ bool ReadState(Steinberg_IBStream* stream, Kept& kept) {
                     const float position = TakeFloat(record + 4);
                     read.expression = position >= 0.0f && position <= 1.0f ? position : 0.5f;
                     read.expression_macros = TakeNumber(record + 8) & ((1u << kControls) - 1u);
+                    read.expression_morph = (TakeNumber(record + 8) & kExpressionMorphBit) != 0;
                 }
             }
         }
@@ -3035,6 +3039,7 @@ struct Mailbox {
     bool reload = false;
     std::uint8_t scene[kPlaces] = {};               // the demo loaded at each place, 0: none (Expression's recipe)
     unsigned expression_macros = 0;                 // the macros the user has given Expression, a bit each
+    bool expression_morph = false;                  // ... or Expression moves Morph (0.7)
     // Morph (0.7): both ends and where the window put it, counted when they change; and the places the user edited
     // (not only a mirror of where Morph stands): an edit ends Morph's hold on the sound.
     MorphMemory morph;
@@ -3659,9 +3664,21 @@ class Plugin {
     /// What Expression moves at a place, and its name there ("Tape Speed"; empty: nothing).
     ExpressionPlan expression_plan(int place) const { return PlanOf(place, scene_[place], expression_macros_); }
     std::wstring ExpressionName(int place) const { return ExpressionNameOf(expression_plan(place), place); }
+    /// Expression -> Morph (0.7), as the window has it: the switch, and whether it moves Morph now (both ends).
+    bool expression_morph() const { return expression_morph_; }
+    bool ExpressionMorphShown() const { return expression_morph_ && compare_.morph.Ready(); }
+    /// The switch: a step of Undo, the project changed. Switched on with both ends, Morph goes to where the pedal stands.
+    void ToggleExpressionMorph() {
+        BeginStep(L"Expression to Morph");
+        expression_morph_ = !expression_morph_;
+        if (ExpressionMorphShown()) MirrorMorph(shown_expression(), true);
+        Post(-1, false);
+        ParamValuesChanged();                       // the texts of Expression and Morph say who moves Morph
+    }
     /// Expression moved in the window: one gesture of the host's parameter. Not a step of Undo - a pedal, not an edit.
     void ExpressionInWindow(float position, bool begin, bool end) {
         shown_expression_.store(position, std::memory_order_relaxed);
+        if (ExpressionMorphShown()) MirrorMorph(position, false);
         if (handler_ == nullptr) {
             wanted_expression_.store(position, std::memory_order_relaxed);
             return;
@@ -4068,7 +4085,7 @@ class Plugin {
     /// Morph moved in the window: one gesture of the host's parameter and one step of Undo. Without a host to hear it,
     /// the audio thread is told directly.
     void MorphInWindow(float fraction, bool begin, bool end) {
-        if (!Morph().Ready()) return;
+        if (!Morph().Ready() || ExpressionMorphShown()) return;     // Expression moves it: one source, no conflict
         const float t = WithinF(fraction, 0.f, 1.f);
         BeginStep(L"Morph");
         MirrorMorph(t, true);
@@ -4110,7 +4127,7 @@ class Plugin {
         return sound;
     }
     EditPoint CapturePoint() const {
-        return {CaptureSound(shown_place()), compare_, shown_level(), shown_bypass()};
+        return {CaptureSound(shown_place()), compare_, shown_level(), shown_bypass(), expression_morph_};
     }
     // History lives on the UI thread only. Start at the first actual write, not the mouse down:
     // selecting a tap, moving over the editor and incoming DAW automation are not edits.
@@ -4134,7 +4151,7 @@ class Plugin {
         if (step_.background) b.current = CaptureSound(a.current.place);
         // A host program change in the middle of a drag is not an editor preset selection.
         if (a.current.place != b.current.place && !step_.navigation) return;
-        if (a.output == b.output && a.bypass == b.bypass && a.compare.side_b == b.compare.side_b
+        if (a.output == b.output && a.bypass == b.bypass && a.expression_morph == b.expression_morph && a.compare.side_b == b.compare.side_b
             && a.compare.hold.Same(b.compare.hold) && SameSound(a.compare.other, b.compare.other)
             && SameMorph(a.compare.morph, b.compare.morph)
             && SameSound(a.current, b.current)) return;
@@ -4165,6 +4182,7 @@ class Plugin {
             tempo_view_[target.place] = target.tempo;
         }
         compare_ = to.compare;
+        expression_morph_ = to.expression_morph;
         if (target.sync != prior.sync || comparing) sync_base_ = target.sync;
         RefreshSync();
         bool titles = false;
@@ -4358,7 +4376,7 @@ class Plugin {
         }
         plugin.expression_ = plugin.wanted_expression_.load(std::memory_order_relaxed);
         plugin.morph_engaged_ = false;                  // Morph holds nothing until it moves
-        plugin.morph_now_ = plugin.wanted_morph_.load(std::memory_order_relaxed);
+        plugin.morph_now_ = (plugin.ExpressionMorphNow() ? plugin.wanted_expression_ : plugin.wanted_morph_).load(std::memory_order_relaxed);
         plugin.morph_last_value_ = plugin.morph_now_;
         plugin.morph_last_at_ = -1;
         plugin.morph_clock_ = 0;
@@ -4426,6 +4444,7 @@ class Plugin {
         kept.compare = plugin.compare_;
         kept.expression = plugin.wanted_expression_.load(std::memory_order_relaxed);
         kept.expression_macros = plugin.expression_macros_;
+        kept.expression_morph = plugin.expression_morph_;
         return WriteState(state, kept) ? Steinberg_kResultOk : Steinberg_kResultFalse;
     }
 
@@ -4634,6 +4653,7 @@ class Plugin {
             const float t = PositionOfNormalized(normalized);
             wchar_t wide[16];
             if (!Of<Plugin>(face).Morph().Ready()) WideFormat(wide, 16, L"\u2014");
+            else if (Of<Plugin>(face).ExpressionMorphShown()) WideFormat(wide, 16, L"by Expression");
             else if (t <= 0.0f) WideFormat(wide, 16, L"A");
             else if (t >= 1.0f) WideFormat(wide, 16, L"B");
             else WideFormat(wide, 16, L"%d%%", Within(Whole(100.0f * t), 1, 99));
@@ -4643,6 +4663,11 @@ class Plugin {
         if (id == kExpressionParameter) {
             const Plugin& plugin = Of<Plugin>(face);
             wchar_t wide[96];
+            if (plugin.ExpressionMorphShown()) {
+                WideFormat(wide, 96, L"Morph %d%%", static_cast<int>(std::floor(100.0 * PositionOfNormalized(normalized) + 0.5)));
+                PutWide(text, 128, wide);
+                return Steinberg_kResultOk;
+            }
             ExpressionText(plugin.expression_plan(plugin.shown_place()), plugin.shown_place(), PositionOfNormalized(normalized), wide, 96);
             PutWide(text, 128, wide);
             return Steinberg_kResultOk;
@@ -4829,8 +4854,11 @@ class Plugin {
             plugin.shown_position_[id - kFirstControlParameter].store(PositionOfNormalized(normalized), std::memory_order_relaxed);
         } else if (id == kExpressionParameter) {
             plugin.shown_expression_.store(PositionOfNormalized(normalized), std::memory_order_relaxed);
+            if (plugin.ExpressionMorphShown()) plugin.MirrorMorph(PositionOfNormalized(normalized), false);
         } else if (id == kMorphParameter) {
-            plugin.MirrorMorph(PositionOfNormalized(normalized), false);   // automation that plays: shown, not an edit
+            if (!plugin.ExpressionMorphShown()) {
+                plugin.MirrorMorph(PositionOfNormalized(normalized), false);   // automation that plays: shown, not an edit
+            }
         } else {
             return Steinberg_kInvalidArgument;
         }
@@ -4987,6 +5015,7 @@ class Plugin {
         sync_base_ = kept.sync;
         shown_expression_.store(kept.expression, std::memory_order_relaxed);
         expression_macros_ = kept.expression_macros;
+        expression_morph_ = kept.expression_morph;
         RefreshSync();
         ClearHistory();
         for (int index = 0; index < kUserPlaces; ++index) {
@@ -5034,6 +5063,7 @@ class Plugin {
             mail_.scene[place] = static_cast<std::uint8_t>(scene_[place]);
         }
         mail_.expression_macros = expression_macros_;
+        mail_.expression_morph = expression_morph_;
     }
 
     /// A user's bank, read or written: the user patches the window had not changed follow it; the others keep their
@@ -5097,8 +5127,14 @@ class Plugin {
                 continue;
             }
             const Steinberg_Vst_ParamID id = queue->lpVtbl->getParameterId(queue);
+            // Expression -> Morph (0.7): Expression's points move Morph; Morph's own lane is not heard meanwhile.
+            const bool by_expression = ExpressionMorphNow();
             if (id == kMorphParameter) {
-                TakeMorphPoints(queue);
+                if (!by_expression) TakeMorphPoints(queue, wanted_morph_);
+                continue;
+            }
+            if (id == kExpressionParameter && by_expression) {
+                TakeMorphPoints(queue, wanted_expression_);
                 continue;
             }
             if (id != kPatchParameter && id != kBypassParameter && id != kLevelParameter && !IsControlParameter(id) && id != kExpressionParameter) {
@@ -5130,7 +5166,8 @@ class Plugin {
     }
 
     /// Morph's points in this block, in order - more than the room holds keeps the room's worth and always the last.
-    void TakeMorphPoints(Steinberg_Vst_IParamValueQueue* queue) {
+    /// `wanted`: where the last of them is kept (Morph's, or Expression's while it moves Morph).
+    void TakeMorphPoints(Steinberg_Vst_IParamValueQueue* queue, std::atomic<float>& wanted) {
         const Steinberg_int32 points = queue->lpVtbl->getPointCount(queue);
         for (Steinberg_int32 index = 0; index < points; ++index) {
             const bool last = index == points - 1;
@@ -5147,8 +5184,14 @@ class Plugin {
             morph_points_.value[at] = value > 0.0 ? (value < 1.0 ? value : 1.0) : 0.0;
         }
         if (morph_points_.count > 0) {
-            wanted_morph_.store(static_cast<float>(morph_points_.value[morph_points_.count - 1]), std::memory_order_relaxed);
+            wanted.store(static_cast<float>(morph_points_.value[morph_points_.count - 1]), std::memory_order_relaxed);
         }
+    }
+    /// Expression moves Morph (0.7): the switch is on and Morph has both ends - else Expression does what it always did.
+    bool ExpressionMorphNow() const { return expression_morph_now_ && morph_audio_.Ready(); }
+    /// What Expression shapes in what plays: nothing while it moves Morph.
+    ExpressionPlan PlayingPlan() const {
+        return ExpressionMorphNow() ? ExpressionPlan{} : PlanOf(asked_place_, scene_now_[asked_place_], expression_macros_now_);
     }
 
     // ---- Morph on the audio thread (0.7) ----------------------------------------------------------------------------
@@ -5193,7 +5236,7 @@ class Plugin {
             return false;
         }
         if (morph_points_.count == 0) {             // the window, with no host to hear it: a value from the block's start
-            const double wanted = wanted_morph_.load(std::memory_order_relaxed);
+            const double wanted = (ExpressionMorphNow() ? wanted_expression_ : wanted_morph_).load(std::memory_order_relaxed);
             if (wanted != morph_last_value_) {
                 morph_points_.offset[0] = 0;
                 morph_points_.value[0] = wanted;
@@ -5290,6 +5333,14 @@ class Plugin {
         reload_ = reload_ || mail_.reload;
         mail_.reload = false;
         if (mail_.expression_macros != expression_macros_now_ || mail_.scene[asked_place_] != scene_now_[asked_place_]) {
+            reload_playing = true;
+        }
+        if (mail_.expression_morph != expression_morph_now_) {
+            // Morph's source changes, Morph stays where it is: what moves it next goes on from there.
+            expression_morph_now_ = mail_.expression_morph;
+            wanted_morph_.store(morph_now_, std::memory_order_relaxed);
+            morph_last_value_ = morph_now_;
+            morph_last_at_ = -1;
             reload_playing = true;
         }
         expression_macros_now_ = mail_.expression_macros;
@@ -5465,7 +5516,7 @@ class Plugin {
         playing_ = morph_engaged_ ? morph_bank_ : bank_[asked_place_];
         const Tempo& tempo = PlayingTempo();
         ShapeVoices(playing_, tempo, asked_place_, control_, position_);
-        ShapeExpression(playing_, tempo, asked_place_, PlanOf(asked_place_, scene_now_[asked_place_], expression_macros_now_), expression_);
+        ShapeExpression(playing_, tempo, asked_place_, PlayingPlan(), expression_);
         for (int band = 0; band < ud::kBands; ++band) {
             scale_[band] = 1.0f;
         }
@@ -5504,7 +5555,7 @@ class Plugin {
         const float expression = wanted_expression_.load(std::memory_order_relaxed);
         if (expression != expression_) {
             expression_ = expression;
-            reshape |= PlanOf(asked_place_, scene_now_[asked_place_], expression_macros_now_).any;
+            reshape |= PlayingPlan().any;
         }
         if (reshape) ReloadPlaying();
     }
@@ -5873,6 +5924,7 @@ class Plugin {
     int scene_[kPlaces] = {};
     ud::ControlSetting assignment_[kControls];      // what the controls are assigned to
     unsigned expression_macros_ = 0;                // the macros the user has given Expression, a bit each
+    bool expression_morph_ = false;                 // ... or Expression moves Morph (0.7)
     std::uint32_t edits_ = 0;                       // counts what the window has handed the audio thread
     std::wstring bank_path_;                        // the user's bank: its file ...
     std::uint64_t bank_stamp_ = 0;                  // ... when it was written, as last read ...
@@ -5938,6 +5990,7 @@ class Plugin {
     float position_[kControls] = {};                // ... and where they stand
     float expression_ = 0.5f;                       // where Expression stands ...
     unsigned expression_macros_now_ = 0;            // ... the macros the user has given it ...
+    bool expression_morph_now_ = false;             // ... or Morph, which it then moves (0.7) ...
     std::uint8_t scene_now_[kPlaces] = {};          // ... and the demos loaded, which set aside the sheet's recipes
     static constexpr int kMorphPoints = 64;
     struct MorphPoints {
@@ -8472,7 +8525,7 @@ class TapView final : public EditorSurface {
     enum class Spot : std::uint8_t {
         None, Previous, Next, Name, Level, ControlsButton, ViewButton, List, ListBar, ListAction, Browser, Star, Panel, PanelClose, Routing, MapMacro, DeckPage, Pattern, Variation, Morph, Demo, CenterMacro, Graph, Node, In, Header, Solo, ClearSolo, Cell,
         Whole, ControlName, ControlLeast, ControlMost, ControlBar, Menu, Grip, Tempo, Sync, Notes, Note, Pick, Page, Wire, Fit, TapTempo, Active, Toolbar, About,
-        Expression, ExpressionTag,
+        Expression, ExpressionTag, ExpressionMorph,
     };
     /// The buttons along the list's top, left to right.
     enum class ListDo : std::uint8_t { Save, SaveAs, Rename, Revert, Clear };
@@ -9086,7 +9139,9 @@ class TapView final : public EditorSurface {
     }
     /// Expression in the head of the Macros page, where the host controls' caption was: its name, its bar, its value.
     RECT ExpressionStrip() const { return Deck(16, 44, kDeckWidth - 232, 25); }
-    RECT ExpressionBar() const { return Deck(232, 44, kDeckWidth - 494, 25); }
+    RECT ExpressionBar() const { return Deck(266, 44, kDeckWidth - 528, 25); }
+    /// Expression -> Morph (0.7): the switch in the strip, after the name.
+    RECT ExpressionMorphKey() const { return Deck(200, 47, 60, 19); }
     RECT ExpressionValue() const { return Deck(kDeckWidth - 258, 44, 42, 25); }
     /// The EXP mark at a macro card's top right: Expression moves that macro.
     RECT ExpressionTag(int i) const {
@@ -9635,6 +9690,7 @@ class TapView final : public EditorSurface {
                 if (Inside(MacroAction(0), x, y)) hit.spot = Spot::MapMacro;
                 if (Inside(MacroAction(1), x, y)) hit.spot = Spot::CenterMacro;
                 if (Inside(ExpressionStrip(), x, y)) hit.spot = Spot::Expression;
+                if (Inside(ExpressionMorphKey(), x, y)) hit.spot = Spot::ExpressionMorph;
                 const bool own_recipe = plugin_.expression_plan(plugin_.shown_place()).recipe != nullptr;
                 for (int i = 0; i < kControls; ++i) {
                     if (!Inside(MacroCard(i), x, y)) continue;
@@ -10918,6 +10974,11 @@ class TapView final : public EditorSurface {
                 return;
             case Spot::ExpressionTag:
                 plugin_.ToggleExpressionMacro(hit.control);
+                Look();
+                Redraw();
+                return;
+            case Spot::ExpressionMorph:
+                plugin_.ToggleExpressionMorph();
                 Look();
                 Redraw();
                 return;
@@ -14023,6 +14084,13 @@ class TapView final : public EditorSurface {
                 return {ExpressionStrip(), plugin_.ExpressionName(plugin_.shown_place()).empty()
                                                ? L"Expression moves nothing in this preset yet: tag macro cards with EXP."
                                                : L"The preset's pedal, the host's Expression parameter. Drag to play it; double-click for 50%, the saved sound."};
+            case Spot::ExpressionMorph:
+                return {ExpressionMorphKey(),
+                        plugin_.expression_morph()
+                            ? (plugin_.Morph().Ready() ? L"Expression moves Morph: heel A, toe B. Click to give Expression its macros back."
+                                                       : L"On, but Morph has no two ends yet: Expression moves its macros meanwhile.")
+                            : L"Let Expression move Morph instead of macros: heel A, toe B. While Morph moves, this instance uses about "
+                              L"twice the CPU."};
             case Spot::ExpressionTag:
                 return {ExpressionTag(hit.control), plugin_.expression_plan(plugin_.shown_place()).macro[hit.control] != 0.f
                                                         ? L"Expression moves this macro. Click to release it."
@@ -14039,6 +14107,7 @@ class TapView final : public EditorSurface {
                     case 5: return {box, L"Routing, groups and switches change halfway."};
                     case 6: return {box, L"Routing, groups and switches change at the end of the way."};
                     case 10:
+                        if (plugin_.ExpressionMorphShown()) return {box, L"Expression moves Morph. Switch it off by EXPRESSION on the Macros page to drag here."};
                         return {box, ready ? L"Drag to blend A and B: the host's Morph parameter. Edits the current preset; Undo restores it. "
                                              L"While Morph moves, this instance uses about twice the CPU."
                                            : L"Capture a sound on each side first."};
@@ -14813,7 +14882,7 @@ class TapView final : public EditorSurface {
             Redraw();
             return;
         }
-        if (!m.Ready() || action == 13) return;
+        if (!m.Ready() || action == 13 || plugin_.ExpressionMorphShown()) return;     // Expression moves it
         if (action == 10) {
             drag_ = Drag::Morph;
             host_.CapturePointer();
@@ -14857,7 +14926,7 @@ class TapView final : public EditorSurface {
             const bool active = (i < 2 && m.pin[i].place >= 0) || (i == 4 + static_cast<int>(m.switches))
                 || duration || (running_ && (i == 13 || i == 11 + static_cast<int>(sweep_to_)));
             const bool disabled = (i == 2 && !plugin_.HaveOther()) || (i == 3 && !m.Used()) || (i > 10 && i < 14 && !m.Ready())
-                || (i == 13 && !running_);
+                || (i == 13 && !running_) || (i > 10 && i < 13 && plugin_.ExpressionMorphShown());
             const RECT box = MorphKey(i);
             if (disabled) VWrite(labels[i], box, DimInkColour(), kCentred);
             else DeckKey(box, labels[i], active, hover_.spot == Spot::Morph && hover_.action == i);
@@ -14882,10 +14951,11 @@ class TapView final : public EditorSurface {
             VFill({sx, cy + Px(8), sx + Px(1), cy + Px(tick % 5 ? 11 : 15)}, BarInkColour());
         }
         if (m.Ready()) VFill({x - Px(4), cy - Px(12), x + Px(4), cy + Px(12)}, ink);
-        wchar_t text[32];
-        WideFormat(text, 32, L"%.1f%%", 100. * m.position);
+        wchar_t text[48];
+        if (plugin_.ExpressionMorphShown()) WideFormat(text, 48, L"%.1f%%  by Expression", 100. * m.position);
+        else WideFormat(text, 48, L"%.1f%%", 100. * m.position);
         face_ = V::UiName;
-        VWrite(m.Ready() ? text : L"\u2014", Deck(kDeckWidth / 2 - 50, 82, 100, 36), ink, kCentred);
+        VWrite(m.Ready() ? text : L"\u2014", Deck(kDeckWidth / 2 - 110, 82, 220, 36), ink, kCentred);
         face_ = V::UiSmall;
         VWrite(L"SWITCHES & ROUTING", Deck(15, 174, 238, 25), FaintInkColour(), kLeft);
         VWrite(L"SWEEP TIME", Deck(kDeckWidth - 246, 174, 231, 25), FaintInkColour(), kLeft);
@@ -15038,12 +15108,22 @@ class TapView final : public EditorSurface {
 
     /// Expression in the Macros page's head: EXPRESSION, what it moves in this preset, its bar from the middle, its value.
     void PaintExpression() {
-        const std::wstring name = plugin_.ExpressionName(plugin_.shown_place());
+        const bool to_morph = plugin_.ExpressionMorphShown();
+        const std::wstring name = to_morph ? std::wstring(L"Morph A \u2192 B") : plugin_.ExpressionName(plugin_.shown_place());
         const bool hot = hover_.spot == Spot::Expression || drag_ == Drag::Expression;
         VFill(ExpressionStrip(), hot ? UnderMousePaperColour() : ListPaperColour());
         face_ = V::UiSmall;
         VWrite(L"EXPRESSION", Deck(24, 44, 78, 25), FaintInkColour(), kLeft);
-        VWrite(name.empty() ? L"tag macros with EXP" : name.c_str(), Deck(104, 44, 124, 25), name.empty() ? FaintInkColour() : InkColour(), kLeft);
+        VWrite(name.empty() ? L"tag macros with EXP" : name.c_str(), Deck(104, 44, 94, 25), name.empty() ? FaintInkColour() : InkColour(),
+               kLeft | DT_END_ELLIPSIS);
+        // The switch: lit while it is on; dim while Morph has no two ends - then Expression does what it always did.
+        const RECT key = ExpressionMorphKey();
+        if (plugin_.expression_morph() && !plugin_.Morph().Ready()) {
+            VFill(key, hover_.spot == Spot::ExpressionMorph ? UnderMousePaperColour() : ListPaperColour());
+            VWrite(L"\u2192 Morph", key, DimInkColour(), kCentred);
+        } else {
+            DeckKey(key, L"\u2192 Morph", plugin_.expression_morph(), hover_.spot == Spot::ExpressionMorph);
+        }
         const float position = plugin_.shown_expression();
         const RECT bar = ExpressionBar();
         const int cy = (bar.top + bar.bottom) / 2, mid = (bar.left + bar.right) / 2;

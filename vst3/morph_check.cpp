@@ -131,6 +131,8 @@ int main(int count, char** arguments) {
     b.effect_level *= 0.8f;
     const auto without_ends = StateBytes(611, false, 0);
     const auto with_ends = MorphStateBytes(611, a, b, 0.0f);
+    constexpr std::uint32_t kToMorph = 1u << 8;     // EX01: Expression moves Morph (0.7)
+    const auto by_expression = MorphStateBytes(611, a, b, 0.5f, 1, {0, 0, 0, 0}, 0.5f, kToMorph);
 
     Lane none;
     Lane flat;
@@ -166,13 +168,15 @@ int main(int count, char** arguments) {
         {"without ends", &without_ends, &none},
         {"with ends, Morph standing still", &with_ends, &none},
         {"with ends and a lane that does not move", &with_ends, &flat},
+        {"Expression -> Morph, the pedal standing still", &by_expression, &none},
     };
-    std::vector<double> new_load[3], old_load[3], move_load, stop_load, stop_after, still_after;
+    constexpr int kStill = 4;
+    std::vector<double> new_load[kStill], old_load[kStill], move_load, stop_load, stop_after, still_after;
     double slowest_moving = 0.0;
-    bool same[3] = {true, true, true};
+    bool same[kStill] = {true, true, true, true};
     bool finite = true;
     for (int pass = 0; pass < 5; ++pass) {
-        for (int way = 0; way < 3; ++way) {
+        for (int way = 0; way < kStill; ++way) {
             const Measured by_new = Measure(candidate, host, *still[way].state, *still[way].lane);
             const Measured by_old = Measure(v061, host, *still[way].state, *still[way].lane);
             new_load[way].push_back(by_new.sound);
@@ -189,7 +193,7 @@ int main(int count, char** arguments) {
         const Measured standing = Measure(candidate, host, with_ends, at_b, kStops + 48000);
         still_after.push_back(standing.after);
     }
-    for (int way = 0; way < 3; ++way) {
+    for (int way = 0; way < kStill; ++way) {
         const double ratio = Median(new_load[way]) / Median(old_load[way]);
         Report(ratio <= 1.03 && same[way],
                "M09 %s: %.3f %% of a core (0.6.1 %.3f %%, x%.3f, at most x1.03); the bits of 0.6.1 (%d)",
@@ -242,6 +246,22 @@ int main(int count, char** arguments) {
                "M03 a project of 0.7 (a demo's ends, a sweep of 4 bars, Morph at 40 %%) in 0.6.1: opens %d, keeps all but MS01 %d, "
                "plays the bits 0.7 plays %d",
                opened, kept_by_old == known, SameBits(by_new, by_old));
+    }
+
+    // M13: a project with Expression -> Morph opens in 0.6.1, which keeps it without the switch (bit 8 of EX01's
+    // macros): Expression then has its recipe again.
+    {
+        const auto switched = MorphStateBytes(611, a, b, 0.3f, 1, {0, 0, 0, 0}, 0.3f, kToMorph | 5u);
+        auto expected = switched;
+        expected[expected.size() - 3] = 0;          // EX01's macros, little end first: bit 8 is the second byte's lowest
+        Instance old;
+        std::vector<unsigned char> kept_by_old;
+        const bool opened = old.Make(v061.module, host, nullptr) && old.RecallState(switched);
+        if (opened) kept_by_old = old.State();
+        if (old.component != nullptr) old.Free();
+        Report(opened && kept_by_old == expected,
+               "M13 a project with Expression -> Morph in 0.6.1: opens %d, keeps all of it but the switch %d",
+               opened, kept_by_old == expected);
     }
 
     // The 12 Afterhours demos (the prototype's case), as vst3_check saved them: moving all the time against standing at A.
