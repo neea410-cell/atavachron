@@ -5641,6 +5641,72 @@ Plugin::~Plugin() {
 constexpr int kKeyReturn = 4, kKeyEscape = 6, kKeyEnd = 9, kKeyHome = 10, kKeyLeft = 11, kKeyUp = 12, kKeyRight = 13, kKeyDown = 14, kKeyPageUp = 15, kKeyPageDown = 16;
 constexpr int kKeyBack = 1, kKeyTab = 2, kKeySpace = 7, kKeyEnter = 19, kKeyDelete = 22;
 
+/// The caret of a one-line text field and the other end of its selection, both counted in characters. The preset
+/// name, the browser's search and a typed value all edit through EditText, as a standard edit box does.
+struct TextCaret {
+    std::size_t caret = 0, anchor = 0;
+    std::size_t First() const { return std::min(caret, anchor); }
+    std::size_t Last() const { return std::max(caret, anchor); }
+    bool Selected() const { return caret != anchor; }
+    void SelectAll(const std::wstring& text) {
+        anchor = 0;
+        caret = text.size();
+    }
+    void Place(std::size_t at, bool extend) {
+        caret = at;
+        if (!extend) anchor = at;
+    }
+};
+
+enum class TextEdit { Ignored, Moved, Changed };
+
+/// One key in a text field: a character typed at the caret (replacing the selection), Backspace and Delete at the
+/// caret or on the selection, Left/Right/Home/End moving the caret and, with Shift, the selection. Without Shift,
+/// Left and Right first collapse a selection to its start or end. At most `limit` characters are kept.
+TextEdit EditText(std::wstring& text, TextCaret& at, std::size_t limit, int code, wchar_t letter, bool shift) {
+    at.caret = std::min(at.caret, text.size());
+    at.anchor = std::min(at.anchor, text.size());
+    const auto replace = [&](const std::wstring& with) {
+        const std::size_t first = at.First();
+        text.erase(first, at.Last() - first);
+        const std::size_t room = text.size() < limit ? limit - text.size() : 0;
+        const std::size_t taken = std::min(with.size(), room);
+        text.insert(first, with, 0, taken);
+        at.Place(first + taken, false);
+        return TextEdit::Changed;
+    };
+    const auto move = [&](std::size_t to) {
+        at.Place(std::min(to, text.size()), shift);
+        return TextEdit::Moved;
+    };
+    switch (code) {
+        case kKeyBack:
+        case kKeyDelete:
+            if (!at.Selected()) {
+                if (code == kKeyDelete && at.caret < text.size()) {
+                    ++at.caret;
+                } else if (code == kKeyBack && at.caret > 0) {
+                    --at.caret;
+                } else {
+                    return TextEdit::Moved;         // nothing to erase: the key is still the field's
+                }
+            }
+            return replace(L"");
+        case kKeyLeft:
+            return move(at.Selected() && !shift ? at.First() : (at.caret > 0 ? at.caret - 1 : 0));
+        case kKeyRight:
+            return move(at.Selected() && !shift ? at.Last() : at.caret + 1);
+        case kKeyHome:
+            return move(0);
+        case kKeyEnd:
+            return move(text.size());
+        case kKeySpace:
+            return replace(L" ");
+        default:
+            return letter >= 32 ? replace(std::wstring(1, letter)) : TextEdit::Ignored;
+    }
+}
+
 constexpr UINT kTimerMs = 40;
 constexpr int kQuietTicks = 8;                      // so many ticks without a block played: no sound runs
 
@@ -8226,7 +8292,7 @@ class TapView final : public EditorSurface {
         searching_ = on;
         if (on) {
             TakeKeyboard();
-            select_query_ = !state_.library.query.empty();
+            query_at_.SelectAll(state_.library.query);
         } else {
             GiveKeyboard();
         }
@@ -8274,7 +8340,7 @@ class TapView final : public EditorSurface {
         Results(true);
         if (button == Reset) Reveal(plugin_.shown_place());
     }
-    void QueryKey(int code, wchar_t letter) {
+    void QueryKey(int code, wchar_t letter, bool shift) {
         auto& lib = state_.library;
         if (code == kKeyEscape) {
             OpenList(false);
@@ -8292,20 +8358,17 @@ class TapView final : public EditorSurface {
             CommitAction();
             return;
         }
-        if (StepOfKey(code)) {
+        // Up, Down and the page keys walk the results; Left, Right, Home and End belong to the text.
+        if (code == kKeyUp || code == kKeyDown || code == kKeyPageUp || code == kKeyPageDown) {
             Key(code);
             return;
         }
-        auto& query = lib.query;
-        if (code == kKeyBack || code == kKeyDelete) {
-            if (select_query_ || code == kKeyDelete) query.clear();
-            else if (!query.empty()) query.pop_back();
-        } else if (letter >= 32 || code == kKeySpace) {
-            if (select_query_) query.clear();
-            if (query.size() < 64) query.push_back(code == kKeySpace ? L' ' : letter);
-        } else return;
-        select_query_ = false;
-        Results(true);
+        const TextEdit edit = EditText(lib.query, query_at_, 64, code, letter, shift);
+        if (edit == TextEdit::Changed) {
+            Results(true);
+        } else if (edit == TextEdit::Moved) {
+            Redraw();
+        }
     }
     void PaintFilters() {
         const RECT bar = FilterStrip();
@@ -8330,10 +8393,12 @@ class TapView final : public EditorSurface {
                 } else if (empty && !searching_) {
                     VWrite(Wide ? L"Search...   Ctrl+F" : L"Search...", box, FaintInkColour(), kLeft);
                 } else {
-                    const std::wstring text = lib.query + (searching_ && !select_query_ ? L"|" : L"");
-                    if (searching_ && select_query_) VFill(box, ChosenPaperColour());
-                    const SIZE size = {graphics_.Measure(text.c_str(), face_), 0};
-                    VWrite(text.c_str(), box, InkColour(), size.cx > box.right - box.left ? DT_RIGHT | DT_VCENTER | DT_SINGLELINE : kLeft);
+                    // Not focused: the text alone, its end in view, as before.
+                    TextCaret at = query_at_;
+                    if (!searching_) at.Place(lib.query.size(), false);
+                    query_layout_ = PaintTyped(lib.query, at, face_, box, box.left,
+                                               RECT{box.left, box.top + Px(3), box.right, box.bottom - Px(3)}, InkColour(), InkColour(),
+                                               ChosenPaperColour(), InkColour(), Px(1), searching_);
                 }
                 continue;
             }
@@ -9463,7 +9528,7 @@ class TapView final : public EditorSurface {
         if (name_text_.empty()) {
             name_text_ = DefaultName(to);
         }
-        SelectAllName();
+        name_at_.SelectAll(name_text_);
         TakeKeyboard();
         Redraw();
     }
@@ -9500,80 +9565,14 @@ class TapView final : public EditorSurface {
         Redraw();
     }
 
-    // The name field behaves as a standard single-line edit box. Positions are counted in characters;
-    // the selection runs between the anchor and the caret.
-    std::size_t NameSelectionStart() const { return std::min(name_caret_, name_anchor_); }
-    std::size_t NameSelectionEnd() const { return std::max(name_caret_, name_anchor_); }
-
-    void SelectAllName() {
-        name_anchor_ = 0;
-        name_caret_ = name_text_.size();
-    }
-
-    void ReplaceNameSelection(const std::wstring& text) {
-        const std::size_t start = NameSelectionStart();
-        name_text_.erase(start, NameSelectionEnd() - start);
-        const std::size_t limit = static_cast<std::size_t>(kNameRoom - 1);
-        const std::size_t room = name_text_.size() < limit ? limit - name_text_.size() : 0;
-        const std::size_t taken = std::min(text.size(), room);
-        name_text_.insert(start, text, 0, taken);
-        name_caret_ = name_anchor_ = start + taken;
-    }
-
-    void TypeInName(wchar_t letter) {
-        if (letter >= 32) {
-            ReplaceNameSelection(std::wstring(1, letter));
-        }
-        Redraw();
-    }
-
-    /// Backspace or Delete: the selection, if any; otherwise the character before or after the caret.
-    void EraseInName(bool forward) {
-        if (name_caret_ == name_anchor_) {
-            if (forward && name_caret_ < name_text_.size()) {
-                ++name_caret_;
-            } else if (!forward && name_caret_ > 0) {
-                --name_caret_;
-            }
-        }
-        ReplaceNameSelection(L"");
-        Redraw();
-    }
-
-    /// The caret moves to `to`; with Shift the selection follows it, without Shift it collapses there.
-    void MoveNameCaret(std::size_t to, bool extend) {
-        name_caret_ = std::min(to, name_text_.size());
-        if (!extend) {
-            name_anchor_ = name_caret_;
-        }
-        Redraw();
-    }
-
     /// A key while a name is typed, as VST3 numbers it, or a letter. Everything is the name's meanwhile.
     void NamingKey(int code, wchar_t letter, bool shift) {
-        const bool selected = name_caret_ != name_anchor_;
         if (code == kKeyReturn || code == kKeyEnter) {
             EndNaming(true);
         } else if (code == kKeyEscape) {
             EndNaming(false);
-        } else if (code == kKeyBack) {
-            EraseInName(false);
-        } else if (code == kKeyDelete) {
-            EraseInName(true);
-        } else if (code == kKeyLeft) {
-            // Without Shift, Left first collapses a selection to its start, as in a standard edit box.
-            const std::size_t back = name_caret_ > 0 ? name_caret_ - 1 : 0;
-            MoveNameCaret(selected && !shift ? NameSelectionStart() : back, shift);
-        } else if (code == kKeyRight) {
-            MoveNameCaret(selected && !shift ? NameSelectionEnd() : name_caret_ + 1, shift);
-        } else if (code == kKeyHome) {
-            MoveNameCaret(0, shift);
-        } else if (code == kKeyEnd) {
-            MoveNameCaret(name_text_.size(), shift);
-        } else if (code == kKeySpace) {
-            TypeInName(L' ');
-        } else if (letter >= 32) {
-            TypeInName(letter);
+        } else if (EditText(name_text_, name_at_, kNameRoom - 1, code, letter, shift) != TextEdit::Ignored) {
+            Redraw();
         }
     }
 
@@ -9749,7 +9748,8 @@ class TapView final : public EditorSurface {
     struct NumberEntry {
         Hit hit;
         int place = -1;
-        bool side_b = false, fresh = true, dirty = false;
+        bool side_b = false, dirty = false;
+        TextCaret at;
         float low = 0, high = 10;
         bool db = false, pan = false, filter = false, notes = false;
         std::wstring unit, text, hint, error;
@@ -9853,6 +9853,7 @@ class TapView final : public EditorSurface {
             n.high = ud::kLevelHighestDb;
         }
         if (n.text.empty()) n.text = Decimal(current);
+        n.at.SelectAll(n.text);
         n.hint = Decimal(n.low) + L"  to  " + Decimal(n.high) + L" " + n.unit;
         if (n.db) n.hint += L"    /    0.5 dB steps";
         if (n.pan) n.hint += L"    /    L3.5, C, R3.5";
@@ -9912,7 +9913,7 @@ class TapView final : public EditorSurface {
     void AcceptNumber() {
         auto& n = number_;
         const auto h = n.hit;
-        if (n.fresh && !n.error.empty()) return;
+        if (!n.error.empty()) return;  // rejected and not edited since: nothing new to accept
         if (plugin_.shown_place() != n.place || plugin_.SideB() != n.side_b || Blocked(h) || !n.dirty) {
             CancelNumber();
             return;
@@ -9928,7 +9929,7 @@ class TapView final : public EditorSurface {
         else if (n.db && std::fabs(ud::LevelInRange(v) - v) > 0.00001f) n.error = L"Use 0.5 dB steps, e.g. -3.5 dB.";
         else if (n.filter && v > 0 && v < 0.1f) n.error = L"Use 0 for Off, or a value from 0.1 to 10.";
         if (!n.error.empty()) {
-            n.fresh = true;
+            n.at.SelectAll(n.text);
             Redraw();
             return;
         }
@@ -9949,20 +9950,16 @@ class TapView final : public EditorSurface {
         CommitAction();
         Tick();
     }
-    void NumberKey(int code, wchar_t letter) {
+    void NumberKey(int code, wchar_t letter, bool shift) {
         if (code == kKeyReturn || code == kKeyEnter) { AcceptNumber(); return; }
         if (code == kKeyEscape) { CancelNumber(); return; }
         auto& n = number_;
-        if (code == kKeyBack || code == kKeyDelete) {
-            if (n.fresh || code == kKeyDelete) n.text.clear();
-            else if (!n.text.empty()) n.text.pop_back();
-        } else if (letter >= 32 || code == kKeySpace) {
-            if (n.fresh) n.text.clear();
-            if (n.text.size() < 20) n.text.push_back(code == kKeySpace ? L' ' : letter);
-        } else return;
-        n.fresh = false;
-        n.dirty = true;
-        n.error.clear();
+        const TextEdit edit = EditText(n.text, n.at, 20, code, letter, shift);
+        if (edit == TextEdit::Ignored) return;
+        if (edit == TextEdit::Changed) {
+            n.dirty = true;
+            n.error.clear();
+        }
         Redraw();
     }
     // The same value rectangle is used for hit testing, hover and the editor.
@@ -10072,12 +10069,8 @@ class TapView final : public EditorSurface {
         VFill(input, ListPaperColour(), radius);
         VFrame(input, ink, radius);
         const int x = (input.left + input.right - text_width) / 2;
-        if (n.fresh) VFill({x - Px(3), input.top + Px(3), x + text_width + Px(3), input.bottom - Px(3)}, ChosenPaperColour(), 2);
-        VText(n.text.c_str(), input, InkColour(), face, V::Centre);
-        if (!n.fresh) {
-            const int end = x + text_width + Px(1);
-            VFill({end, input.top + Px(4), end + Px(2), input.bottom - Px(4)}, ink);
-        }
+        number_layout_ = PaintTyped(n.text, n.at, face, input, x, RECT{input.left, input.top + Px(4), input.right, input.bottom - Px(4)},
+                                    InkColour(), InkColour(), ChosenPaperColour(), ink, Px(2), true);
         if (!n.error.empty()) {
             const int w = graphics_.Measure(n.error.c_str(), V::UiSmall) + Px(20), h = Px(Wide ? 28 : 24);
             const int left = Within(cx - w / 2, Px(4), Px(kViewWidth - 4) - w);
@@ -10093,8 +10086,8 @@ class TapView final : public EditorSurface {
     bool Typing() const { return Numeric() || searching_ || naming_; }
     void EditKey(int code, wchar_t letter, bool reverse = false) {
         if (Numeric() && (code == kKeyTab || letter == L'\t')) AdvanceNumber(reverse);
-        else if (Numeric()) NumberKey(code, letter);
-        else if (searching_) QueryKey(code, letter);
+        else if (Numeric()) NumberKey(code, letter, reverse);
+        else if (searching_) QueryKey(code, letter, reverse);
         else if (naming_) NamingKey(code, letter, reverse);
     }
     bool Find() {
@@ -10102,16 +10095,16 @@ class TapView final : public EditorSurface {
         if (panel_open_) ShowPanel(false);
         if (!list_open_) OpenList(true);
         SearchFocus(true);
-        select_query_ = !state_.library.query.empty();
+        query_at_.SelectAll(state_.library.query);
         Redraw();
         return true;
     }
     bool TextShortcut(wchar_t key) {
         if ((key == L'f' || key == L'F' || key == 6) && Find()) return true;
         if ((key == L'a' || key == L'A' || key == 1) && Typing()) {
-            if (Numeric()) number_.fresh = true;
-            if (searching_) select_query_ = true;
-            if (naming_) SelectAllName();
+            if (Numeric()) number_.at.SelectAll(number_.text);
+            if (searching_) query_at_.SelectAll(state_.library.query);
+            if (naming_) name_at_.SelectAll(name_text_);
             Redraw();
             return true;
         }
@@ -10280,8 +10273,7 @@ class TapView final : public EditorSurface {
         if (Numeric()) {
             if (Inside(input_box_, x, y)) {
                 if (!twice) {
-                    number_.fresh = true;
-                    Redraw();
+                    PlaceTypedCaret(number_.text, number_.at, number_layout_, x, shift);
                     return;
                 }
                 CancelNumber(); // Let the original double-click reset or open the note chooser.
@@ -10309,6 +10301,11 @@ class TapView final : public EditorSurface {
         if (naming_) {                              // a click beside the name keeps it, as Return does
             if (!Inside(NameBox(), x, y)) {
                 EndNaming(true);
+            } else if (twice) {
+                name_at_.SelectAll(name_text_);
+                Redraw();
+            } else {
+                PlaceTypedCaret(name_text_, name_at_, name_layout_, x, shift);
             }
             return;
         }
@@ -10329,6 +10326,15 @@ class TapView final : public EditorSurface {
                 return;
             }
             CloseMenu();
+            return;
+        }
+        if (searching_ && list_open_ && !picking_ && Inside(FilterBox(Search), x, y)) {
+            if (twice) {
+                query_at_.SelectAll(state_.library.query);
+                Redraw();
+            } else {
+                PlaceTypedCaret(state_.library.query, query_at_, query_layout_, x, shift);
+            }
             return;
         }
         const Hit hit = HitAt(x, y);
@@ -13805,6 +13811,68 @@ class TapView final : public EditorSurface {
         graphics_.Label(r, text, face_, colour, (how & DT_CENTER) ? V::Centre : (how & DT_RIGHT) ? V::Right : V::Left,
                         (how & DT_END_ELLIPSIS) != 0);
     }
+    /// Where a text field's text began when it was drawn last, and in which face: a click is turned into a caret
+    /// position with it.
+    struct TypedLayout {
+        int left = 0;
+        V::Face face = V::UiCell;
+    };
+
+    /// A one-line text field: its text, the selection and the caret. The text starts at `left`; when it is wider than
+    /// `clip`, it moves left so that the caret stays in view. Everything is clipped to `clip`; the selection and the
+    /// caret span `marks` vertically. Returns where the text began.
+    TypedLayout PaintTyped(const std::wstring& text, const TextCaret& at, V::Face face, const RECT& clip, int left,
+                           const RECT& marks, unsigned ink, unsigned chosen_ink, unsigned chosen_paper, unsigned caret_ink,
+                           int caret_width, bool show_caret) {
+        const auto width_of = [&](std::size_t chars) {
+            return chars > 0 ? graphics_.Measure(text.substr(0, chars).c_str(), face) : 0;
+        };
+        const std::size_t first = std::min(at.First(), text.size());
+        const std::size_t last = std::min(at.Last(), text.size());
+        const std::size_t caret = std::min(at.caret, text.size());
+        const int caret_x = width_of(caret);
+        if (left + caret_x > clip.right - Px(2)) {
+            left = clip.right - Px(2) - caret_x;
+        }
+        const int full = width_of(text.size());
+        graphics_.PushClip(clip);
+        if (last > first) {
+            VFill(RECT{left + width_of(first) - Px(1), marks.top, left + width_of(last) + Px(1), marks.bottom}, chosen_paper);
+        }
+        const auto write = [&](std::size_t from, std::size_t to, unsigned colour) {
+            if (to > from) {
+                const int start = left + width_of(from);
+                graphics_.Label(RECT{start, clip.top, left + full + Px(8), clip.bottom}, text.substr(from, to - from).c_str(), face,
+                                colour, V::Left, false);
+            }
+        };
+        write(0, first, ink);
+        write(first, last, chosen_ink);
+        write(last, text.size(), ink);
+        if (show_caret && first == last) {
+            VFill(RECT{left + caret_x, marks.top, left + caret_x + caret_width, marks.bottom}, caret_ink);
+        }
+        graphics_.PopClip();
+        return TypedLayout{left, face};
+    }
+
+    /// A click in a text field: the caret goes to the gap between characters nearest to `x`; with Shift the selection
+    /// stretches to it.
+    void PlaceTypedCaret(const std::wstring& text, TextCaret& at, const TypedLayout& layout, int x, bool extend) {
+        std::size_t best = 0;
+        const auto distance_to = [x](int edge) { return x > edge ? x - edge : edge - x; };
+        int nearest = distance_to(layout.left);
+        for (std::size_t chars = 1; chars <= text.size(); ++chars) {
+            const int distance = distance_to(layout.left + graphics_.Measure(text.substr(0, chars).c_str(), layout.face));
+            if (distance < nearest) {
+                nearest = distance;
+                best = chars;
+            }
+        }
+        at.Place(best, extend);
+        Redraw();
+    }
+
     /// Menus, the tip, the typed value and the About card, drawn last. A failed pass (a lost device) is drawn
     /// again with the next frame.
     /// What lies over the layout's own surface, in the frame's single pass: Compact's top row (or a name being typed),
@@ -14019,26 +14087,9 @@ class TapView final : public EditorSurface {
             CountOf(naming_to_, wide, 128);
             VWrite(wide, RECT{name.left + Px(4), name.top, name.left + Px(30), name.bottom}, BlueInkColour(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
             const RECT field = {name.left + Px(40), name.top + Px(4), name.right - Px(6), name.bottom - Px(4)};
-            // Each position measured from the start of the text, clipped to the field.
-            const auto x_at = [&](std::size_t chars) {
-                const int width = chars > 0 ? graphics_.Measure(name_text_.substr(0, chars).c_str(), face_) : 0;
-                return std::min(static_cast<int>(field.left) + width, static_cast<int>(field.right));
-            };
-            const std::size_t first = NameSelectionStart(), last = NameSelectionEnd();
-            if (last > first) {
-                VFill(RECT{x_at(first) - Px(1), field.top, x_at(last) + Px(1), field.bottom}, Colours().selection_paper);
-            }
-            const auto write_part = [&](std::size_t from, std::size_t to, unsigned ink) {
-                if (to > from) {
-                    VWrite(name_text_.substr(from, to - from).c_str(), RECT{x_at(from), name.top, field.right, name.bottom},
-                           ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                }
-            };
-            write_part(0, first, Colours().strong_text);
-            write_part(first, last, Colours().selection_text);
-            write_part(last, name_text_.size(), Colours().strong_text);
-            const int caret = x_at(name_caret_);
-            VFill(RECT{caret, field.top, caret + Px(1), field.bottom}, Colours().strong_text);
+            name_layout_ = PaintTyped(name_text_, name_at_, face_, RECT{field.left, name.top, field.right, name.bottom},
+                                      field.left, field, Colours().strong_text, Colours().selection_text,
+                                      Colours().selection_paper, Colours().strong_text, Px(1), true);
         } else {
             plugin_.DraftNumber(place, wide, 128);
             VWrite(wide, RECT{name.left + Px(4), name.top, name.left + Px(30), name.bottom}, BlueInkColour(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
@@ -15348,7 +15399,8 @@ class TapView final : public EditorSurface {
     RECT input_box_{};
 
     // The patch and its list.
-    bool searching_ = false, select_query_ = false, browser_error_ = false;
+    bool searching_ = false, browser_error_ = false;
+    TextCaret query_at_;                            // the search text's caret and selection
     bool list_open_ = false;                        // dropped down under the name
     int top_row_ = 0;                               // the place in the list's first row
     int under_mouse_ = -1;                          // the place in the list the mouse is over, -1: none
@@ -15370,7 +15422,8 @@ class TapView final : public EditorSurface {
     bool naming_rename_ = false;                    // ... only to rename it
     UserSlot naming_base_, pick_sound_, pick_source_base_;
     std::wstring name_text_;                        // what is typed so far ...
-    std::size_t name_caret_ = 0, name_anchor_ = 0;  // ... the caret and the other end of the selection
+    TextCaret name_at_;                             // ... the caret and the selection in it
+    TypedLayout name_layout_, query_layout_, number_layout_;
     bool keys_by_host_ = false, keys_by_window_ = false;   // which way the keys come (IPlugView::onKeyDown, or Windows)
     std::wstring notice_;                           // a word for the user, along the graph's top ...
     int notice_ticks_ = 0;                          // ... for so many ticks yet

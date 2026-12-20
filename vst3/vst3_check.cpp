@@ -6663,6 +6663,20 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
     feed();
     const int searched = TakeNumber(plugin.State().data() + 8);
     Report(empty_safe && searched == 611, "Browser: empty search inert %d, text search found %d (611)", empty_safe, searched);
+    // The search field edits at the caret: Home puts typed text before what is there; End and Backspace act at the end.
+    // "verb 1x" becomes "reverb 1", which finds 611 again, starting from 011.
+    plugin.Recall(PlaceOfName("011"));
+    feed();
+    view->lpVtbl->onKeyDown(view, u'f', 0, 4);
+    TypeKeys(view, "verb 1x");
+    keyboard(kKeyHome);
+    TypeKeys(view, "re");
+    keyboard(kKeyEnd);
+    keyboard(1);                                    // Backspace
+    keyboard(kKeyReturn);
+    feed();
+    const int caret_search = TakeNumber(plugin.State().data() + 8);
+    Report(caret_search == 611, "Browser: search edits at the caret (Home, End, Backspace), found %d (611)", caret_search);
     keyboard(kKeyEscape);
     plugin.Recall(PlaceOfName("611"));
     feed();
@@ -6773,6 +6787,25 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
     const bool restored_note = ctrl_z(false) && std::fabs(tap3().time_ms - triplet) < 0.001f;
     Report(std::fabs(triplet - 166.6667f) < 0.01f && std::fabs(absolute - 321.25f) < 0.001f && restored_note,
            "Numeric: beat %.4f ms, absolute %.4f ms, undo %d", triplet, absolute, restored_note);
+    // The value field edits at the caret: "125", Home, Delete gives "25"; End and "0" give "250"; Left twice and
+    // Shift+Right select the "5", and "1" replaces it: 210 ms.
+    entry(810, 195);
+    TypeKeys(view, "125");
+    keyboard(kKeyHome);
+    keyboard(22);                                   // Delete
+    keyboard(kKeyEnd);
+    TypeKeys(view, "0");
+    keyboard(11);                                   // Left
+    keyboard(11);
+    view->lpVtbl->onKeyDown(view, 0, 13, 1);        // Shift+Right
+    TypeKeys(view, "1");
+    keyboard(kKeyReturn);
+    feed();
+    const float caret_ms = tap3().time_ms;
+    const bool caret_undone = ctrl_z(false);
+    feed();
+    Report(std::fabs(caret_ms - 210.f) < 0.001f && caret_undone,
+           "Numeric: edits at the caret (Home, Delete, End, Left, Shift+Right), %.4f ms (210)", caret_ms);
 
     const auto exact = [&](int x, int y, const char* text) {
         entry(x, y);
