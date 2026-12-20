@@ -579,7 +579,7 @@ constexpr std::uint32_t kSupportCode[kSupportCodeSize] = {
     0x0B123D7Fu,
 };
 // Public releases start at 0.1.0. Keep the VST class ID and state schema independent.
-constexpr char kVersion[] = "0.6.0";
+constexpr char kVersion[] = "0.7.0";
 // Historical development numbers before the public baseline:
                                            // 0.1.0: the first, without the bypass; 0.2.0: 100 places, the board's model;
                                            // 0.3.0: the original, LEVEL; 0.4.0: the window edits, the controls;
