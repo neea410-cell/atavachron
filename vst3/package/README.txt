@@ -1,10 +1,29 @@
-Atavachron 0.6.0 - eight-line modulation delay
+Atavachron 0.7.0 - eight-line modulation delay
 VST3 plug-in for Windows (64-bit), and VST3 and Audio Unit for macOS and VST3 for Linux (alpha) -
 by Arcane Harmonics
 
 Atavachron is a free delay with eight independent delay lines. Each line has its own time,
 feedback, level, pan, filters and modulation, and can listen to the input or to another
 line: from a simple stereo echo to dense chorus clouds and long ambient trails.
+
+WHAT'S NEW IN 0.7.0
+- Morph is a host parameter. Draw a line on its automation lane and the blend from end A to
+  end B follows it exactly - the same in playback and in an offline export, with the window
+  open or closed, at any buffer size. Dragging the Morph bar or a sweep is recorded while the
+  host writes automation. The 12 Afterhours demos are ready for it: pick a card, draw the lane.
+- Sweeps in bars: To A / To B in 1, 2, 4 or 8 bars of the host's tempo (with Host sync), as
+  well as in 0.5, 2 or 8 seconds.
+- Expression -> Morph: a switch in the Expression strip lets the pedal move Morph (heel A,
+  toe B) instead of macros.
+- Different from 0.6: Morph no longer moves the macro controls; they keep their own lanes.
+- While Morph moves, the instance needs more processor time (plan for up to twice; about a
+  third more measured with every line changing); standing still it costs nothing.
+- Projects of earlier versions open with the same sound. A 0.7 project opens in 0.6 with all that
+  0.6 knows: no Morph lane, a sweep in bars becomes the nearest seconds, Expression gets its
+  recipe back.
+- Also: the user bank is safer when several instances or hosts write it (a lock, a .bak
+  copy, conflicts are reported, see USER BANK BACKUP AND RECOVERY); the name, search and value
+  fields have a caret, selection, Home / End; a new instance opens in Modern.
 
 INSPIRATION
 The multi-voice delay textures Allan Holdsworth used in his live sound - many short,
@@ -66,7 +85,8 @@ WHAT'S INSIDE
   the original marked with an assignable controller have their own (Tape Speed, Reverb Time,
   Tempo ...); in any other preset you tag the macros it moves. At 50 % a preset sounds as saved.
 - Patterns (Ping Pong, Stereo Spread, Rhythmic, Golden Ratio, Cluster, Reverse Spread),
-  Randomize with per-parameter locks, and Morph between two states.
+  Randomize with per-parameter locks, and Morph between two sounds - a host parameter, with
+  sweeps in seconds or bars.
 - Solo for single lines, input / output meters, tooltips (can be switched off), values
   typed right where they stand, a resizable window (75 - 200 %).
 

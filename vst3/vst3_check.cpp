@@ -8559,6 +8559,67 @@ void CheckMorph(Module& module, HostContext& host) {
            still, idle_alone, as_before);
 }
 
+#if defined(_WIN32)
+/// QA pictures (no checks): the Macros page with Expression -> Morph on, and the Morph page with both ends, in each
+/// of the five layouts. `clicks`: where each layout has its Macros button and the panel's Morph tab.
+void SaveMorphViews(Module& module, HostContext& host, const Paths& paths) {
+    const ud::Patch a = ud::kPedalPatches.patch[PlaceOfName("611")];
+    ud::Patch b = a;
+    for (ud::BandParams& band : b.band) {
+        band.time_ms *= 0.5f;
+        band.pan = -band.pan;
+    }
+    const char* names[5] = {"compact", "wide", "matrix", "modern", "vintage"};
+    const POINT macros[5] = {{516, 22}, {936, 30}, {932, 31}, {938, 31}, {892, 44}};
+    const POINT morph_tab[5] = {{356, 61}, {800, 72}, {800, 72}, {800, 72}, {800, 92}};
+    for (unsigned mode = 0; mode < 5; ++mode) {
+        for (const bool to_morph : {true, false}) {
+            Instance plugin;
+            if (!plugin.Make(module, host, nullptr)) continue;
+            Stream view_state;
+            view_state.bytes = ViewStateBytes(mode);
+            plugin.controller->lpVtbl->setState(plugin.controller, view_state.AsStream());
+            plugin.RecallState(MorphStateBytes(611, a, b, to_morph ? 0.3f : 0.5f, 4, {0, 0, 0, 0}, 0.5f, to_morph ? 1u << 8 : 0u));
+            Steinberg_IPlugView* view = plugin.controller->lpVtbl->createView(plugin.controller, "editor");
+            Steinberg_ViewRect size = {};
+            if (view == nullptr || view->lpVtbl->getSize(view, &size) != Steinberg_kResultOk) {
+                plugin.Free();
+                continue;
+            }
+            Frame frame;
+            frame.window = MakeHostWindow(size.right - size.left, size.bottom - size.top);
+            void* scale_face = nullptr;
+            if (view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &scale_face) == Steinberg_kResultOk) {
+                auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(scale_face);
+                dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
+                dpi->lpVtbl->release(dpi);
+            }
+            view->lpVtbl->setFrame(view, frame.AsFrame());
+            view->lpVtbl->attached(view, frame.window, "HWND");
+            HWND child = GetWindow(frame.window, GW_CHILD);
+            Pump(150);
+            const auto save = [&](const std::string& name) {
+                const Picture pic = PictureOf(child, false);
+                png::WriteRgb(paths.folder + "\\" + name, pic.rgb.data(), pic.width, pic.height);
+            };
+            ClickAt(child, macros[mode].x, macros[mode].y);
+            Pump(100);
+            if (to_morph) {
+                save(std::string("views-") + names[mode] + "-expression.png");
+            }
+            ClickAt(child, morph_tab[mode].x, morph_tab[mode].y);
+            Pump(100);
+            save(std::string("views-") + names[mode] + (to_morph ? "-morph-by-expression.png" : "-morph.png"));
+            view->lpVtbl->removed(view);
+            view->lpVtbl->setFrame(view, nullptr);
+            view->lpVtbl->release(view);
+            DestroyWindow(frame.window);
+            plugin.Free();
+        }
+    }
+}
+#endif
+
 /// A new instance, as a host makes one - no view state - opens in Modern, at 100 %, in the Dusk palette; opening its
 /// window does not tell the host that the project has changed, and the patch and its sound are untouched. A project's
 /// saved view wins over this: the other checks start from a project saved in Expert Wide.
@@ -8735,6 +8796,10 @@ int main(int count, char** arguments) {
             reader.Free();
             Report(ok && FileBytes(paths.bank) == before, "B03 migrated v2: recall U1, U7 and U15, verify patches and U7 title, no writes");
             return module.Unload() && !checks_failed ? 0 : 1;
+        }
+        if (count == 4 && std::string(arguments[3]) == "--morph-views") {
+            SaveMorphViews(module, host, paths);
+            return module.Unload() ? 0 : 1;
         }
         if (count == 4 && std::string(arguments[3]) == "--check-morph") {
             CheckMorph(module, host);
