@@ -5517,7 +5517,8 @@ class Plugin {
     // What the threads tell each other.
     std::atomic<int> shown_place_{0};               // the parameters as the controller has them: what the window shows
     std::atomic<bool> shown_bypass_{false};
-    UiMode mode_ = UiMode::Wide;
+    // A new instance - no view state from the host - opens in Modern; a project's saved view always wins (0.6.1).
+    UiMode mode_ = UiMode::Modern;
     UiMode previous_mode_ = UiMode::Compact;
     unsigned theme_ = 1;                           // Modern only (0 mint, 1 sunset, 2 Atavachron); no audio or preset state
     bool tooltips_ = true;                         // editor preference, not an audio parameter

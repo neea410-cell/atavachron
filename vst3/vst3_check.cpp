@@ -780,12 +780,41 @@ struct Module {
 
 // ---- one plug-in, as a host holds it ----------------------------------------------------------------------------------------
 
+/// The controller's view state (UDMV, version 9) of a project saved in `mode` (0 Compact, 1 Expert Wide, 2 Matrix,
+/// 3 Modern, 4 Vintage): every size at 100 %, tips and the signal flow on, motion at its defaults, the Dusk palette.
+std::vector<unsigned char> ViewStateBytes(unsigned mode) {
+    std::vector<unsigned char> bytes(60, 0);
+    const auto put = [&](std::size_t at, std::uint32_t number) {
+        for (int byte = 0; byte < 4; ++byte) bytes[at + byte] = static_cast<unsigned char>(number >> (8 * byte));
+    };
+    const auto put_float = [&](std::size_t at, float value) {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &value, 4);
+        put(at, bits);
+    };
+    std::memcpy(bytes.data(), "UDMV", 4);
+    put(4, 9);
+    for (std::size_t zoom : {8u, 16u, 32u, 36u, 52u}) put_float(zoom, 1.0f);
+    put(12, mode == 0 ? 0u : 1u);
+    put(20, 1);                                     // tooltips
+    put(24, mode);
+    put(28, mode == 0 ? 1u : 0u);                   // the view a double click on View goes back to
+    put(40, 1);                                     // signal flow
+    put(44, 100);                                   // motion speed and brightness
+    put(48, 100);
+    put(56, 1);                                     // Dusk
+    return bytes;
+}
+
 struct Instance {
     Steinberg_Vst_IComponent* component = nullptr;
     Steinberg_Vst_IAudioProcessor* processor = nullptr;
     Steinberg_Vst_IEditController* controller = nullptr;
 
-    bool Make(Module& module, HostContext& host, Handler* handler) {
+    /// `as_new`: as a host makes a new instance, with no view state. Otherwise the instance is given the view state of
+    /// a project saved in Expert Wide, the layout the window checks were written against (a new instance opens in
+    /// Modern since 0.6.1; CheckNewView checks that on its own).
+    bool Make(Module& module, HostContext& host, Handler* handler, bool as_new = false) {
         void* object = nullptr;
         if (module.factory->lpVtbl->createInstance(module.factory, kClassId, Steinberg_Vst_IComponent_iid, &object) != Steinberg_kResultOk
             || object == nullptr) {
@@ -804,6 +833,13 @@ struct Instance {
         }
         controller = static_cast<Steinberg_Vst_IEditController*>(object);
         controller->lpVtbl->setComponentHandler(controller, handler != nullptr ? handler->AsHandler() : nullptr);
+        if (!as_new) {
+            Stream wide;
+            wide.bytes = ViewStateBytes(1);
+            if (controller->lpVtbl->setState(controller, wide.AsStream()) != Steinberg_kResultOk) {
+                return false;
+            }
+        }
         return true;
     }
 
@@ -7910,6 +7946,85 @@ int RunUnseen(const std::string& command_line, const std::string& output_path, i
 }
 #endif  // _WIN32: the checks that drive a Win32 window
 
+/// A new instance, as a host makes one - no view state - opens in Modern, at 100 %, in the Dusk palette; opening its
+/// window does not tell the host that the project has changed, and the patch and its sound are untouched. A project's
+/// saved view wins over this: the other checks start from a project saved in Expert Wide.
+void CheckNewView(Module& module, HostContext& host, const Paths& paths) {
+    Instance plugin;
+    Handler handler;
+    if (!plugin.Make(module, host, &handler, true)) {
+        Report(false, "a new instance: made");
+        return;
+    }
+    auto* controller = plugin.controller;
+    Stream saved;
+    controller->lpVtbl->getState(controller, saved.AsStream());
+    const auto& bytes = saved.bytes;
+    const bool modern = bytes.size() == 60 && TakeNumber(bytes.data() + 24) == 3 && TakeNumber(bytes.data() + 28) == 0
+        && TakeNumber(bytes.data() + 56) == 1 && TakeFloat(bytes.data() + 36) == 1.0f;
+    const auto before = plugin.State();
+    Steinberg_IPlugView* view = controller->lpVtbl->createView(controller, "editor");
+    Steinberg_ViewRect size = {};
+    const bool sized = view != nullptr && view->lpVtbl->getSize(view, &size) == Steinberg_kResultOk
+        && size.right - size.left == 1120 && size.bottom - size.top == 700;
+    bool as_saved_modern = true;
+#if defined(_WIN32)
+    // The window of the new instance is that of a project saved in Modern, not of one saved in Expert Wide.
+    const auto shown = [&](Steinberg_IPlugView* editor) {
+        Frame frame;
+        frame.window = MakeHostWindow(1120, 700);
+        void* object = nullptr;
+        if (editor->lpVtbl->queryInterface(editor, Steinberg_IPlugViewContentScaleSupport_iid, &object) == Steinberg_kResultOk) {
+            auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(object);
+            dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
+            dpi->lpVtbl->release(dpi);
+        }
+        editor->lpVtbl->setFrame(editor, frame.AsFrame());
+        editor->lpVtbl->attached(editor, frame.window, "HWND");
+        Pump(200);
+        const Picture picture = PictureOf(frame.window, true);
+        editor->lpVtbl->removed(editor);
+        editor->lpVtbl->setFrame(editor, nullptr);
+        DestroyWindow(frame.window);
+        return picture;
+    };
+    const auto share_apart = [](const Picture& one, const Picture& other) {
+        if (one.rgb.size() != other.rgb.size() || one.rgb.empty()) return 1.0;
+        std::size_t differ = 0;
+        for (std::size_t at = 0; at < one.rgb.size(); ++at) differ += one.rgb[at] != other.rgb[at] ? 1 : 0;
+        return static_cast<double>(differ) / static_cast<double>(one.rgb.size());
+    };
+    const auto shown_as = [&](unsigned mode) {
+        Stream state;
+        state.bytes = ViewStateBytes(mode);
+        controller->lpVtbl->setState(controller, state.AsStream());
+        Steinberg_IPlugView* editor = controller->lpVtbl->createView(controller, "editor");
+        Picture picture;
+        if (editor != nullptr) {
+            picture = shown(editor);
+            editor->lpVtbl->release(editor);
+        }
+        return picture;
+    };
+    double apart_modern = 1.0, apart_wide = 0.0;
+    if (view != nullptr) {
+        const Picture fresh = shown(view);
+        png::WriteRgb(paths.folder + "\\new_instance.png", fresh.rgb.data(), fresh.width, fresh.height);
+        apart_wide = share_apart(fresh, shown_as(1));
+        apart_modern = share_apart(fresh, shown_as(3));
+    }
+    as_saved_modern = apart_modern < 0.005 && apart_wide > 0.10;
+#else
+    (void)paths;
+#endif
+    if (view != nullptr) view->lpVtbl->release(view);
+    const bool quiet = handler.dirty == 0 && plugin.State() == before;
+    plugin.Free();
+    Report(modern && sized && as_saved_modern && quiet,
+           "a new instance opens in Modern at 100 %% in Dusk (view state %d, 1120 x 700 %d, as a project saved in Modern %d); "
+           "the project is not marked changed and the patch is untouched (%d)", modern, sized, as_saved_modern, quiet);
+}
+
 #if defined(__linux__)
 #include "vst3_check_x11.h"
 #elif defined(__APPLE__)
@@ -8045,6 +8160,7 @@ int main(int count, char** arguments) {
     CheckPatchLevel(module, host, paths);
         CheckSpeed(module, host);
         CheckBankMove(module, host, paths);
+        CheckNewView(module, host, paths);
 #else
         // Linux and macOS: everything that does not drive the Win32 window
         CheckFactory(module);
@@ -8060,6 +8176,7 @@ int main(int count, char** arguments) {
         CheckRates(module, host);
         CheckOddCalls(module, host);
         CheckSpeed(module, host);
+        CheckNewView(module, host, paths);
 #if defined(__linux__)
         CheckLinuxWindow(module, host, paths);
 #elif defined(__APPLE__)
