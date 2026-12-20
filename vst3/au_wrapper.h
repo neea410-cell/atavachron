@@ -1000,7 +1000,9 @@ class Unit {
         return info;
     }
     /// What the plug-in's own state does not hold: what a VST3 host keeps for it.
-    static bool HostKept(Steinberg_Vst_ParamID id) { return id != kPatchParameter && id != kLevelParameter && id != kBypassParameter; }
+    static bool HostKept(Steinberg_Vst_ParamID id) {
+        return id != kPatchParameter && id != kLevelParameter && id != kBypassParameter && id != kMorphParameter;   // Morph: in the state
+    }
     OSStatus SetClassInfo(const void* info) {
         Api& a = Api::Get();
         if (info == nullptr || a.CFGetTypeID(info) != a.CFDictionaryGetTypeID()) {

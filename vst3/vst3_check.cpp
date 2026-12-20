@@ -111,7 +111,7 @@ constexpr Steinberg_Vst_ParamID kLevelParameter = 2;
 constexpr Steinberg_Vst_ParamID kFirstControlParameter = 3;     // "Control 1" .. "Control 8"
 constexpr int kControls = 8;
 constexpr Steinberg_Vst_ParamID kExpressionParameter = kFirstControlParameter + kControls;     // "Expression" (0.3.1)
-constexpr int kParameters = 4 + kControls;
+constexpr int kParameters = 5 + kControls;           // Patch, Bypass, Level, the controls, Expression and Morph (0.7)
 constexpr int kFactoryPlaces = ud::kPedalPatchCount;   // 1 .. 90, the factory's ...
 constexpr int kUserPlaces = 90;                          // ... and U1 .. U90, the user's (0.5.0)
 constexpr int kPlaces = kFactoryPlaces + kUserPlaces;
@@ -583,10 +583,12 @@ struct Changes : Counted {
         Face face;
         Changes* owner = nullptr;
         Steinberg_Vst_ParamID id = 0;
-        double value = 0.0;
+        int points = 1;                             // one point at the block's start, or a line's points (Ramp, Line)
+        Steinberg_int32 offsets[8] = {};
+        double values[8] = {};
     };
     Face face;
-    Queue queues[12];
+    Queue queues[16];
     int count = 0;
 
     Changes() {
@@ -598,10 +600,27 @@ struct Changes : Counted {
     }
     Steinberg_Vst_IParameterChanges* AsChanges() { return reinterpret_cast<Steinberg_Vst_IParameterChanges*>(&face); }
     void Add(Steinberg_Vst_ParamID id, double value) {
-        if (count < 12) {
-            queues[count].id = id;
-            queues[count].value = value;
-            ++count;
+        Line(id, {{0, value}});
+    }
+    /// A parameter on a straight line through the block, as a host's automation gives it: a point at its first sample
+    /// and one at its last.
+    void Ramp(Steinberg_Vst_ParamID id, double first, Steinberg_int32 last_offset, double last) {
+        if (last_offset > 0) {
+            Line(id, {{0, first}, {last_offset, last}});
+        } else {
+            Line(id, {{0, first}});
+        }
+    }
+    /// A lane's points in this block (offset, value), in order - a host sends one at each corner of the drawn line too.
+    void Line(Steinberg_Vst_ParamID id, const std::vector<std::pair<Steinberg_int32, double>>& line) {
+        if (count < 16 && !line.empty()) {
+            Queue& queue = queues[count++];
+            queue.id = id;
+            queue.points = static_cast<int>(std::min<std::size_t>(line.size(), 8));
+            for (int point = 0; point < queue.points; ++point) {
+                queue.offsets[point] = line[static_cast<std::size_t>(point)].first;
+                queue.values[point] = line[static_cast<std::size_t>(point)].second;
+            }
         }
     }
     void Set(int place) { Add(kPatchParameter, NormalizedOf(place)); }
@@ -639,13 +658,14 @@ struct Changes : Counted {
         return static_cast<Steinberg_uint32>(--Of<Queue>(face).owner->holds);
     }
     static Steinberg_Vst_ParamID SMTG_STDMETHODCALLTYPE QueueId(void* face) { return Of<Queue>(face).id; }
-    static Steinberg_int32 SMTG_STDMETHODCALLTYPE QueuePoints(void*) { return 1; }
+    static Steinberg_int32 SMTG_STDMETHODCALLTYPE QueuePoints(void* face) { return Of<Queue>(face).points; }
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE QueuePoint(void* face, Steinberg_int32 index, Steinberg_int32* offset, Steinberg_Vst_ParamValue* value) {
-        if (index != 0) {
+        const Queue& queue = Of<Queue>(face);
+        if (index < 0 || index >= queue.points) {
             return Steinberg_kInvalidArgument;
         }
-        *offset = 0;
-        *value = Of<Queue>(face).value;
+        *offset = queue.offsets[index];
+        *value = queue.values[index];
         return Steinberg_kResultOk;
     }
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE QueueAdd(void*, Steinberg_int32, Steinberg_Vst_ParamValue, Steinberg_int32*) {
@@ -1380,7 +1400,7 @@ void CheckInterfaces(Module& module, HostContext& host) {
         && controller->lpVtbl->getParamNormalized(controller, kPatchParameter) == NormalizedOf(kPlaces / 2)
         && controller->lpVtbl->setParamNormalized(controller, kPatchParameter, 1.0) == Steinberg_kResultOk
         && controller->lpVtbl->getParamNormalized(controller, kPatchParameter) == 1.0
-        && controller->lpVtbl->setParamNormalized(controller, kExpressionParameter + 1, 0.5) != Steinberg_kResultOk;
+        && controller->lpVtbl->setParamNormalized(controller, kExpressionParameter + 2, 0.5) != Steinberg_kResultOk;
     Report(eleven_parameters && fresh && described && steps_right == kPlaces && texts_right == kPlaces && texts_back == kPlaces && typed_right && moves,
            "twelve parameters, a new plug-in at the first patch, the bypass off, LEVEL at 0 dB. The first, \"%s\": %d steps, a list, can be automated; %d of %d steps keep their place, %d have their text, %d texts lead back",
            Narrow(about.title).c_str(), about.stepCount + 1, steps_right, kPlaces, texts_right, texts_back);
@@ -6105,7 +6125,7 @@ void CheckExpression(Module& module, HostContext& host, const Paths& paths) {
         }
         auto* controller = plugin.controller;
         Steinberg_Vst_ParameterInfo info = {};
-        const bool described = controller->lpVtbl->getParameterInfo(controller, kParameters - 1, &info) == Steinberg_kResultOk
+        const bool described = controller->lpVtbl->getParameterInfo(controller, kParameters - 2, &info) == Steinberg_kResultOk
             && info.id == kExpressionParameter && Narrow(info.title) == "Expression" && Narrow(info.shortTitle) == "Expr"
             && Narrow(info.units) == "%" && info.stepCount == 0 && info.defaultNormalizedValue == 0.5
             && info.flags == Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate
@@ -7946,6 +7966,181 @@ int RunUnseen(const std::string& command_line, const std::string& output_path, i
 }
 #endif  // _WIN32: the checks that drive a Win32 window
 
+/// A project with Morph's two ends: the patch at `number` as the list has it, A and B as Morph's ends, Morph at
+/// `position`, the switches at the middle. The bytes are put together here from the description (PutCompare, PutMorph).
+std::vector<unsigned char> MorphStateBytes(int number, const ud::Patch& a, const ud::Patch& b, float position) {
+    std::vector<unsigned char> bytes = StateBytes(number, false, 0, std::vector<ControlBytes>(8));
+    bytes.resize(bytes.size() - 8);                 // StateBytes ends with the settings: length 4, Sync to host
+    const auto compare = [](std::vector<unsigned char>& to, int other, const ud::Patch* patch) {
+        to.insert(to.end(), {'A', 'B', '0', '1'});
+        PushNumber(to, 0);                          // side B
+        PushNumber(to, 0);                          // Mix Lock: nothing held ...
+        for (const float value : {0.0f, 0.0f, 0.0f, 0.0f, 120.0f}) PushFloat(to, value);
+        PushNumber(to, 0);                          // ... and its sync
+        const std::size_t sound = to.size();
+        PushNumber(to, static_cast<std::uint32_t>(patch != nullptr ? other : 0));
+        PushNumber(to, 0);                          // the sound's sync
+        PushPatch(to, patch != nullptr ? *patch : ud::BlankPatch());
+        PushFloat(to, 120.0f);                      // its tempo, no notes
+        to.insert(to.end(), 24, 0);
+        if (patch == nullptr) {                     // no sound: the rest of the record stays 0
+            to.insert(to.end(), 8 * 20, 0);
+            std::fill(to.begin() + static_cast<std::ptrdiff_t>(sound), to.end(), 0);
+            return;
+        }
+        for (int control = 0; control < 8; ++control) {
+            PushFloat(to, 0.0f);
+            PushNumber(to, 0);
+            PushNumber(to, 1);
+            PushFloat(to, 0.0f);
+            PushFloat(to, 10.0f);
+        }
+    };
+    std::vector<unsigned char> settings;
+    PushNumber(settings, 0);                        // Sync to host: off
+    compare(settings, 0, nullptr);
+    settings.insert(settings.end(), {'M', 'R', '0', '1'});
+    PushFloat(settings, position);
+    PushNumber(settings, 1);                        // switches at the middle
+    PushNumber(settings, 1);                        // sweep: 2 s
+    compare(settings, number, &a);
+    compare(settings, number, &b);
+    PushNumber(bytes, static_cast<std::uint32_t>(settings.size()));
+    bytes.insert(bytes.end(), settings.begin(), settings.end());
+    return bytes;
+}
+
+/// Morph (0.7), the host's parameter 12: what it says of itself; a line drawn on its lane plays the same bits in blocks
+/// of any size and offline (the plug-in blends on a grid of its own, not the host's block); a lane that stands still,
+/// and one with no ends to blend, leave the sound exactly as without them.
+void CheckMorph(Module& module, HostContext& host) {
+    const int place = PlaceOfName("611");
+    // A: the patch as the list has it; B: the same edited - half the times, feedback and depth, the pans the other way.
+    const ud::Patch a = ud::kPedalPatches.patch[place];
+    ud::Patch b = a;
+    for (ud::BandParams& band : b.band) {
+        band.time_ms *= 0.5f;
+        band.feedback *= 0.5f;
+        band.depth *= 0.5f;
+        band.pan = -band.pan;
+    }
+    b.effect_level *= 0.8f;
+    const auto with_ends = MorphStateBytes(611, a, b, 0.0f);
+    const auto without_ends = StateBytes(611, false, 0, std::vector<ControlBytes>(8));
+
+    // What it says of itself, with and without its ends.
+    bool described = false, texts = false, typed = false, recalled = false, recall_taken = false;
+    std::string none_text, shown_texts;
+    {
+        Instance plugin;
+        if (plugin.Make(module, host, nullptr)) {
+            auto* controller = plugin.controller;
+            Steinberg_Vst_ParameterInfo info = {};
+            described = controller->lpVtbl->getParameterInfo(controller, kParameters - 1, &info) == Steinberg_kResultOk
+                && info.id == kExpressionParameter + 1 && Narrow(info.title) == "Morph" && Narrow(info.units) == "%"
+                && info.stepCount == 0 && info.defaultNormalizedValue == 0.0
+                && info.flags == Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate
+                && controller->lpVtbl->getParamNormalized(controller, info.id) == 0.0;
+            const auto text_of = [&](double value) {
+                Steinberg_Vst_String128 text = {};
+                controller->lpVtbl->getParamStringByValue(controller, kExpressionParameter + 1, value, text);
+                return text[0] == u'\u2014' && text[1] == 0 ? std::string("\xE2\x80\x94") : Narrow(text);
+            };
+            none_text = text_of(0.5);
+            recall_taken = plugin.RecallState(with_ends);
+            const auto back = plugin.State();
+            recalled = recall_taken && back == with_ends;
+            if (!recalled) {
+                std::size_t at = 0;
+                while (at < back.size() && at < with_ends.size() && back[at] == with_ends[at]) {
+                    ++at;
+                }
+                std::printf("note  Morph state: %zu bytes back of %zu, first apart at %zu\n", back.size(), with_ends.size(), at);
+            }
+            shown_texts = text_of(0.0) + " " + text_of(0.37) + " " + text_of(1.0);
+            texts = none_text == "\xE2\x80\x94" && shown_texts == "A 37% B";
+            const auto value_of = [&](const char* text) {
+                std::vector<char16_t> wide = Wide(text);
+                double value = -1.0;
+                return controller->lpVtbl->getParamValueByString(controller, kExpressionParameter + 1, wide.data(), &value) == Steinberg_kResultOk
+                    ? value : -1.0;
+            };
+            typed = value_of("B") == 1.0 && value_of("a") == 0.0 && value_of("25%") == 0.25 && value_of("x") < 0.0;
+            plugin.Free();
+        }
+    }
+
+    // A line on Morph's lane, 0 to 1 from 0.5 s to 2.5 s, as a host gives it: two points a block.
+    const double rate = 48000.0;
+    const Stereo music = TestSound(rate, 3.0);
+    const auto lane = [&](std::size_t frame) {
+        const double t = (static_cast<double>(frame) - 0.5 * rate) / (2.0 * rate);
+        return t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+    };
+    const std::size_t corner_in = static_cast<std::size_t>(0.5 * rate), corner_out = static_cast<std::size_t>(2.5 * rate);
+    enum class Lane { None, Line, Still };
+    const auto render = [&](const std::vector<unsigned char>& state, int block, bool offline, Lane drawn) {
+        Instance plugin;
+        Stereo out;
+        if (plugin.Make(module, host, nullptr) && plugin.RecallState(state) && plugin.Start(rate, block)) {
+            out.Resize(music.size());
+            for (std::size_t at = 0; at < music.size(); at += static_cast<std::size_t>(block)) {
+                const int count = static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(block), music.size() - at));
+                Changes changes;
+                if (drawn == Lane::Line) {
+                    // The block's first and last sample, and the line's corners in between - as a host sends them.
+                    std::vector<std::pair<Steinberg_int32, double>> points = {{0, lane(at)}};
+                    for (const std::size_t corner : {corner_in, corner_out}) {
+                        if (corner > at && corner < at + static_cast<std::size_t>(count) - 1) {
+                            points.push_back({static_cast<Steinberg_int32>(corner - at), lane(corner)});
+                        }
+                    }
+                    if (count > 1) {
+                        points.push_back({count - 1, lane(at + static_cast<std::size_t>(count) - 1)});
+                    }
+                    changes.Line(kExpressionParameter + 1, points);
+                } else if (drawn == Lane::Still) {
+                    changes.Ramp(kExpressionParameter + 1, 0.0, count - 1, 0.0);
+                }
+                plugin.Play(music.left.data() + at, music.right.data() + at, out.left.data() + at, out.right.data() + at, count,
+                            &changes, nullptr, nullptr, offline);
+            }
+            plugin.Stop();
+        }
+        if (plugin.component != nullptr) plugin.Free();
+        return out;
+    };
+    const Stereo line = render(with_ends, 512, false, Lane::Line);
+    int same_line = 0;
+    for (const int block : {1, 64, 127, 2048}) {
+        const auto apart = Compare(line, render(with_ends, block, false, Lane::Line));
+        same_line += line.size() > 0 && apart.samples == 0 ? 1 : 0;
+        if (apart.samples != 0) {
+            std::printf("note  Morph in blocks of %d: %zu samples apart from blocks of 512\n", block, apart.samples);
+        }
+    }
+    same_line += line.size() > 0 && Compare(line, render(with_ends, 512, true, Lane::Line)).samples == 0 ? 1 : 0;
+    const Stereo plain = render(with_ends, 512, false, Lane::None);
+    const auto moved = Compare(line, plain);
+    const auto same = [](const Stereo& one, const Stereo& other) {
+        return one.size() > 0 && one.size() == other.size() && Compare(one, other).samples == 0;
+    };
+    const Stereo plain_alone = render(without_ends, 512, false, Lane::None);
+    const bool still = same(render(with_ends, 512, false, Lane::Still), plain);
+    const bool idle_alone = same(render(without_ends, 512, false, Lane::Line), plain_alone);
+    const bool as_before = same(plain, plain_alone);
+    bool finite = AllNumbers(line);
+    Report(described && texts && typed && recalled,
+           "Morph, parameter 12: automatable, 0..100 %% from 0, \"A\" / \"37%%\" / \"B\" and \"\xE2\x80\x94\" without ends, typed A, B and %% read back (%d %d %d %d; taken %d; \"%s\", \"%s\")",
+           described, texts, typed, recalled, recall_taken, none_text.c_str(), shown_texts.c_str());
+    Report(same_line == 5 && moved.samples > 0 && finite,
+           "Morph drawn from A to B over 2 s: the same bits in blocks of 1, 64, 127, 512 and 2048 and offline (%d/5); the sound moves (%zu samples differ)",
+           same_line, moved.samples);
+    Report(still && idle_alone && as_before,
+           "Morph standing still: a lane that does not move, a lane with no ends to blend and ends that never move play the bits of none at all (%d %d %d)",
+           still, idle_alone, as_before);
+}
+
 /// A new instance, as a host makes one - no view state - opens in Modern, at 100 %, in the Dusk palette; opening its
 /// window does not tell the host that the project has changed, and the patch and its sound are untouched. A project's
 /// saved view wins over this: the other checks start from a project saved in Expert Wide.
@@ -8050,7 +8245,7 @@ int main(int count, char** arguments) {
     }
 #endif
     if (count < 3) {
-        std::printf("vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe> | --check-recall]\n"
+        std::printf("vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe> | --check-recall | --check-morph]\n"
                     "vst3_check unseen <file for what it prints> <program> [its arguments ...]\n");
         return 2;
     }
@@ -8123,6 +8318,10 @@ int main(int count, char** arguments) {
             Report(ok && FileBytes(paths.bank) == before, "B03 migrated v2: recall U1, U7 and U15, verify patches and U7 title, no writes");
             return module.Unload() && !checks_failed ? 0 : 1;
         }
+        if (count == 4 && std::string(arguments[3]) == "--check-morph") {
+            CheckMorph(module, host);
+            return module.Unload() && !checks_failed ? 0 : 1;
+        }
         if (count == 4 && std::string(arguments[3]) == "--check-recall") {
             CheckCompare(module, host, paths, true);
             return module.Unload() && !checks_failed ? 0 : 1;
@@ -8161,6 +8360,7 @@ int main(int count, char** arguments) {
         CheckSpeed(module, host);
         CheckBankMove(module, host, paths);
         CheckNewView(module, host, paths);
+        CheckMorph(module, host);
 #else
         // Linux and macOS: everything that does not drive the Win32 window
         CheckFactory(module);
@@ -8177,6 +8377,7 @@ int main(int count, char** arguments) {
         CheckOddCalls(module, host);
         CheckSpeed(module, host);
         CheckNewView(module, host, paths);
+        CheckMorph(module, host);
 #if defined(__linux__)
         CheckLinuxWindow(module, host, paths);
 #elif defined(__APPLE__)

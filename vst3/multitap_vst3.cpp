@@ -1266,7 +1266,9 @@ constexpr bool IsControlParameter(Steinberg_Vst_ParamID id) {
 /// The twelfth parameter (0.3.1): Expression, the sheet's assignable controller as a pedal - at its middle the patch plays
 /// as it is kept (kExpressionRecipes).
 constexpr Steinberg_Vst_ParamID kExpressionParameter = kFirstControlParameter + kControls;     // 11
-constexpr int kParameterCount = 3 + kControls + 1;
+/// The thirteenth (0.7): Morph, from the sound captured as A (0) to the one captured as B (1). The audio thread blends.
+constexpr Steinberg_Vst_ParamID kMorphParameter = kExpressionParameter + 1;                    // 12
+constexpr int kParameterCount = 3 + kControls + 2;
 static_assert(sizeof(ExpressionRecipe::macro) / sizeof(float) == kControls, "a recipe moves each macro");
 
 ud::ControlTarget TargetOf(Field field) {
@@ -2161,6 +2163,56 @@ bool SameMorph(const MorphMemory& a, const MorphMemory& b) {
     return a.position == b.position && a.switches == b.switches && a.duration == b.duration
         && SameSound(a.pin[0], b.pin[0]) && SameSound(a.pin[1], b.pin[1]);
 }
+
+/// The sound between a morph's two ends at `fraction` (0: A, 1: B): the patch, its tempo and the demo it belongs to.
+/// What cannot be mixed - routing, groups, sync, waveforms, values that are notes - comes whole from one end, which
+/// the switches choose (at the start, the middle or the end): never an invalid hybrid signal path. The same rule for
+/// the window and the audio thread. The controls are not part of it (0.7): they keep their own host lanes.
+struct MorphSound {
+    ud::Patch patch = ud::BlankPatch();
+    Tempo tempo;
+    int scene = 0;
+};
+MorphSound BlendMorph(const MorphMemory& m, float fraction) {
+    const float t = WithinF(fraction, 0.f, 1.f);
+    const bool right = m.switches == 0 ? t > 0.f : m.switches == 1 ? t >= .5f : t >= 1.f;
+    const auto& a = m.pin[0];
+    const auto& b = m.pin[1];
+    MorphSound out;
+    out.patch = right ? b.patch : a.patch;
+    out.tempo = right ? b.tempo : a.tempo;
+    out.scene = right ? b.scene : a.scene;
+    if (t > 0.f && t < 1.f) {
+        const auto mix = [t](float x, float y) { return x + (y - x) * t; };
+        auto& patch = out.patch;
+        patch.effect_level = mix(a.patch.effect_level, b.patch.effect_level);
+        patch.direct_level = mix(a.patch.direct_level, b.patch.direct_level);
+        patch.direct_pan = mix(a.patch.direct_pan, b.patch.direct_pan);
+        patch.level_db = ud::LevelInRange(mix(a.patch.level_db, b.patch.level_db));
+        out.tempo.bpm = mix(a.tempo.bpm, b.tempo.bpm);
+        for (int i = 0; i < ud::kBands; ++i) {
+            auto& band = patch.band[i];
+            const auto& x = a.patch.band[i];
+            const auto& y = b.patch.band[i];
+            if (x.group_first == y.group_first && x.group_last == y.group_last) {
+                if (!a.tempo.time[i] && !b.tempo.time[i]) {
+                    // Equal relative movement per octave for very different delays.
+                    band.time_ms = x.time_ms == y.time_ms ? x.time_ms : std::exp2(mix(std::log2(x.time_ms), std::log2(y.time_ms)));
+                    if (ud::GroupHead(patch, i) == i) band.time_ms = WithinF(band.time_ms, ud::scale::kMinTimeMs, LongestTimeMs(patch, i));
+                }
+                band.low_cut = mix(x.low_cut, y.low_cut);
+                band.high_cut = mix(x.high_cut, y.high_cut);
+                band.feedback = mix(x.feedback, y.feedback);
+            }
+            if (!a.tempo.tap[i] && !b.tempo.tap[i]) band.tap = mix(x.tap, y.tap);
+            if (x.sync == y.sync && !a.tempo.speed[i] && !b.tempo.speed[i]) band.speed = mix(x.speed, y.speed);
+            band.depth = mix(x.depth, y.depth);
+            band.pan = mix(x.pan, y.pan);
+            band.level = mix(x.level, y.level);
+        }
+    }
+    return out;
+}
 // Optional, tagged extension of v6's length-prefixed settings. Old readers skip it.
 constexpr int kCompareBytes = 44 + kPatchBytes + kTempoBytes + kControls * kControlBytes;
 
@@ -2958,6 +3010,11 @@ struct Mailbox {
     bool reload = false;
     std::uint8_t scene[kPlaces] = {};               // the demo loaded at each place, 0: none (Expression's recipe)
     unsigned expression_macros = 0;                 // the macros the user has given Expression, a bit each
+    // Morph (0.7): both ends and where the window put it, counted when they change; and the places the user edited
+    // (not only a mirror of where Morph stands): an edit ends Morph's hold on the sound.
+    MorphMemory morph;
+    std::uint32_t morph_serial = 0;
+    std::uint64_t user_edited[(kPlaces + 63) / 64] = {};
     std::uint32_t edits = 0;                        // counts what the window has handed over
     // From the audio thread: what the pedal is asked to play now - the patch of its place with what the controls do to
     // it, and DELAY TIME's scale band by band.
@@ -3950,58 +4007,46 @@ class Plugin {
         } else if (action == 3) m = MorphMemory{};
         else if (action < 7) m.switches = action - 4;
         else m.duration = action - 7;
-        Dirty();
+        Post(-1, false);                            // the audio thread's ends follow; the host reads Morph anew
     }
-    // No interpolation of routing, group topology, sync or waveform enums. Take
-    // the entire discrete layer from ONE pin, never an invalid hybrid signal path.
-    void MorphTo(float fraction) {
-        const auto& m = Morph();
-        if (!m.Ready()) return;
+    /// Morph moved - by the window's bar, a sweep or the host's lane: the window's draft of the preset it shows follows
+    /// the blend (BlendMorph), so that it shows and saves what is heard. The audio thread blends on its own, on its grid
+    /// (Play); this only mirrors it. `dirty`: a gesture of the user's; automation that plays is no edit.
+    void MirrorMorph(float fraction, bool dirty) {
+        auto& m = compare_.morph;
         const float t = WithinF(fraction, 0.f, 1.f);
-        const bool right = m.switches == 0 ? t > 0.f : m.switches == 1 ? t >= .5f : t >= 1.f;
-        const auto& a = m.pin[0];
-        const auto& b = m.pin[1];
-        const auto from = CapturePoint();
-        auto to = from;
-        auto& out = to.current;
-        out = m.pin[right ? 1 : 0];
-        out.place = from.current.place; // edit the current draft, not a program change
-        to.compare.morph.position = t;
-        if (t > 0.f && t < 1.f) {
-            const auto mix = [t](float x, float y) { return x + (y - x) * t; };
-            auto& patch = out.patch;
-            patch.effect_level = mix(a.patch.effect_level, b.patch.effect_level);
-            patch.direct_level = mix(a.patch.direct_level, b.patch.direct_level);
-            patch.direct_pan = mix(a.patch.direct_pan, b.patch.direct_pan);
-            patch.level_db = ud::LevelInRange(mix(a.patch.level_db, b.patch.level_db));
-            out.tempo.bpm = mix(a.tempo.bpm, b.tempo.bpm);
-            for (int i = 0; i < ud::kBands; ++i) {
-                auto& band = patch.band[i];
-                const auto& x = a.patch.band[i];
-                const auto& y = b.patch.band[i];
-                if (x.group_first == y.group_first && x.group_last == y.group_last) {
-                    if (!a.tempo.time[i] && !b.tempo.time[i]) {
-                        // Equal relative movement per octave for very different delays.
-                        band.time_ms = x.time_ms == y.time_ms ? x.time_ms : std::exp2(mix(std::log2(x.time_ms), std::log2(y.time_ms)));
-                        if (ud::GroupHead(patch, i) == i) band.time_ms = WithinF(band.time_ms, ud::scale::kMinTimeMs, LongestTimeMs(patch, i));
-                    }
-                    band.low_cut = mix(x.low_cut, y.low_cut);
-                    band.high_cut = mix(x.high_cut, y.high_cut);
-                    band.feedback = mix(x.feedback, y.feedback);
-                }
-                if (!a.tempo.tap[i] && !b.tempo.tap[i]) band.tap = mix(x.tap, y.tap);
-                if (x.sync == y.sync && !a.tempo.speed[i] && !b.tempo.speed[i]) band.speed = mix(x.speed, y.speed);
-                band.depth = mix(x.depth, y.depth);
-                band.pan = mix(x.pan, y.pan);
-                band.level = mix(x.level, y.level);
-            }
-            for (int i = 0; i < kControls; ++i) {
-                if (SameMapping(a.control[i], b.control[i])) out.position[i] = mix(a.position[i], b.position[i]);
-            }
+        if (!m.Ready()) {
+            m.position = t;
+            return;
         }
-        BeginStep(L"Morph");
-        RestorePoint(to, from);
+        if (t == m.position && SameMorphShown(t)) return;
+        m.position = t;
+        const int place = shown_place();
+        const MorphSound sound = BlendMorph(m, t);
+        scene_[place] = sound.scene;
+        bank_view_[place] = sound.patch;
+        tempo_view_[place] = sound.tempo;
+        Post(place, false, dirty, true);
     }
+    /// The draft already is the blend at `t`.
+    bool SameMorphShown(float t) const {
+        const MorphSound sound = BlendMorph(compare_.morph, t);
+        return SamePatch(bank_view_[shown_place()], sound.patch) && SameTempo(tempo_view_[shown_place()], sound.tempo);
+    }
+    /// Morph moved in the window: one gesture of the host's parameter and one step of Undo. Without a host to hear it,
+    /// the audio thread is told directly.
+    void MorphInWindow(float fraction, bool begin, bool end) {
+        if (!Morph().Ready()) return;
+        const float t = WithinF(fraction, 0.f, 1.f);
+        BeginStep(L"Morph");
+        MirrorMorph(t, true);
+        if (handler_ == nullptr) {
+            wanted_morph_.store(t, std::memory_order_relaxed);
+            return;
+        }
+        Gesture(kMorphParameter, t, begin, end);
+    }
+    float morph_position() const { return compare_.morph.position; }
 
     unsigned Locks() const { return compare_.hold.mask; }
     unsigned EditRevision() const { return history_revision_; }
@@ -4280,6 +4325,13 @@ class Plugin {
             plugin.position_[control] = plugin.wanted_position_[control].load(std::memory_order_relaxed);
         }
         plugin.expression_ = plugin.wanted_expression_.load(std::memory_order_relaxed);
+        plugin.morph_engaged_ = false;                  // Morph holds nothing until it moves
+        plugin.morph_now_ = plugin.wanted_morph_.load(std::memory_order_relaxed);
+        plugin.morph_last_value_ = plugin.morph_now_;
+        plugin.morph_last_at_ = -1;
+        plugin.morph_clock_ = 0;
+        plugin.staged_first_ = 0;
+        plugin.staged_count_ = 0;
         plugin.LoadPlaying(place);
         if (plugin.SendChanges()) {
             try {
@@ -4307,6 +4359,7 @@ class Plugin {
             plugin.wanted_position_[control].store(kept.position[control], std::memory_order_relaxed);
         }
         plugin.wanted_expression_.store(kept.expression, std::memory_order_relaxed);
+        plugin.wanted_morph_.store(kept.compare.morph.position, std::memory_order_relaxed);
         plugin.TakeKept(kept);
         plugin.PostAll();
         return Steinberg_kResultOk;
@@ -4494,6 +4547,15 @@ class Plugin {
             info->defaultNormalizedValue = NormalizedOfLevelStep(kLevelZeroStep);
             info->flags = Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate;
         } else if (index == kParameterCount - 1) {
+            // Morph (0.7): from A to B, 0..1 without steps. Each end is a sound the user captured (or a demo's).
+            info->id = kMorphParameter;
+            PutText(info->title, "Morph");
+            PutText(info->shortTitle, "Morph");
+            PutText(info->units, "%");
+            info->stepCount = 0;
+            info->defaultNormalizedValue = 0.0;
+            info->flags = Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate;
+        } else if (index == kParameterCount - 2) {
             // Expression: a pedal, 0..1 without steps, the patch as it is kept at its middle. What it moves follows the
             // patch, so its text says that, not its title (which a host keeps).
             info->id = kExpressionParameter;
@@ -4531,8 +4593,19 @@ class Plugin {
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetParamStringByValue(void* face, Steinberg_Vst_ParamID id, Steinberg_Vst_ParamValue normalized,
                                                                         Steinberg_Vst_TChar* text) {
         const bool control = IsControlParameter(id);
-        if ((id != kPatchParameter && id != kBypassParameter && id != kLevelParameter && !control && id != kExpressionParameter) || text == nullptr) {
+        if ((id != kPatchParameter && id != kBypassParameter && id != kLevelParameter && !control && id != kExpressionParameter
+             && id != kMorphParameter) || text == nullptr) {
             return Steinberg_kInvalidArgument;
+        }
+        if (id == kMorphParameter) {                // "A", "37%", "B"; "—" while it has no two ends
+            const float t = PositionOfNormalized(normalized);
+            wchar_t wide[16];
+            if (!Of<Plugin>(face).Morph().Ready()) WideFormat(wide, 16, L"\u2014");
+            else if (t <= 0.0f) WideFormat(wide, 16, L"A");
+            else if (t >= 1.0f) WideFormat(wide, 16, L"B");
+            else WideFormat(wide, 16, L"%d%%", Within(Whole(100.0f * t), 1, 99));
+            PutWide(text, 128, wide);
+            return Steinberg_kResultOk;
         }
         if (id == kExpressionParameter) {
             const Plugin& plugin = Of<Plugin>(face);
@@ -4568,11 +4641,21 @@ class Plugin {
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetParamValueByString(void* face, Steinberg_Vst_ParamID id, Steinberg_Vst_TChar* text,
                                                                         Steinberg_Vst_ParamValue* normalized) {
         const bool control = IsControlParameter(id);
-        if ((id != kPatchParameter && id != kBypassParameter && id != kLevelParameter && !control && id != kExpressionParameter) || text == nullptr
-            || normalized == nullptr) {
+        if ((id != kPatchParameter && id != kBypassParameter && id != kLevelParameter && !control && id != kExpressionParameter
+             && id != kMorphParameter) || text == nullptr || normalized == nullptr) {
             return Steinberg_kInvalidArgument;
         }
-        if (id == kExpressionParameter) {
+        if (id == kMorphParameter) {                // "A" and "B" too; any other text as Expression's: a percentage
+            int at = 0;
+            while (text[at] == u' ') {
+                ++at;
+            }
+            if ((text[at] == u'A' || text[at] == u'a' || text[at] == u'B' || text[at] == u'b') && (text[at + 1] == 0 || text[at + 1] == u' ')) {
+                *normalized = text[at] == u'A' || text[at] == u'a' ? 0.0 : 1.0;
+                return Steinberg_kResultOk;
+            }
+        }
+        if (id == kExpressionParameter || id == kMorphParameter) {
             // "63", "63%", "Tape Speed 63%": the first number, a percentage of the pedal's travel.
             int at = 0;
             while (text[at] != 0 && !(text[at] >= u'0' && text[at] <= u'9') && text[at] != u'.') {
@@ -4682,6 +4765,9 @@ class Plugin {
         if (id == kExpressionParameter) {
             return plugin.shown_expression();
         }
+        if (id == kMorphParameter) {
+            return plugin.morph_position();
+        }
         if (id == kBypassParameter) {
             return plugin.shown_bypass() ? 1.0 : 0.0;
         }
@@ -4710,6 +4796,8 @@ class Plugin {
             plugin.shown_position_[id - kFirstControlParameter].store(PositionOfNormalized(normalized), std::memory_order_relaxed);
         } else if (id == kExpressionParameter) {
             plugin.shown_expression_.store(PositionOfNormalized(normalized), std::memory_order_relaxed);
+        } else if (id == kMorphParameter) {
+            plugin.MirrorMorph(PositionOfNormalized(normalized), false);   // automation that plays: shown, not an edit
         } else {
             return Steinberg_kInvalidArgument;
         }
@@ -4778,7 +4866,7 @@ class Plugin {
 
     /// The window's patch at `place` has changed - or with `controls` its controls - and goes to the audio thread.
     /// `dirty`: the host hears that the project has changed (not when only the user's bank has, by another plug-in).
-    void Post(int place, bool controls, bool dirty = true) {
+    void Post(int place, bool controls, bool dirty = true, bool mirror = false) {
         // If the last soloed tap is switched off, return to the mix instead of going silent.
         if (place == shown_place() && solo()) {
             unsigned enabled = 0;
@@ -4803,7 +4891,11 @@ class Plugin {
             mail_.bank[place] = bank_view_[place];
             mail_.tempo[place] = tempo_view_[place];
             mail_.changed[place / 64] |= std::uint64_t{1} << (place % 64);
+            if (!mirror) {                          // a user's edit: it ends Morph's hold on the sound
+                mail_.user_edited[place / 64] |= std::uint64_t{1} << (place % 64);
+            }
         }
+        const bool morph_changed = PutMorphMail();
         if (controls) {
             for (int control = 0; control < kControls; ++control) {
                 mail_.control[control] = assignment_[control];
@@ -4813,8 +4905,26 @@ class Plugin {
         PostExpressionPlan();
         mail_.edits = ++edits_;
         latch_.Give();
+        if (morph_changed) ParamValuesChanged();
         if (dirty) {
             Dirty();
+        }
+    }
+
+    /// Both ends of Morph into the mail (under the latch), counted when they or the switches change: the audio thread
+    /// then starts from where the window put Morph. True: they had changed.
+    bool PutMorphMail() {
+        const auto& m = compare_.morph;
+        const auto& sent = mail_.morph;
+        if (SameSound(m.pin[0], sent.pin[0]) && SameSound(m.pin[1], sent.pin[1]) && m.switches == sent.switches) return false;
+        mail_.morph = m;
+        ++mail_.morph_serial;
+        return true;
+    }
+    /// The host reads the parameters' values anew (Morph after its ends changed): not an edit, nothing to record.
+    void ParamValuesChanged() {
+        if (handler_ != nullptr) {
+            handler_->lpVtbl->restartComponent(handler_, Steinberg_Vst_RestartFlags_kParamValuesChanged);
         }
     }
 
@@ -4875,6 +4985,11 @@ class Plugin {
         }
         mail_.controls_changed = true;
         mail_.reload = true;
+        for (std::uint64_t& word : mail_.user_edited) {
+            word = ~std::uint64_t{0};
+        }
+        mail_.morph = compare_.morph;
+        ++mail_.morph_serial;
         PostExpressionPlan();
         mail_.edits = ++edits_;
         latch_.Give();
@@ -4938,6 +5053,7 @@ class Plugin {
     /// twice in one block - and the block is short enough for a bypass to come at its start (VST3 allows that, "audio
     /// block based").
     void TakeChanges(Steinberg_Vst_IParameterChanges* changes) {
+        morph_points_.count = 0;
         if (changes == nullptr) {
             return;
         }
@@ -4948,6 +5064,10 @@ class Plugin {
                 continue;
             }
             const Steinberg_Vst_ParamID id = queue->lpVtbl->getParameterId(queue);
+            if (id == kMorphParameter) {
+                TakeMorphPoints(queue);
+                continue;
+            }
             if (id != kPatchParameter && id != kBypassParameter && id != kLevelParameter && !IsControlParameter(id) && id != kExpressionParameter) {
                 continue;
             }
@@ -4976,6 +5096,119 @@ class Plugin {
         }
     }
 
+    /// Morph's points in this block, in order - more than the room holds keeps the room's worth and always the last.
+    void TakeMorphPoints(Steinberg_Vst_IParamValueQueue* queue) {
+        const Steinberg_int32 points = queue->lpVtbl->getPointCount(queue);
+        for (Steinberg_int32 index = 0; index < points; ++index) {
+            const bool last = index == points - 1;
+            if (!last && morph_points_.count >= kMorphPoints - 1) {
+                continue;
+            }
+            Steinberg_int32 offset = 0;
+            Steinberg_Vst_ParamValue value = 0.0;
+            if (queue->lpVtbl->getPoint(queue, index, &offset, &value) != Steinberg_kResultOk) {
+                continue;
+            }
+            const int at = morph_points_.count++;
+            morph_points_.offset[at] = offset;
+            morph_points_.value[at] = value > 0.0 ? (value < 1.0 ? value : 1.0) : 0.0;
+        }
+        if (morph_points_.count > 0) {
+            wanted_morph_.store(static_cast<float>(morph_points_.value[morph_points_.count - 1]), std::memory_order_relaxed);
+        }
+    }
+
+    // ---- Morph on the audio thread (0.7) ----------------------------------------------------------------------------
+    // The blend is worked out on a grid of its own, about 5 ms, counted from the song's start while the transport rolls
+    // (else from activation): the same sound whatever the host's block, offline or not. Between the host's points the
+    // value goes in a straight line. While Morph stands still - no ends, or no value that differs - nothing of this
+    // runs: what plays and what it costs are 0.6.1's.
+
+    /// A request for the pedal: straight into its queue - or, while Morph holds the sound or something still waits,
+    /// behind what waits (staged_). False: no room, ask again with the next block.
+    bool AskPedal(const ud::Request& request) {
+        if (!morph_engaged_ && staged_count_ == 0) {
+            return pedal_.Ask(request);
+        }
+        if (staged_count_ == kStaged) {
+            return false;
+        }
+        staged_[(staged_first_ + staged_count_) % kStaged] = request;
+        ++staged_count_;
+        return true;
+    }
+    /// The next request that waits, to the pedal - which takes it with the block that starts now. Not while it is
+    /// changing patches: it takes nothing then.
+    void HandStaged() {
+        if (staged_count_ == 0 || pedal_.status().changing_patch) {
+            return;
+        }
+        if (pedal_.Ask(staged_[staged_first_])) {
+            staged_first_ = (staged_first_ + 1) % kStaged;
+            --staged_count_;
+        }
+    }
+
+    /// Samples between the grid's points: 256 at 44.1 and 48 kHz, twice that at 88.2 and 96, four times at 176.4 and 192.
+    int MorphGrid() const {
+        const int rate = sample_rate();
+        return rate <= 50000 ? 256 : rate <= 100000 ? 512 : 1024;
+    }
+    /// True: Morph may move in this block - it has both ends and some value it is to take differs from where it stands.
+    bool MorphLive() {
+        if (!morph_audio_.Ready()) {
+            return false;
+        }
+        if (morph_points_.count == 0) {             // the window, with no host to hear it: a value from the block's start
+            const double wanted = wanted_morph_.load(std::memory_order_relaxed);
+            if (wanted != morph_last_value_) {
+                morph_points_.offset[0] = 0;
+                morph_points_.value[0] = wanted;
+                morph_points_.count = 1;
+            }
+        }
+        bool moves = morph_last_value_ != morph_now_;
+        for (int i = 0; i < morph_points_.count; ++i) {
+            moves = moves || morph_points_.value[i] != morph_now_;
+        }
+        return moves;
+    }
+    /// Morph's value at sample `at` of the grid's clock: a straight line from the last point to the next.
+    double MorphValueAt(std::int64_t at, std::int64_t clock) const {
+        double from_value = morph_last_value_;
+        std::int64_t from_at = morph_last_at_;
+        for (int i = 0; i < morph_points_.count; ++i) {
+            const std::int64_t point_at = clock + morph_points_.offset[i];
+            const double value = morph_points_.value[i];
+            if (at < point_at) {
+                if (from_at < 0 || from_at >= point_at || at <= from_at) {
+                    return from_value;
+                }
+                return from_value + (value - from_value) * static_cast<double>(at - from_at) / static_cast<double>(point_at - from_at);
+            }
+            from_value = value;
+            from_at = point_at;
+        }
+        return from_value;
+    }
+    /// A point of the grid: the blend at Morph's value there, to the engine - when that value is new.
+    void MorphAt(std::int64_t at, std::int64_t clock) {
+        const double value = MorphValueAt(at, clock);
+        const float t = static_cast<float>(value > 0.0 ? (value < 1.0 ? value : 1.0) : 0.0);
+        if (t == morph_now_) {
+            return;
+        }
+        morph_now_ = t;
+        const MorphSound sound = BlendMorph(morph_audio_, t);
+        morph_raw_ = sound.patch;
+        morph_tempo_ = sound.tempo;
+        morph_engaged_ = true;
+        ResolveMorph();
+        ReloadPlaying();
+        SendChanges();
+        SendTempo();
+    }
+
     /// What the window has handed over: the patches it changed, the controls' parameters, a project loaded. Taken at
     /// the start of a block - unless the window is handing something over just then: then with the next.
     void TakeMail() {
@@ -4984,7 +5217,10 @@ class Plugin {
         }
         const bool mix_changed = !mail_.hold.Same(mix_audio_);
         mix_audio_ = mail_.hold;
-        if (mix_changed) ResolvePlace(asked_place_);
+        if (mix_changed) {
+            ResolvePlace(asked_place_);
+            if (morph_engaged_) ResolveMorph();
+        }
         bool reload_playing = mix_changed;
         for (int word = 0; word < (kPlaces + 63) / 64; ++word) {
             for (int bit = 0; bit < 64; ++bit) {
@@ -4994,9 +5230,22 @@ class Plugin {
                     tempo_[place] = mail_.tempo[place];
                     ResolvePlace(place);
                     reload_playing = reload_playing || place == asked_place_;
+                    if (place == asked_place_ && (mail_.user_edited[word] >> bit & 1u) != 0) {
+                        morph_engaged_ = false;     // edited by hand: the draft plays, until Morph moves again
+                    }
                 }
             }
             mail_.changed[word] = 0;
+            mail_.user_edited[word] = 0;
+        }
+        if (mail_.morph_serial != morph_serial_now_) {
+            morph_audio_ = mail_.morph;
+            morph_serial_now_ = mail_.morph_serial;
+            morph_now_ = morph_audio_.position;     // new ends: Morph starts where the window put it, and holds nothing
+            morph_last_value_ = morph_now_;
+            morph_last_at_ = -1;
+            morph_engaged_ = false;
+            reload_playing = true;
         }
         const bool controls_changed = mail_.controls_changed;
         if (controls_changed) {
@@ -5031,13 +5280,14 @@ class Plugin {
             asking_ = false;
         }
         const int wanted = wanted_place_.load(std::memory_order_relaxed);
-        if (!asking_ && (wanted != asked_place_ || reload_)) {
+        if (!asking_ && staged_count_ == 0 && (wanted != asked_place_ || reload_)) {
             ResolvePlace(wanted);                   // refresh locks before the pedal sees this slot
             if (pedal_.Select(wanted)) {
                 asked_place_ = wanted;
                 asking_ = true;
                 reload_ = false;
                 phase_due_ = rolling_;
+                morph_engaged_ = false;             // another preset, or the project's: its draft plays
                 LoadPlaying(wanted);
             }
         }
@@ -5085,6 +5335,21 @@ class Plugin {
         return (mix_audio_.mask & MixHold::Bpm) ? mix_audio_.bpm : tempo_[place].bpm;
     }
 
+    /// The tempo and notes of what plays: Morph's blend while it holds the sound, else the preset's.
+    const Tempo& PlayingTempo() const { return morph_engaged_ ? morph_tempo_ : tempo_[asked_place_]; }
+    /// The tempo Morph's blend plays its notes at: the host's when synced, else the blend's own (or Mix Lock's).
+    float MorphBpm() const {
+        if (sync_host_.load(std::memory_order_relaxed) && host_bpm_now_ > 0.0f) return host_bpm_now_;
+        return (mix_audio_.mask & MixHold::Bpm) ? mix_audio_.bpm : morph_tempo_.bpm;
+    }
+    /// morph_bank_ from the blend, as ResolvePlace does for a place.
+    void ResolveMorph() {
+        const float bpm = MorphBpm();
+        morph_bank_ = AnyNote(morph_tempo_) ? Resolve(morph_raw_, morph_tempo_, bpm) : morph_raw_;
+        mix_audio_.Apply(morph_bank_);
+        morph_resolved_bpm_ = bpm;
+    }
+
     /// bank_[place] from the patch as kept, its notes worked out at the tempo of now.
     void ResolvePlace(int place) {
         const float bpm = PlayBpm(place);
@@ -5107,8 +5372,8 @@ class Plugin {
     /// song's start). Only with Sync to host and a host that gives its tempo - a patch's own tempo has no song to keep
     /// step with. A request the pedal has no room for waits for the next block.
     void SendTempo() {
-        const Tempo& tempo = tempo_[asked_place_];
-        const float bpm = PlayBpm(asked_place_);
+        const Tempo& tempo = PlayingTempo();
+        const float bpm = morph_engaged_ ? MorphBpm() : PlayBpm(asked_place_);
         ud::Request request;
         for (int band = 0; band < ud::kBands; ++band) {
             const float rate = RateOf(tempo, band, bpm);
@@ -5118,7 +5383,7 @@ class Plugin {
             request.kind = ud::Request::Kind::SetRate;
             request.number = band;
             request.value = rate;
-            if (!pedal_.Ask(request)) {
+            if (!AskPedal(request)) {
                 return;
             }
             sent_rate_[band] = rate;
@@ -5139,7 +5404,7 @@ class Plugin {
             request.kind = ud::Request::Kind::SetPhase;
             request.number = band;
             request.value = static_cast<float>(turns - std::floor(turns));
-            if (!pedal_.Ask(request)) {
+            if (!AskPedal(request)) {
                 return;
             }
         }
@@ -5158,9 +5423,10 @@ class Plugin {
 
     /// What the pedal is to play: the patch of its place, and every control's doing on top.
     void ReloadPlaying() {
-        playing_ = bank_[asked_place_];
-        ShapeVoices(playing_, tempo_[asked_place_], asked_place_, control_, position_);
-        ShapeExpression(playing_, tempo_[asked_place_], asked_place_, PlanOf(asked_place_, scene_now_[asked_place_], expression_macros_now_), expression_);
+        playing_ = morph_engaged_ ? morph_bank_ : bank_[asked_place_];
+        const Tempo& tempo = PlayingTempo();
+        ShapeVoices(playing_, tempo, asked_place_, control_, position_);
+        ShapeExpression(playing_, tempo, asked_place_, PlanOf(asked_place_, scene_now_[asked_place_], expression_macros_now_), expression_);
         for (int band = 0; band < ud::kBands; ++band) {
             scale_[band] = 1.0f;
         }
@@ -5232,7 +5498,7 @@ class Plugin {
             request.command.kind = ud::Command::Kind::SetBand;
             request.command.band = static_cast<std::uint8_t>(band);
             request.command.params = playing_.band[band];
-            if (!pedal_.Ask(request)) {
+            if (!AskPedal(request)) {
                 return asked;
             }
             const bool regrouped = playing_.band[band].group_first != sent_.band[band].group_first
@@ -5248,7 +5514,7 @@ class Plugin {
         if (playing_.effect_level != sent_.effect_level) {
             request.command.kind = ud::Command::Kind::SetEffectLevel;
             request.command.value = playing_.effect_level;
-            if (!pedal_.Ask(request)) {
+            if (!AskPedal(request)) {
                 return asked;
             }
             sent_.effect_level = playing_.effect_level;
@@ -5258,7 +5524,7 @@ class Plugin {
         if (playing_.direct_level != sent_.direct_level) {
             direct.kind = ud::Request::Kind::SetDirectLevel;
             direct.value = playing_.direct_level;
-            if (!pedal_.Ask(direct)) {
+            if (!AskPedal(direct)) {
                 return asked;
             }
             sent_.direct_level = playing_.direct_level;
@@ -5267,7 +5533,7 @@ class Plugin {
         if (playing_.direct_pan != sent_.direct_pan) {
             direct.kind = ud::Request::Kind::SetDirectPan;
             direct.value = playing_.direct_pan;
-            if (!pedal_.Ask(direct)) {
+            if (!AskPedal(direct)) {
                 return asked;
             }
             sent_.direct_pan = playing_.direct_pan;
@@ -5276,7 +5542,7 @@ class Plugin {
         if (playing_.level_db != sent_.level_db) {     // the patch's LEVEL: the pedal glides to it
             direct.kind = ud::Request::Kind::SetLevel;
             direct.value = playing_.level_db;
-            if (!pedal_.Ask(direct)) {
+            if (!AskPedal(direct)) {
                 return asked;
             }
             sent_.level_db = playing_.level_db;
@@ -5289,7 +5555,7 @@ class Plugin {
             request.command.kind = ud::Command::Kind::SetTimeScale;
             request.command.band = static_cast<std::uint8_t>(band);
             request.command.value = scale_[band];
-            if (!pedal_.Ask(request)) {
+            if (!AskPedal(request)) {
                 return asked;
             }
             sent_scale_[band] = scale_[band];
@@ -5412,6 +5678,10 @@ class Plugin {
             if (Retempo(asked_place_)) {            // the tempo moved: TIMEs and TAPs that are notes glide after it
                 ReloadPlaying();
             }
+            if (morph_engaged_ && MorphBpm() != morph_resolved_bpm_) {
+                ResolveMorph();
+                ReloadPlaying();
+            }
             FollowControls();
             SendChanges();
             SendTempo();
@@ -5434,8 +5704,36 @@ class Plugin {
         const bool metering = meters_.Enabled();
         SignalMeters::Block peaks;
         bool silent_left = true, silent_right = true;
-        for (Steinberg_int32 start = 0; start < frames; start += kPiece) {
-            const std::size_t count = static_cast<std::size_t>(frames - start < kPiece ? frames - start : kPiece);
+        // Morph's grid: the song's samples while the transport rolls, else the plug-in's own count.
+        const std::int64_t clock = rolling_ && data->processContext != nullptr ? data->processContext->projectTimeSamples : morph_clock_;
+        const bool morph_live = pedal_.powered() && MorphLive();
+        const std::int64_t grid = MorphGrid();
+        for (Steinberg_int32 start = 0; start < frames;) {
+            std::size_t count = static_cast<std::size_t>(frames - start < kPiece ? frames - start : kPiece);
+            if (morph_live) {                       // a piece ends where the grid has a point; there Morph moves on
+                const std::int64_t at = clock + start;
+                const std::int64_t into = ((at % grid) + grid) % grid;
+                if (into == 0) {
+                    MorphAt(at, clock);
+                }
+                if (static_cast<std::int64_t>(count) > grid - into) {
+                    count = static_cast<std::size_t>(grid - into);
+                }
+            }
+            if (staged_count_ > 0 && pedal_.powered()) {
+                // A request a pedal block, each on an even sample of the clock: a piece of one block from there,
+                // or of the one sample that leads to it.
+                const std::int64_t at = clock + start;
+                const std::int64_t whole = hw::kBlockSize;
+                const std::int64_t off = ((at % whole) + whole) % whole;
+                if (off == 0) {
+                    HandStaged();
+                }
+                const std::size_t piece = static_cast<std::size_t>(whole - off);
+                if (count > piece) {
+                    count = piece;
+                }
+            }
             // One cable in: the jacks put the same signal on both inputs.
             const float* in_left = in[0] != nullptr ? in[0] + start : (in[1] != nullptr ? in[1] + start : silence);
             const float* in_right = in[1] != nullptr ? in[1] + start : in_left;
@@ -5468,7 +5766,13 @@ class Plugin {
                 silent_left = silent_left && out_left[n] == 0.0f;
                 silent_right = silent_right && out_right[n] == 0.0f;
             }
+            start += static_cast<Steinberg_int32>(count);
         }
+        if (morph_points_.count > 0) {
+            morph_last_at_ = clock + morph_points_.offset[morph_points_.count - 1];
+            morph_last_value_ = morph_points_.value[morph_points_.count - 1];
+        }
+        morph_clock_ += frames;
         // The host is told which channels are nothing but zeros: it may then spare itself work behind the plug-in.
         data->outputs[0].silenceFlags = (out[0] != nullptr && silent_left ? 1u : 0u) | (out[1] != nullptr && silent_right ? 2u : 0u);
         if (pedal_.powered()) {
@@ -5531,6 +5835,7 @@ class Plugin {
     std::atomic<float> wanted_position_[kControls];
     std::atomic<float> shown_expression_{0.5f};     // Expression: as the controller has it ...
     std::atomic<float> wanted_expression_{0.5f};    // ... and as the processor has it
+    std::atomic<float> wanted_morph_{0.0f};         // Morph: the last value the host (or the window) gave the processor
     std::atomic<std::uint32_t> pedal_state_{Pack(ShownBeforePlaying(0, FactoryPatch(0), false))};
     SignalMeters meters_;
     FlowMeter flow_;
@@ -5568,6 +5873,30 @@ class Plugin {
     float expression_ = 0.5f;                       // where Expression stands ...
     unsigned expression_macros_now_ = 0;            // ... the macros the user has given it ...
     std::uint8_t scene_now_[kPlaces] = {};          // ... and the demos loaded, which set aside the sheet's recipes
+    static constexpr int kMorphPoints = 64;
+    struct MorphPoints {
+        int count = 0;
+        Steinberg_int32 offset[kMorphPoints] = {};
+        double value[kMorphPoints] = {};
+    };
+    MorphMemory morph_audio_;                       // Morph's ends as the audio thread has them ...
+    std::uint32_t morph_serial_now_ = 0;
+    bool morph_engaged_ = false;                    // ... whether its blend holds the sound (it moved; no edit since) ...
+    float morph_now_ = 0.0f;                        // ... at which point of the way ...
+    ud::Patch morph_raw_ = ud::BlankPatch();        // ... the blend, as kept ...
+    ud::Patch morph_bank_ = ud::BlankPatch();       // ... and with its notes worked out
+    Tempo morph_tempo_;
+    float morph_resolved_bpm_ = 0.0f;
+    MorphPoints morph_points_;                      // the host's points of Morph in this block ...
+    double morph_last_value_ = 0.0;                 // ... the last of them before it, and when on the grid's clock
+    std::int64_t morph_last_at_ = -1;
+    std::int64_t morph_clock_ = 0;                  // samples played since activation: the grid's clock while stopped
+    // While Morph holds the sound, what the pedal is asked waits here and is handed on one request at a time, at the
+    // start of a pedal block on an even sample of the grid's clock - where it would be taken with blocks of any even
+    // size. So a host block of odd length (a pedal block of one sample at its end) does not move it.
+    static constexpr int kStaged = 64;
+    ud::Request staged_[kStaged] = {};
+    int staged_first_ = 0, staged_count_ = 0;
     bool reload_ = false;                           // a project was loaded: its patch is to be chosen again
     std::uint32_t edits_taken_ = 0;
     std::uint32_t playing_changes_ = 0, shown_changes_ = 0xFFFFFFFFu, shown_edits_ = 0xFFFFFFFFu;
@@ -11084,6 +11413,9 @@ class TapView final : public EditorSurface {
             case Drag::Expression:
                 if (gesture_open_) plugin_.ExpressionInWindow(plugin_.shown_expression(), false, true);
                 break;
+            case Drag::Morph:
+                EndMorphGesture();
+                break;
             default:
                 break;
         }
@@ -14338,8 +14670,19 @@ class TapView final : public EditorSurface {
     void StopSweep() {
         if (!running_) return;
         running_ = false;
+        EndMorphGesture();
         plugin_.EndStep();
         Redraw();
+    }
+    bool morph_gesture_ = false;                    // a gesture of Morph's parameter is open (the bar or a sweep)
+    void MorphGesture(float fraction) {
+        plugin_.MorphInWindow(fraction, !morph_gesture_, false);
+        morph_gesture_ = true;
+    }
+    void EndMorphGesture() {
+        if (!morph_gesture_) return;
+        morph_gesture_ = false;
+        plugin_.MorphInWindow(plugin_.morph_position(), false, true);
     }
     void SweepTick() {
         if (!running_) return;
@@ -14349,13 +14692,13 @@ class TapView final : public EditorSurface {
         }
         const double u = (EditorSeconds() - sweep_start_) / sweep_seconds_;
         const float curve = static_cast<float>(u * u * (3 - 2 * u));
-        plugin_.MorphTo(u >= 1 ? sweep_to_ : sweep_from_ + curve * (sweep_to_ - sweep_from_));
+        MorphGesture(u >= 1 ? sweep_to_ : sweep_from_ + curve * (sweep_to_ - sweep_from_));
         if (u >= 1) StopSweep();
         Look();
     }
     void SetMorphX(int x) {
         const RECT track = MorphKey(10);
-        plugin_.MorphTo(static_cast<float>(x - track.left) / (track.right - track.left));
+        MorphGesture(static_cast<float>(x - track.left) / (track.right - track.left));
         Look();
     }
     void MorphAction(int action, int x) {
@@ -14377,7 +14720,8 @@ class TapView final : public EditorSurface {
         sweep_from_ = m.position;
         sweep_to_ = action == 11 ? 0.f : 1.f;
         if (sweep_from_ == sweep_to_) {
-            plugin_.MorphTo(sweep_to_);
+            MorphGesture(sweep_to_);
+            EndMorphGesture();
             Look();
             return;
         }
