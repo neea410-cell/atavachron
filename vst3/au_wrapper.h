@@ -428,6 +428,22 @@ class Unit {
         }
         bypass_ = controller_->lpVtbl->getParamNormalized(controller_, kBypassParameter) >= 0.5;
     }
+    /// The plug-in has changed values of its own (restartComponent with kParamValuesChanged: Morph after Capture, Use
+    /// A/B, a demo or Undo, 0.7): the host's values follow the controller's and its listeners are told - Logic then
+    /// shows and records where Morph is. The processor has them already. A value the host has just set and the window
+    /// not yet shown is newer and stays.
+    void RefreshValues() {
+        for (const Shown& shown : shown_) {
+            if (pending_[shown.index].load(std::memory_order_acquire) || to_show_[shown.index].load(std::memory_order_acquire)) {
+                continue;
+            }
+            const float value = FromNormalized(shown, controller_->lpVtbl->getParamNormalized(controller_, shown.id));
+            if (value != values_[shown.index].load(std::memory_order_relaxed)) {
+                values_[shown.index].store(value, std::memory_order_relaxed);
+                Notify(shown.id);
+            }
+        }
+    }
 
     // ---- what the window's edits tell the host (the VST3 component handler) -----------------------------------------
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE HandlerQuery(void* face, const Steinberg_TUID iid, void** object) {
@@ -463,8 +479,11 @@ class Unit {
         }
         return Steinberg_kResultOk;
     }
-    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Restart(void* face, Steinberg_int32) {
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Restart(void* face, Steinberg_int32 flags) {
         Unit& unit = ::Of<Unit>(face);
+        if ((flags & Steinberg_Vst_RestartFlags_kParamValuesChanged) != 0) {
+            unit.RefreshValues();
+        }
         unit.PropertyChanged(kParameterList, kGlobal, 0);   // the controls' names follow the patch
         return Steinberg_kResultOk;
     }

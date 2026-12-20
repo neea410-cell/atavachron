@@ -3052,6 +3052,10 @@ struct Mailbox {
     ud::Patch playing = ud::BlankPatch();
     float time_scale[ud::kBands] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
     std::uint32_t edits_taken = 0;                  // of the window's changes, up to which it has taken
+    // Morph as the host's lane has moved it (0.7): how many blocks brought a value, and the value the processor wants
+    // of Morph after them - with edits_taken, for the window to follow when the host tells only the processor.
+    std::uint32_t morph_heard = 0;
+    float morph_target = 0.0f;
 };
 
 /// What the window shows of the patch: the one at its place, as the pedal plays it.
@@ -4026,6 +4030,10 @@ class Plugin {
         next.current = pair.pin[0];
         ClearSolo();
         RestorePoint(next, before);
+        if (ExpressionMorphShown()) {               // Expression moves it: where the pedal stands
+            morph_jump_ = true;
+            MirrorMorph(shown_expression(), false);
+        }
     }
     void LeaveShow(int p) {
         if (!scene_[p]) return;
@@ -4056,6 +4064,10 @@ class Plugin {
         else if (action < 7) m.switches = action - 4;
         else if (action < 10) m.duration = action - 7;
         else if (action >= 14 && action < 18) m.duration = kMorphFirstBars + (action - 14);
+        morph_jump_ = morph_jump_ || action <= 3;   // Morph is put at an end: the processor goes there too
+        if (action <= 2 && ExpressionMorphShown()) {
+            MirrorMorph(shown_expression(), false); // ... unless Expression moves it: then where the pedal stands
+        }
         Post(-1, false);                            // the audio thread's ends follow; the host reads Morph anew
     }
     /// Morph moved - by the window's bar, a sweep or the host's lane: the window's draft of the preset it shows follows
@@ -4093,9 +4105,57 @@ class Plugin {
             wanted_morph_.store(t, std::memory_order_relaxed);
             return;
         }
-        Gesture(kMorphParameter, t, begin, end);
+        Gesture(kMorphParameter, t, begin || !told_open_[0], end);  // never a value outside a begun gesture
+    }
+    /// The window's gesture of Morph ends: its last value and the end of the gesture - always, also when the ends went
+    /// away meanwhile (a project recalled during a sweep) or Expression took Morph over: no gesture is left open.
+    void EndMorphInWindow() {
+        if (!told_open_[0] || handler_ == nullptr) {
+            return;                                 // nothing begun
+        }
+        if (Morph().Ready() && !ExpressionMorphShown()) {
+            MorphInWindow(morph_position(), false, true);
+            return;
+        }
+        handler_->lpVtbl->endEdit(handler_, kMorphParameter);
+        told_open_[0] = false;
+        told_wait_[0] = 0;
     }
     float morph_position() const { return compare_.morph.position; }
+    /// Where the processor's Morph has gone by the host's lane: the window's draft follows it, as automation that plays
+    /// (no step of Undo, the project not marked changed) - also when the host tells only the processor, so that what is
+    /// saved is what plays. Only once the processor has taken all the window has handed over, never while the window's
+    /// own gesture is open, and not until the processor has the gesture's last value (a few looks at most: a host
+    /// whose lane overrides the window's is followed then).
+    void SyncAppliedMorph() {
+        latch_.Take();
+        const std::uint32_t heard = mail_.morph_heard;
+        const float target = mail_.morph_target;
+        const bool current = mail_.edits_taken == edits_;
+        latch_.Give();
+        if (heard == morph_heard_seen_) {
+            return;
+        }
+        const int lane = expression_morph_ ? 1 : 0;
+        if (told_open_[lane]) {
+            morph_heard_seen_ = heard;
+            return;
+        }
+        if (!current) {
+            return;                                 // look again once the processor has it all
+        }
+        morph_heard_seen_ = heard;
+        if (told_wait_[lane] > 0) {
+            if (target != told_[lane]) {
+                --told_wait_[lane];
+                return;
+            }
+            told_wait_[lane] = 0;
+        }
+        if (compare_.morph.Ready()) {
+            MirrorMorph(target, false);
+        }
+    }
 
     unsigned Locks() const { return compare_.hold.mask; }
     unsigned EditRevision() const { return history_revision_; }
@@ -4181,6 +4241,9 @@ class Plugin {
             bank_view_[target.place] = target.patch;
             tempo_view_[target.place] = target.tempo;
         }
+        // Morph put back somewhere else (Undo or Redo of a sweep, a capture, a demo): the processor goes there, the
+        // host is told.
+        morph_jump_ = morph_jump_ || to.compare.morph.position != compare_.morph.position;
         compare_ = to.compare;
         expression_morph_ = to.expression_morph;
         if (target.sync != prior.sync || comparing) sync_base_ = target.sync;
@@ -4378,7 +4441,8 @@ class Plugin {
         plugin.morph_engaged_ = false;                  // Morph holds nothing until it moves
         plugin.morph_now_ = (plugin.ExpressionMorphNow() ? plugin.wanted_expression_ : plugin.wanted_morph_).load(std::memory_order_relaxed);
         plugin.morph_last_value_ = plugin.morph_now_;
-        plugin.morph_last_at_ = -1;
+        plugin.morph_has_last_ = false;
+        plugin.morph_on_song_ = false;
         plugin.morph_clock_ = 0;
         plugin.staged_first_ = 0;
         plugin.staged_count_ = 0;
@@ -4420,6 +4484,7 @@ class Plugin {
         if (state == nullptr) {
             return Steinberg_kInvalidArgument;
         }
+        plugin.SyncAppliedMorph();                  // what is saved is what plays, also when the host told only the processor
         Kept kept;
         kept.place = plugin.wanted_place_.load(std::memory_order_relaxed);
         kept.scene = plugin.scene_[kept.place];
@@ -4486,7 +4551,8 @@ class Plugin {
     // ---- IProcessContextRequirements: the host's tempo, its transport and where in the song it is (the notes) ---------------
     static Steinberg_uint32 SMTG_STDMETHODCALLTYPE GetProcessContextRequirements(void*) {
         return Steinberg_Vst_IProcessContextRequirements_Flags_kNeedTempo | Steinberg_Vst_IProcessContextRequirements_Flags_kNeedProjectTimeMusic
-            | Steinberg_Vst_IProcessContextRequirements_Flags_kNeedTransportState;
+            | Steinberg_Vst_IProcessContextRequirements_Flags_kNeedTransportState
+            | Steinberg_Vst_IProcessContextRequirements_Flags_kNeedTimeSignature;   // Morph's sweeps in bars (0.7)
     }
 
     // ---- IEditController ----------------------------------------------------------------------------------------------------------
@@ -4873,6 +4939,10 @@ class Plugin {
             plugin.handler_->lpVtbl->release(plugin.handler_);
         }
         plugin.handler_ = handler;
+        for (int lane = 0; lane < 2; ++lane) {      // what was told the old host is nothing to the new one
+            plugin.told_open_[lane] = false;
+            plugin.told_wait_[lane] = 0;
+        }
         return Steinberg_kResultOk;
     }
     static Steinberg_IPlugView* SMTG_STDMETHODCALLTYPE CreateView(void* face, Steinberg_FIDString name);
@@ -4882,6 +4952,17 @@ class Plugin {
     void TellHost(Steinberg_Vst_ParamID id, double value) { Gesture(id, value, true, true); }
 
     void Gesture(Steinberg_Vst_ParamID id, double value, bool begin, bool end) {
+        if (id == kMorphParameter || id == kExpressionParameter) {
+            // What the window has told the host of the lanes that move Morph: the window leads while its gesture is
+            // open, and until the processor has its last value (SyncAppliedMorph).
+            const int lane = id == kMorphParameter ? 0 : 1;
+            told_open_[lane] = told_open_[lane] || begin;
+            told_[lane] = static_cast<float>(value);
+            if (end) {
+                told_open_[lane] = false;
+                told_wait_[lane] = kToldWait;
+            }
+        }
         if (begin) {
             handler_->lpVtbl->beginEdit(handler_, id);
         }
@@ -4973,11 +5054,14 @@ class Plugin {
     }
 
     /// Both ends of Morph into the mail (under the latch), counted when they or the switches change: the audio thread
-    /// then starts from where the window put Morph. True: they had changed.
+    /// then starts from where the window put Morph. So too when the window has put Morph somewhere else by a command -
+    /// Capture, Use A/B, a demo, Undo or Redo (morph_jump_): the processor goes there, the host is told (Post). Not when
+    /// Morph only follows a lane or the window's bar: those reach the processor as the host's points. True: changed.
     bool PutMorphMail() {
         const auto& m = compare_.morph;
         const auto& sent = mail_.morph;
-        if (SameSound(m.pin[0], sent.pin[0]) && SameSound(m.pin[1], sent.pin[1]) && m.switches == sent.switches) return false;
+        if (!morph_jump_ && SameSound(m.pin[0], sent.pin[0]) && SameSound(m.pin[1], sent.pin[1]) && m.switches == sent.switches) return false;
+        morph_jump_ = false;
         mail_.morph = m;
         ++mail_.morph_serial;
         return true;
@@ -5115,8 +5199,11 @@ class Plugin {
     /// block. Only the last value of each counts: a change of patch takes the pedal some 30 ms, it is not a thing to do
     /// twice in one block - and the block is short enough for a bypass to come at its start (VST3 allows that, "audio
     /// block based").
+    /// Morph's and Expression's queues are kept as they are (they live until process() returns): which of them moves
+    /// Morph is known only once the window's mail is in (KeepMorphLane).
     void TakeChanges(Steinberg_Vst_IParameterChanges* changes) {
-        morph_points_.count = 0;
+        morph_queue_ = nullptr;
+        expression_queue_ = nullptr;
         if (changes == nullptr) {
             return;
         }
@@ -5127,15 +5214,12 @@ class Plugin {
                 continue;
             }
             const Steinberg_Vst_ParamID id = queue->lpVtbl->getParameterId(queue);
-            // Expression -> Morph (0.7): Expression's points move Morph; Morph's own lane is not heard meanwhile.
-            const bool by_expression = ExpressionMorphNow();
             if (id == kMorphParameter) {
-                if (!by_expression) TakeMorphPoints(queue, wanted_morph_);
+                morph_queue_ = queue;
                 continue;
             }
-            if (id == kExpressionParameter && by_expression) {
-                TakeMorphPoints(queue, wanted_expression_);
-                continue;
+            if (id == kExpressionParameter) {
+                expression_queue_ = queue;          // and its last value, as ever
             }
             if (id != kPatchParameter && id != kBypassParameter && id != kLevelParameter && !IsControlParameter(id) && id != kExpressionParameter) {
                 continue;
@@ -5165,33 +5249,56 @@ class Plugin {
         }
     }
 
-    /// Morph's points in this block, in order - more than the room holds keeps the room's worth and always the last.
-    /// `wanted`: where the last of them is kept (Morph's, or Expression's while it moves Morph).
-    void TakeMorphPoints(Steinberg_Vst_IParamValueQueue* queue, std::atomic<float>& wanted) {
-        const Steinberg_int32 points = queue->lpVtbl->getPointCount(queue);
-        for (Steinberg_int32 index = 0; index < points; ++index) {
-            const bool last = index == points - 1;
-            if (!last && morph_points_.count >= kMorphPoints - 1) {
-                continue;
-            }
-            Steinberg_int32 offset = 0;
-            Steinberg_Vst_ParamValue value = 0.0;
-            if (queue->lpVtbl->getPoint(queue, index, &offset, &value) != Steinberg_kResultOk) {
-                continue;
-            }
-            const int at = morph_points_.count++;
-            morph_points_.offset[at] = offset;
-            morph_points_.value[at] = value > 0.0 ? (value < 1.0 ? value : 1.0) : 0.0;
+    /// The lane that moves Morph in this block: Morph's own - or, while Expression moves Morph (0.7), Expression's;
+    /// Morph's own lane is not heard meanwhile. Chosen after the window's mail is taken, since a project recalled may
+    /// switch it. Where the lane's last point leaves Morph is what the processor wants of it now.
+    void KeepMorphLane() {
+        const bool by_expression = ExpressionMorphNow();
+        morph_lane_ = by_expression ? expression_queue_ : morph_queue_;
+        morph_lane_points_ = morph_lane_ != nullptr ? morph_lane_->lpVtbl->getPointCount(morph_lane_) : 0;
+        if (morph_lane_points_ < 0) {
+            morph_lane_points_ = 0;
         }
-        if (morph_points_.count > 0) {
-            wanted.store(static_cast<float>(morph_points_.value[morph_points_.count - 1]), std::memory_order_relaxed);
+        morph_window_point_ = false;
+        Steinberg_int32 offset = 0;
+        double value = 0.0;
+        if (morph_lane_points_ > 0 && MorphPoint(morph_lane_points_ - 1, offset, value)) {
+            if (!by_expression) {                   // Expression's own value was kept with the other parameters
+                wanted_morph_.store(static_cast<float>(value), std::memory_order_relaxed);
+            }
+            ++morph_heard_;                         // the host has moved Morph: the window follows (SyncAppliedMorph)
         }
+    }
+    /// Point `index` of Morph's lane in this block - or the window's value at its start, when no host moves Morph: its
+    /// offset in the block and its value, within 0..1. False: there is no such point.
+    bool MorphPoint(Steinberg_int32 index, Steinberg_int32& offset, double& value) const {
+        if (morph_window_point_) {
+            offset = 0;
+            value = morph_window_value_;
+            return index == 0;
+        }
+        Steinberg_Vst_ParamValue host = 0.0;
+        if (morph_lane_ == nullptr || index < 0 || index >= morph_lane_points_
+            || morph_lane_->lpVtbl->getPoint(morph_lane_, index, &offset, &host) != Steinberg_kResultOk) {
+            return false;
+        }
+        value = host > 0.0 ? (host < 1.0 ? host : 1.0) : 0.0;
+        return true;
+    }
+    Steinberg_int32 MorphPointCount() const { return morph_window_point_ ? 1 : morph_lane_points_; }
+    /// What the processor wants of Morph now, by whichever lane moves it: for the window (SyncAppliedMorph).
+    float MorphTarget() const {
+        return (ExpressionMorphNow() ? wanted_expression_ : wanted_morph_).load(std::memory_order_relaxed);
     }
     /// Expression moves Morph (0.7): the switch is on and Morph has both ends - else Expression does what it always did.
     bool ExpressionMorphNow() const { return expression_morph_now_ && morph_audio_.Ready(); }
-    /// What Expression shapes in what plays: nothing while it moves Morph.
+    /// What Expression shapes in what plays: nothing while it moves Morph; while Morph's blend holds the sound, the
+    /// recipe of the demo the blend belongs to, on Morph's grid (not the window's).
     ExpressionPlan PlayingPlan() const {
-        return ExpressionMorphNow() ? ExpressionPlan{} : PlanOf(asked_place_, scene_now_[asked_place_], expression_macros_now_);
+        if (ExpressionMorphNow()) {
+            return ExpressionPlan{};
+        }
+        return PlanOf(asked_place_, morph_engaged_ ? morph_scene_ : scene_now_[asked_place_], expression_macros_now_);
     }
 
     // ---- Morph on the audio thread (0.7) ----------------------------------------------------------------------------
@@ -5231,45 +5338,81 @@ class Plugin {
         return rate <= 50000 ? 256 : rate <= 100000 ? 512 : 1024;
     }
     /// True: Morph may move in this block - it has both ends and some value it is to take differs from where it stands.
+    /// Values are compared as Morph keeps them, in float: a lane that stands still on 0.3 does not move it. Then the
+    /// way through the block's points starts (MorphValueAt), on the grid's clock at the block's start (morph_way_clock_).
     bool MorphLive() {
         if (!morph_audio_.Ready()) {
             return false;
         }
-        if (morph_points_.count == 0) {             // the window, with no host to hear it: a value from the block's start
-            const double wanted = (ExpressionMorphNow() ? wanted_expression_ : wanted_morph_).load(std::memory_order_relaxed);
-            if (wanted != morph_last_value_) {
-                morph_points_.offset[0] = 0;
-                morph_points_.value[0] = wanted;
-                morph_points_.count = 1;
+        if (morph_lane_points_ == 0) {              // the window, with no host to hear it: a value from the block's start
+            const float wanted = MorphTarget();
+            if (wanted != static_cast<float>(morph_last_value_)) {
+                morph_window_point_ = true;
+                morph_window_value_ = wanted;
             }
         }
-        bool moves = morph_last_value_ != morph_now_;
-        for (int i = 0; i < morph_points_.count; ++i) {
-            moves = moves || morph_points_.value[i] != morph_now_;
+        bool moves = static_cast<float>(morph_last_value_) != morph_now_;
+        const Steinberg_int32 count = MorphPointCount();
+        for (Steinberg_int32 index = 0; index < count && !moves; ++index) {
+            Steinberg_int32 offset = 0;
+            double value = 0.0;
+            moves = MorphPoint(index, offset, value) && static_cast<float>(value) != morph_now_;
+        }
+        if (moves) {
+            morph_cursor_ = 0;
+            morph_from_known_ = morph_has_last_;
+            morph_from_at_ = morph_last_at_;
+            morph_from_value_ = morph_last_value_;
+            NextMorphPoint();
         }
         return moves;
     }
-    /// Morph's value at sample `at` of the grid's clock: a straight line from the last point to the next.
-    double MorphValueAt(std::int64_t at, std::int64_t clock) const {
-        double from_value = morph_last_value_;
-        std::int64_t from_at = morph_last_at_;
-        for (int i = 0; i < morph_points_.count; ++i) {
-            const std::int64_t point_at = clock + morph_points_.offset[i];
-            const double value = morph_points_.value[i];
-            if (at < point_at) {
-                if (from_at < 0 || from_at >= point_at || at <= from_at) {
-                    return from_value;
-                }
-                return from_value + (value - from_value) * static_cast<double>(at - from_at) / static_cast<double>(point_at - from_at);
+    /// The next point of the lane not reached yet, from the cursor on (a point the host cannot give is passed over).
+    void NextMorphPoint() {
+        const Steinberg_int32 count = MorphPointCount();
+        morph_next_ = false;
+        for (; morph_cursor_ < count; ++morph_cursor_) {
+            Steinberg_int32 offset = 0;
+            double value = 0.0;
+            if (MorphPoint(morph_cursor_, offset, value)) {
+                morph_next_ = true;
+                morph_next_at_ = morph_way_clock_ + offset;
+                morph_next_value_ = value;
+                return;
             }
-            from_value = value;
-            from_at = point_at;
         }
-        return from_value;
+    }
+    /// Morph's value at sample `at` of the grid's clock: a straight line from the last point reached to the next - the
+    /// first of the block from the last of the blocks before, when there is one. `at` only grows within a block: the
+    /// cursor goes through the host's points once, as many as there are.
+    double MorphValueAt(std::int64_t at) {
+        while (morph_next_ && at >= morph_next_at_) {
+            morph_from_known_ = true;
+            morph_from_at_ = morph_next_at_;
+            morph_from_value_ = morph_next_value_;
+            ++morph_cursor_;
+            NextMorphPoint();
+        }
+        if (!morph_next_ || !morph_from_known_ || morph_from_at_ >= morph_next_at_ || at <= morph_from_at_) {
+            return morph_from_value_;
+        }
+        return morph_from_value_ + (morph_next_value_ - morph_from_value_) * static_cast<double>(at - morph_from_at_)
+            / static_cast<double>(morph_next_at_ - morph_from_at_);
+    }
+    /// The last point of the block's lane is where the next block's way starts from.
+    void KeepLastMorphPoint() {
+        Steinberg_int32 offset = 0;
+        double value = 0.0;
+        const Steinberg_int32 count = MorphPointCount();
+        if (count > 0 && MorphPoint(count - 1, offset, value)) {
+            morph_has_last_ = true;
+            morph_last_at_ = morph_way_clock_ + offset;
+            morph_last_value_ = value;
+        }
     }
     /// A point of the grid: the blend at Morph's value there, to the engine - when that value is new.
-    void MorphAt(std::int64_t at, std::int64_t clock) {
-        const double value = MorphValueAt(at, clock);
+    void MorphAt(std::int64_t at) {
+        const double value = MorphValueAt(at);
         const float t = static_cast<float>(value > 0.0 ? (value < 1.0 ? value : 1.0) : 0.0);
         if (t == morph_now_) {
             return;
@@ -5278,6 +5421,7 @@ class Plugin {
         const MorphSound sound = BlendMorph(morph_audio_, t);
         morph_raw_ = sound.patch;
         morph_tempo_ = sound.tempo;
+        morph_scene_ = sound.scene;
         morph_engaged_ = true;
         ResolveMorph();
         ReloadPlaying();
@@ -5317,9 +5461,12 @@ class Plugin {
         if (mail_.morph_serial != morph_serial_now_) {
             morph_audio_ = mail_.morph;
             morph_serial_now_ = mail_.morph_serial;
-            morph_now_ = morph_audio_.position;     // new ends: Morph starts where the window put it, and holds nothing
+            // New ends, or the window put Morph somewhere (Capture, Use A/B, a demo, Undo): Morph starts there, holds
+            // nothing, and is wanted there - until the host's lane says otherwise.
+            morph_now_ = morph_audio_.position;
+            wanted_morph_.store(morph_now_, std::memory_order_relaxed);
             morph_last_value_ = morph_now_;
-            morph_last_at_ = -1;
+            morph_has_last_ = false;
             morph_engaged_ = false;
             reload_playing = true;
         }
@@ -5340,7 +5487,7 @@ class Plugin {
             expression_morph_now_ = mail_.expression_morph;
             wanted_morph_.store(morph_now_, std::memory_order_relaxed);
             morph_last_value_ = morph_now_;
-            morph_last_at_ = -1;
+            morph_has_last_ = false;
             reload_playing = true;
         }
         expression_macros_now_ = mail_.expression_macros;
@@ -5389,6 +5536,7 @@ class Plugin {
     /// The host's tempo and where its transport stands, from the block's context - if it gives them.
     void ReadTransport(const Steinberg_Vst_ProcessContext* context, Steinberg_int32 frames) {
         float host = 0.0f;
+        float bar_quarters = 0.0f;                  // quarter notes in the host's bar; 0: it gives no time signature
         bool rolling = false;
         double beat = 0.0;
         if (context != nullptr) {
@@ -5402,10 +5550,10 @@ class Plugin {
             }
             if ((state & Steinberg_Vst_ProcessContext_StatesAndFlags_kTimeSigValid) != 0 && context->timeSigNumerator > 0
                 && context->timeSigNumerator <= 64 && context->timeSigDenominator > 0 && context->timeSigDenominator <= 64) {
-                host_bar_quarters_.store(4.0f * static_cast<float>(context->timeSigNumerator) / static_cast<float>(context->timeSigDenominator),
-                                         std::memory_order_relaxed);
+                bar_quarters = 4.0f * static_cast<float>(context->timeSigNumerator) / static_cast<float>(context->timeSigDenominator);
             }
         }
+        host_bar_quarters_.store(bar_quarters, std::memory_order_relaxed);   // a signature no longer given is forgotten
         host_bpm_now_ = host;
         host_bpm_.store(host, std::memory_order_relaxed);
         // Started, or put somewhere else in the song: SPEEDs that are notes start their turns where the song says.
@@ -5684,7 +5832,8 @@ class Plugin {
     /// over just then.
     void ShowPlaying(bool realtime_block = false) {
         const bool timing = realtime_block && clock_readers_.load(std::memory_order_relaxed) != 0;
-        const bool changed = playing_changes_ != shown_changes_ || edits_taken_ != shown_edits_ || asked_place_ != shown_playing_place_;
+        const bool changed = playing_changes_ != shown_changes_ || edits_taken_ != shown_edits_ || asked_place_ != shown_playing_place_
+            || morph_heard_ != shown_morph_heard_;
         if ((!changed && !timing) || !latch_.Try()) {
             return;                                 // never delay audio for the editor
         }
@@ -5703,8 +5852,11 @@ class Plugin {
                 mail_.time_scale[band] = scale_[band];
             }
             mail_.edits_taken = edits_taken_;
+            mail_.morph_heard = morph_heard_;
+            mail_.morph_target = MorphTarget();
             shown_changes_ = playing_changes_;
             shown_edits_ = edits_taken_;
+            shown_morph_heard_ = morph_heard_;
             shown_playing_place_ = asked_place_;
         }
         latch_.Give();
@@ -5765,6 +5917,7 @@ class Plugin {
         const Steinberg_int32 frames = data->numSamples;
         ReadTransport(data->processContext, frames > 0 ? frames : 0);
         if (frames <= 0 || data->symbolicSampleSize != Steinberg_Vst_SymbolicSampleSizes_kSample32) {
+            KeepMorphLane();
             return Steinberg_kResultOk;
         }
         const float* in[2] = {nullptr, nullptr};
@@ -5780,6 +5933,7 @@ class Plugin {
             }
         }
         if (out[0] == nullptr && out[1] == nullptr) {
+            KeepMorphLane();
             return Steinberg_kResultOk;
         }
 
@@ -5790,6 +5944,7 @@ class Plugin {
 
         if (pedal_.powered()) {
             TakeMail();
+            KeepMorphLane();                        // the lane that moves Morph: chosen with the mail in
             FollowWanted();
             if (Retempo(asked_place_)) {            // the tempo moved: TIMEs and TAPs that are notes glide after it
                 ReloadPlaying();
@@ -5801,6 +5956,8 @@ class Plugin {
             FollowControls();
             SendChanges();
             SendTempo();
+        } else {
+            KeepMorphLane();
         }
         // In pieces, so that a channel the host did not bring can be stood in for from the stack. A piece is a
         // whole number of the pedal's blocks: cutting the host's block up changes nothing.
@@ -5821,7 +5978,13 @@ class Plugin {
         SignalMeters::Block peaks;
         bool silent_left = true, silent_right = true;
         // Morph's grid: the song's samples while the transport rolls, else the plug-in's own count.
-        const std::int64_t clock = rolling_ && data->processContext != nullptr ? data->processContext->projectTimeSamples : morph_clock_;
+        const bool on_song = rolling_ && data->processContext != nullptr;
+        const std::int64_t clock = on_song ? data->processContext->projectTimeSamples : morph_clock_;
+        if (on_song != morph_on_song_) {            // the other clock: the last point's time means nothing on it
+            morph_on_song_ = on_song;
+            morph_has_last_ = false;
+        }
+        morph_way_clock_ = clock;
         const bool morph_live = pedal_.powered() && MorphLive();
         const std::int64_t grid = MorphGrid();
         for (Steinberg_int32 start = 0; start < frames;) {
@@ -5830,7 +5993,7 @@ class Plugin {
                 const std::int64_t at = clock + start;
                 const std::int64_t into = ((at % grid) + grid) % grid;
                 if (into == 0) {
-                    MorphAt(at, clock);
+                    MorphAt(at);
                 }
                 if (static_cast<std::int64_t>(count) > grid - into) {
                     count = static_cast<std::size_t>(grid - into);
@@ -5884,10 +6047,7 @@ class Plugin {
             }
             start += static_cast<Steinberg_int32>(count);
         }
-        if (morph_points_.count > 0) {
-            morph_last_at_ = clock + morph_points_.offset[morph_points_.count - 1];
-            morph_last_value_ = morph_points_.value[morph_points_.count - 1];
-        }
+        KeepLastMorphPoint();
         morph_clock_ += frames;
         // The host is told which channels are nothing but zeros: it may then spare itself work behind the plug-in.
         data->outputs[0].silenceFlags = (out[0] != nullptr && silent_left ? 1u : 0u) | (out[1] != nullptr && silent_right ? 2u : 0u);
@@ -5926,6 +6086,14 @@ class Plugin {
     unsigned expression_macros_ = 0;                // the macros the user has given Expression, a bit each
     bool expression_morph_ = false;                 // ... or Expression moves Morph (0.7)
     std::uint32_t edits_ = 0;                       // counts what the window has handed the audio thread
+    bool morph_jump_ = false;                       // the window put Morph somewhere by a command: to the processor
+    // The lanes that move Morph (0: Morph's, 1: Expression's), as the window has told the host of them: a gesture
+    // open, the last value, and how many more of the processor's values not that one to pass over after its end ...
+    static constexpr int kToldWait = 3;
+    bool told_open_[2] = {};
+    float told_[2] = {};
+    int told_wait_[2] = {};
+    std::uint32_t morph_heard_seen_ = 0;            // ... and the processor's count of the host's values, as last seen
     std::wstring bank_path_;                        // the user's bank: its file ...
     std::uint64_t bank_stamp_ = 0;                  // ... when it was written, as last read ...
     UserBank user_;                                 // ... and what it held then
@@ -5992,12 +6160,6 @@ class Plugin {
     unsigned expression_macros_now_ = 0;            // ... the macros the user has given it ...
     bool expression_morph_now_ = false;             // ... or Morph, which it then moves (0.7) ...
     std::uint8_t scene_now_[kPlaces] = {};          // ... and the demos loaded, which set aside the sheet's recipes
-    static constexpr int kMorphPoints = 64;
-    struct MorphPoints {
-        int count = 0;
-        Steinberg_int32 offset[kMorphPoints] = {};
-        double value[kMorphPoints] = {};
-    };
     MorphMemory morph_audio_;                       // Morph's ends as the audio thread has them ...
     std::uint32_t morph_serial_now_ = 0;
     bool morph_engaged_ = false;                    // ... whether its blend holds the sound (it moved; no edit since) ...
@@ -6005,10 +6167,31 @@ class Plugin {
     ud::Patch morph_raw_ = ud::BlankPatch();        // ... the blend, as kept ...
     ud::Patch morph_bank_ = ud::BlankPatch();       // ... and with its notes worked out
     Tempo morph_tempo_;
+    int morph_scene_ = 0;                           // ... and the demo it belongs to (Expression's recipe)
     float morph_resolved_bpm_ = 0.0f;
-    MorphPoints morph_points_;                      // the host's points of Morph in this block ...
-    double morph_last_value_ = 0.0;                 // ... the last of them before it, and when on the grid's clock
-    std::int64_t morph_last_at_ = -1;
+    // The host's queues of Morph and of Expression in this block (process() keeps them alive till it returns) ...
+    Steinberg_Vst_IParamValueQueue* morph_queue_ = nullptr;
+    Steinberg_Vst_IParamValueQueue* expression_queue_ = nullptr;
+    Steinberg_Vst_IParamValueQueue* morph_lane_ = nullptr;     // ... the one that moves Morph, and its points ...
+    Steinberg_int32 morph_lane_points_ = 0;
+    bool morph_window_point_ = false;               // ... or none, and the window's value at the block's start
+    double morph_window_value_ = 0.0;
+    std::uint32_t morph_heard_ = 0;                 // blocks in which the host's lane gave Morph a value
+    // The way through the block's points, grid point by grid point: the next point not reached yet (the cursor's) ...
+    std::int64_t morph_way_clock_ = 0;              // the grid's clock at the block's start
+    Steinberg_int32 morph_cursor_ = 0;
+    bool morph_next_ = false;
+    std::int64_t morph_next_at_ = 0;
+    double morph_next_value_ = 0.0;
+    bool morph_from_known_ = false;                 // ... and the last one reached, if any
+    std::int64_t morph_from_at_ = 0;
+    double morph_from_value_ = 0.0;
+    // The last point of the blocks before: whether there is one (a time may be below zero: a song's pre-roll), when on
+    // the grid's clock and its value - and which clock that was, the song's or the plug-in's own.
+    bool morph_has_last_ = false;
+    std::int64_t morph_last_at_ = 0;
+    double morph_last_value_ = 0.0;
+    bool morph_on_song_ = false;
     std::int64_t morph_clock_ = 0;                  // samples played since activation: the grid's clock while stopped
     // While Morph holds the sound, what the pedal is asked waits here and is handed on one request at a time, at the
     // start of a pedal block on an even sample of the grid's clock - where it would be taken with blocks of any even
@@ -6020,6 +6203,7 @@ class Plugin {
     bool reload_ = false;                           // a project was loaded: its patch is to be chosen again
     std::uint32_t edits_taken_ = 0;
     std::uint32_t playing_changes_ = 0, shown_changes_ = 0xFFFFFFFFu, shown_edits_ = 0xFFFFFFFFu;
+    std::uint32_t shown_morph_heard_ = 0;
     int shown_playing_place_ = -1;
     int asked_place_ = 0;                           // the patch the pedal was asked for last ...
     bool asking_ = false;                           // ... and it has not arrived there yet
@@ -8102,6 +8286,7 @@ class EditorSurface {
     virtual bool KeyUp(int code, int modifiers) const = 0;
 
     void Tick() {
+        plugin_.SyncAppliedMorph();                 // Morph where the host's lane has taken the processor
         const EditorState::Changes changes = state_.Poll(plugin_);
         if (changes.place) {
             Title(state_.seen.place);
@@ -14849,7 +15034,7 @@ class TapView final : public EditorSurface {
     void EndMorphGesture() {
         if (!morph_gesture_) return;
         morph_gesture_ = false;
-        plugin_.MorphInWindow(plugin_.morph_position(), false, true);
+        plugin_.EndMorphInWindow();
     }
     void SweepTick() {
         if (!running_) return;
