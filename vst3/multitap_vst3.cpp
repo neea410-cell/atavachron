@@ -148,7 +148,7 @@ enum class Read { Ok, Missing, Failed };
 enum class LockResult { Acquired, Busy, Failed };
 #ifdef ATAVACHRON_BANK_CHECK
 namespace bank_check {
-enum class Stage { Read, Backup, Partial, Sync, Replace, Committed };
+enum class Stage { Read, Backup, Partial, Sync, Replace, Committed, LegacyBank, LegacyFavorites };
 thread_local bool (*fault)(Stage) = nullptr;
 bool Fault(Stage stage) { return fault && fault(stage); }
 }
@@ -175,7 +175,12 @@ std::wstring Environment(const wchar_t* name) {
 std::wstring ConfigFolder() { return Environment(L"APPDATA"); }
 bool Exists(const std::wstring& path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
 void MakeFolder(const std::wstring& path) { CreateDirectoryW(path.c_str(), nullptr); }      // there already: no matter
-void CopyIfAbsent(const std::wstring& from, const std::wstring& to) { CopyFileW(from.c_str(), to.c_str(), TRUE); }
+bool NewDirectory(const std::wstring& path) { return CreateDirectoryW(path.c_str(), nullptr) != 0; }
+bool PublishDirectory(const std::wstring& from, const std::wstring& to) {
+    return MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+}
+void RemoveFile(const std::wstring& path) { DeleteFileW(path.c_str()); }
+void RemoveEmptyDirectory(const std::wstring& path) { RemoveDirectoryW(path.c_str()); }
 
 /// When the file was written last; zero when there is none.
 std::uint64_t Stamp(const std::wstring& path) {
@@ -494,16 +499,12 @@ class Replacement {
     int file_ = -1;
 };
 
-void CopyIfAbsent(const std::wstring& from, const std::wstring& to) {
-    std::vector<unsigned char> bytes;
-    if (Exists(to) || ReadWhole(from, bytes, 1u << 24) != Read::Ok) {
-        return;
-    }
-    Replacement copy;
-    if (copy.Begin(to)) {
-        copy.Commit(bytes.data(), bytes.size());
-    }
+bool NewDirectory(const std::wstring& path) { return mkdir(Utf8(path).c_str(), 0755) == 0; }
+bool PublishDirectory(const std::wstring& from, const std::wstring& to) {
+    return !Exists(to) && rename(Utf8(from).c_str(), Utf8(to).c_str()) == 0;
 }
+void RemoveFile(const std::wstring& path) { unlink(Utf8(path).c_str()); }
+void RemoveEmptyDirectory(const std::wstring& path) { rmdir(Utf8(path).c_str()); }
 
 /// A line appended to a file (the checks' log of the links the window opens).
 void AppendLine(const std::wstring& path, const wchar_t* text) {
@@ -2664,6 +2665,44 @@ void MakeFoldersFor(const std::wstring& file) {
     }
 }
 
+// Publish both legacy files together. Creating the final folder early would mark a failed
+// import as complete. A pre-existing destination is never re-imported, even if empty.
+bool ImportLegacyBank(const std::wstring& before, const std::wstring& folder) {
+    if (os::Exists(folder)) return true;
+    std::vector<unsigned char> bank, stars;
+    const auto primary = os::ReadWhole(before, bank, 1u << 24);
+    const auto favorites = os::ReadWhole(before + L".favorites", stars, 1u << 24);
+    if (primary == os::Read::Failed || favorites == os::Read::Failed) return false;
+    if (primary == os::Read::Missing && favorites == os::Read::Missing) return true;
+
+    MakeFoldersFor(folder);  // parent only
+#if defined(_WIN32)
+    const auto staged = os::StageName(folder, GetCurrentProcessId());
+#else
+    const auto staged = os::StageName(folder, static_cast<unsigned long>(getpid()));
+#endif
+    if (!os::NewDirectory(staged)) return os::Exists(folder);
+    const auto target = staged + os::kSeparator + L"user.bank";
+    const auto copy = [](const std::wstring& path, const std::vector<unsigned char>& bytes) {
+        os::Replacement file;
+        return file.Begin(path, true) && file.Commit(bytes.data(), bytes.size());
+    };
+    bool ok = true;
+#ifdef ATAVACHRON_BANK_CHECK
+    ok = !os::bank_check::Fault(os::bank_check::Stage::LegacyBank);
+#endif
+    if (ok && primary == os::Read::Ok) ok = copy(target, bank);
+#ifdef ATAVACHRON_BANK_CHECK
+    if (ok) ok = !os::bank_check::Fault(os::bank_check::Stage::LegacyFavorites);
+#endif
+    if (ok && favorites == os::Read::Ok) ok = copy(target + L".favorites", stars);
+    if (ok && os::PublishDirectory(staged, folder)) return true;
+    os::RemoveFile(target);
+    os::RemoveFile(target + L".favorites");
+    os::RemoveEmptyDirectory(staged);
+    return os::Exists(folder);  // another instance may have published its copy first
+}
+
 /// The bank lives under the maker's name, in %APPDATA%\Arcane Harmonics\Atavachron (on Linux in ~/.config). The pedal's
 /// editor kept it in %APPDATA%\MultiTap Delay: the first time a plug-in finds no folder of the new name but a bank or
 /// favourites there, it copies them over - once, and leaves them where they were.
@@ -2680,15 +2719,8 @@ std::wstring BankPath() {
     const std::wstring folder = config + s + L"Arcane Harmonics" + s + L"Atavachron";
     const std::wstring bank = folder + s + L"user.bank";
     const std::wstring before = config + s + L"MultiTap Delay" + s + L"user.bank";
-    if (!os::Exists(folder) && (os::Exists(before) || os::Exists(before + L".favorites"))) {
-        MakeFoldersFor(bank);
-        os::BankLock lock;
-        if (lock.Try(bank) == os::LockResult::Acquired) {
-            os::CopyIfAbsent(before, bank);
-            os::CopyIfAbsent(before + L".favorites", bank + L".favorites");
-        }
-    }
-    return bank;
+    // Do not let this instance create an empty library after a failed import.
+    return ImportLegacyBank(before, folder) ? bank : std::wstring{};
 }
 
 /// When the file was written last; zero when there is none.
@@ -3364,20 +3396,27 @@ class Plugin {
     }
     BankResult bank_result() const { return bank_result_; }
 
-    bool SaveInWindow(int from, int to, const std::wstring& name, const UserSlot* seen = nullptr) {
+    // Capture the original, including audible macro offsets, before the picker can refresh
+    // the source from disk. The destination gets its own concurrency check at selection.
+    UserSlot CaptureForSave(int from) const {
+        UserSlot captured{true, DraftName(from), bank_view_[from], tempo_view_[from]};
+        if (from == shown_place()) PreviewMacros(captured.patch, captured.tempo, from);
+        return captured;
+    }
+
+    bool SaveInWindow(int from, int to, const std::wstring& name, const UserSlot* seen = nullptr,
+                      const UserSlot* captured = nullptr) {
         if (!IsUser(to) || to >= kPlaces || from < 0 || from >= kPlaces) return false;
-        ud::Patch patch = bank_view_[from];
-        if (from == shown_place()) PreviewMacros(patch, tempo_view_[from], from);
-        const Tempo tempo = tempo_view_[from];
+        UserSlot request = captured ? *captured : CaptureForSave(from);
+        request.name = TidyName(name);
         UserBank bank;
-        const UserSlot request{true, TidyName(name), patch, tempo};
         bank_result_ = ChangeBank(bank_path_, bank_known_, UserIndex(to), seen ? *seen : SaveBase(to),
                                   BankAction::Save, request, bank, bank_stamp_);
         if (bank_result_ != BankResult::Ok) return false;
         if (from == shown_place()) SetupMacros(false);
         LeaveShow(from);
-        bank_view_[to] = patch;
-        tempo_view_[to] = tempo;
+        bank_view_[to] = request.patch;
+        tempo_view_[to] = request.tempo;
         Post(to, false);
         TakeBank(bank);
         draft_base_[UserIndex(to)].reset();
@@ -3394,9 +3433,14 @@ class Plugin {
         UserBank bank;
         UserSlot request;
         request.name = TidyName(name);
-        bank_result_ = ChangeBank(bank_path_, bank_known_, UserIndex(place), seen ? *seen : SavedSlot(place),
+        const UserSlot& expected = seen ? *seen : SavedSlot(place);
+        bank_result_ = ChangeBank(bank_path_, bank_known_, UserIndex(place), expected,
                                   BankAction::Rename, request, bank, bank_stamp_);
         if (bank_result_ != BankResult::Ok) return false;
+        // A rename performed by this editor does not invalidate its own draft. Never
+        // rebase a stale draft on somebody else's newer sound or name.
+        auto& base = draft_base_[UserIndex(place)];
+        if (base && SameSlot(*base, expected)) base->name = request.name;
         TakeBank(bank);
         TitlesChanged();
         return true;
@@ -9390,6 +9434,8 @@ class TapView final : public EditorSurface {
     /// Save as: the list shows the user's slots, from a little above the first empty one; the slot clicked is named next.
     void BeginSaveAs() {
         const int from = plugin_.shown_place();
+        pick_sound_ = plugin_.CaptureForSave(from);
+        if (IsUser(from)) pick_source_base_ = plugin_.SaveBase(from);
         OpenList(true);
         SearchFocus(false);
         picking_ = true;
@@ -9412,8 +9458,8 @@ class TapView final : public EditorSurface {
         naming_to_ = to;
         naming_from_ = from;
         naming_rename_ = rename;
-        naming_base_ = rename || from != to ? plugin_.SavedSlot(to) : plugin_.SaveBase(to);
-        name_text_ = rename ? plugin_.Name(from) : plugin_.DraftName(from);
+        naming_base_ = rename || from != to ? plugin_.SavedSlot(to) : pick_source_base_;
+        name_text_ = rename ? plugin_.Name(from) : pick_sound_.name;
         if (name_text_.empty()) {
             name_text_ = DefaultName(to);
         }
@@ -9440,7 +9486,7 @@ class TapView final : public EditorSurface {
                 name = DefaultName(naming_to_);
             }
             const bool written = naming_rename_ ? plugin_.RenameInWindow(naming_to_, name, &naming_base_)
-                : plugin_.SaveInWindow(naming_from_, naming_to_, name, &naming_base_);
+                : plugin_.SaveInWindow(naming_from_, naming_to_, name, &naming_base_, &pick_sound_);
             if (!written) {
                 CannotWrite(naming_to_);
             } else if (!naming_rename_) {
@@ -9494,7 +9540,9 @@ class TapView final : public EditorSurface {
 
     void CannotWrite(int place) {
         const auto result = plugin_.bank_result();
-        switch (result) {
+        if (plugin_.bank_path().empty()) {
+            notice_ = L"Bank unavailable. Check access and reopen.";
+        } else switch (result) {
             case BankResult::Busy: notice_ = L"Bank busy. Retry the save."; break;
             case BankResult::Conflict: {
                 wchar_t slot[16];
@@ -15270,7 +15318,7 @@ class TapView final : public EditorSurface {
     bool naming_ = false;                           // a name is typed in the patch's box ...
     int naming_to_ = 0, naming_from_ = 0;           // ... for this slot, of the patch at this place ...
     bool naming_rename_ = false;                    // ... only to rename it
-    UserSlot naming_base_;
+    UserSlot naming_base_, pick_sound_, pick_source_base_;
     std::wstring name_text_;                        // what is typed so far ...
     bool name_fresh_ = false;                       // ... all of it marked: the first key replaces it
     bool keys_by_host_ = false, keys_by_window_ = false;   // which way the keys come (IPlugView::onKeyDown, or Windows)

@@ -4841,9 +4841,19 @@ void CheckUserPatches(Module& module, HostContext& host, const Paths& paths) {
     std::vector<std::pair<int, ud::Patch>> before_saving;
     const bool starred = EditedIn(plugin.State(), &before_saving) == 1 && PatchBytes(before_saving[0].second) == PatchBytes(further)
         && SlotOf(paths.bank, 0).patch == PatchBytes(edited);
+    // Rename while there is a draft. This must not cause a false conflict on the next Save.
+    ClickAt(child, kNameX, kTopMiddle);
+    ClickAt(child, ActionX(2), kActionY);
+    TypeKeys(view, "Draft");
+    view->lpVtbl->onKeyDown(view, 0, kKeyReturn, 0);
+    Pump(100);
+    const auto after_rename = SlotOf(paths.bank, 0);
     ClickAt(child, kNameX, kTopMiddle);
     ClickAt(child, ActionX(0), kActionY);
     Pump(100);
+    Report(after_rename.name == u"Draft" && after_rename.patch == PatchBytes(edited)
+        && SlotOf(paths.bank, 0).name == u"Draft" && SlotOf(paths.bank, 0).patch == PatchBytes(further),
+        "B02 editor: edit, rename own draft and save without a false conflict");
     const bool saved_in_place = SlotOf(paths.bank, 0).patch == PatchBytes(further) && shown_place() == u1;
     // Renamed: "Lead".
     ClickAt(child, kNameX, kTopMiddle);
@@ -7885,9 +7895,13 @@ int main(int count, char** arguments) {
 #endif
     // The user's patches go to a bank of the check's own, empty at the start - never the user's real one.
     paths.bank = paths.folder + kSeparator + "user.bank";
-    std::remove(paths.bank.c_str());
-    std::remove((paths.bank + ".new").c_str());
-    std::remove((paths.bank + ".favorites").c_str());
+    const bool check_conversion = count == 4 && std::string(arguments[3]) == "--bank-b03";
+    if (!check_conversion) {
+        std::remove(paths.bank.c_str());
+        std::remove((paths.bank + ".new").c_str());
+        std::remove((paths.bank + ".favorites").c_str());
+        std::remove((paths.bank + ".bak").c_str());
+    }
 #if defined(_WIN32)
     SetEnvironmentVariableA("MULTITAP_USER_BANK", paths.bank.c_str());
 #else
@@ -7915,6 +7929,27 @@ int main(int count, char** arguments) {
     {
         HostContext host;
 #if defined(_WIN32)
+        if (check_conversion) {
+            // Read only the isolated synthetic fixture prepared by bank_check, using the DLL under test.
+            const auto before = FileBytes(paths.bank);
+            Instance reader;
+            bool ok = before.size() == 45016 && reader.Make(module, host, nullptr);
+            for (int slot : {0, 6, 14}) {
+                if (!ok) break;
+                const int place = kFactoryPlaces + slot;
+                std::vector<std::pair<int, ud::Patch>> patches;
+                ok = reader.Recall(place) && EditedIn(reader.State(), &patches) == 1
+                    && patches[0].first == 1001 + slot && PatchBytes(patches[0].second) == SlotOf(paths.bank, slot).patch;
+                if (slot == 6 && ok) {
+                    Steinberg_Vst_String128 name = {};
+                    reader.controller->lpVtbl->getParamStringByValue(reader.controller, kPatchParameter, NormalizedOf(place), name);
+                    ok = Narrow(name) == "U7 From v1";
+                }
+            }
+            reader.Free();
+            Report(ok && FileBytes(paths.bank) == before, "B03 migrated v2: recall U1, U7 and U15, verify patches and U7 title, no writes");
+            return module.Unload() && !checks_failed ? 0 : 1;
+        }
         if (count == 4 && std::string(arguments[3]) == "--check-recall") {
             CheckCompare(module, host, paths, true);
             return module.Unload() && !checks_failed ? 0 : 1;

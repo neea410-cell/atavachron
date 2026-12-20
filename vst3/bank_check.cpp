@@ -289,6 +289,18 @@ int main(int argc, char* argv[]) {
     ok = ok && plugin->ClearInWindow(u15) && only_slot(14, false);
     Check(ok, "B02 actual Save, Save As, Rename and Empty preserve outside bytes and favorites");
 
+    ok = restore(fixture);
+    plugin = create();
+    plugin->LoadPresetInWindow(u1);
+    plugin->EditInWindow(0, Field::Time, 317.f, true, true);
+    plugin->TempoInWindow(119.f);
+    const auto own = plugin->CaptureForSave(u1);
+    ok = ok && plugin->edited(u1) && plugin->RenameInWindow(u1, L"Own rename")
+        && plugin->SaveInWindow(u1, u1, plugin->UserName(u1));
+    plugin = create();
+    Check(ok && plugin->UserName(u1) == L"Own rename" && SamePatch(own.patch, plugin->patch_view(u1))
+        && SameTempo(own.tempo, plugin->tempo_view(u1)), "B02 own Rename keeps the draft saveable, including tempo");
+
     Bytes v1(16 + kUserPlaces * kSlotFirstBytes);
     std::copy_n(fixture.begin(), 16, v1.begin());
     PutNumber(v1.data() + 4, 1);
@@ -299,7 +311,22 @@ int main(int argc, char* argv[]) {
     ok = restore(v1);
     plugin = create();
     ok = ok && BytesOf(path) == v1 && plugin->RenameInWindow(u7, L"From v1") && BytesOf(bak) == v1;
-    Check(ok && TakeNumber(BytesOf(path).data() + 4) == 2, "B03 synthetic v1 fixture upgrades to v2 and v1 is backed up");
+    const auto upgraded = BytesOf(path);
+    ok = ok && upgraded.size() == fixture.size() && TakeNumber(upgraded.data() + 4) == 2;
+    for (int index = 0; ok && index < kUserPlaces; ++index) {
+        const auto* old_record = v1.data() + 16 + index * kSlotFirstBytes;
+        const auto* record = upgraded.data() + 16 + index * kSlotBytes;
+        for (int byte = 0; byte < kSlotFirstBytes; ++byte) {
+            if (index == 6 && byte >= 4 && byte < 4 + 2 * kNameRoom) continue;
+            ok &= old_record[byte] == record[byte];
+        }
+        ok &= TakeFloat(record + kSlotFirstBytes) == 120.f;
+        for (int byte = kSlotFirstBytes + 4; byte < kSlotBytes; ++byte) ok &= record[byte] == 0;
+    }
+    // Retain a separate isolated input for vst3_check --bank-b03 against the previous release.
+    const auto converted = root / "compatibility";
+    ok = ok && fs::create_directory(converted) && Write(converted / "user.bank", upgraded);
+    Check(ok && create()->UserName(u7) == L"From v1", "B03 synthetic v1 to v2: all 90 records, tempo and exact backup");
 
     ok = restore(fixture);
     plugin = create();
@@ -439,6 +466,45 @@ int main(int argc, char* argv[]) {
         && SamePatch(first_editor->patch_view(u1), edited_patch) && SameTempo(first_editor->tempo_view(u1), edited_tempo),
         "B13 refresh preserves edited draft and does not write bank");
 
+    ok = restore(fixture);
+    first_editor = create();
+    second_editor = create();
+    first_editor->LoadPresetInWindow(u1);
+    first_editor->EditInWindow(0, Field::Time, 371.f, true, true);
+    const auto preserved = first_editor->patch_view(u1);
+    ok = ok && second_editor->RenameInWindow(u1, L"External name") && first_editor->RefreshBank(true)
+        && !first_editor->SaveInWindow(u1, u1, L"Stale save") && first_editor->bank_result() == BankResult::Conflict
+        && first_editor->RenameInWindow(u1, L"Reviewed name")
+        && !first_editor->SaveInWindow(u1, u1, L"Still stale") && first_editor->bank_result() == BankResult::Conflict
+        && first_editor->SaveInWindow(u1, u90, L"Recovered draft");
+    plugin = create();
+    Check(ok && plugin->UserName(u1) == L"Reviewed name" && SamePatch(preserved, plugin->patch_view(u90)),
+        "B10 renaming never silently rebases an already stale draft; Save As works");
+
+    ok = restore(fixture);
+    first_editor = create();
+    second_editor = create();
+    first_editor->LoadPresetInWindow(u1);
+    first_editor->SetupMacros(true);
+    first_editor->ControlInWindow(0, .75f, true, true);
+    const auto original_sound = first_editor->CaptureForSave(u1);
+    const auto original_base = first_editor->SaveBase(u1);
+    const auto dest = first_editor->SavedSlot(u90);
+    second_editor->LoadPresetInWindow(u1);
+    second_editor->TempoInWindow(137.f);
+    second_editor->EditInWindow(0, Field::Time, 397.f, true, true);
+    ok = ok && second_editor->SaveInWindow(u1, u1, L"Another sound") && first_editor->RefreshBank(true);
+    const auto changed = first_editor->CaptureForSave(u1);
+    ok = ok && !SamePatch(original_sound.patch, changed.patch) && changed.tempo.bpm == 137.f
+        && !first_editor->SaveInWindow(u1, u1, L"Stale source", &original_base, &original_sound)
+        && first_editor->bank_result() == BankResult::Conflict
+        && first_editor->SaveInWindow(u1, u90, L"Snapshot", &dest, &original_sound);
+    plugin = create();
+    Check(ok && SamePatch(original_sound.patch, plugin->patch_view(u90))
+        && SameTempo(original_sound.tempo, plugin->tempo_view(u90))
+        && SameSlot(second_editor->SavedSlot(u1), plugin->SavedSlot(u1)),
+        "B13 Save As keeps captured sound, macros and tempo through source replacement");
+
     const fs::path config = root / "Config";
 #if defined(_WIN32)
     Environment("APPDATA", config);
@@ -452,11 +518,33 @@ int main(int argc, char* argv[]) {
     fs::create_directories(old_path.parent_path());
     ok = Write(old_path, fixture) && Write(old_path.wstring() + L".favorites", favourite);
     Environment("MULTITAP_USER_BANK", {});
+    const auto new_dir = actual / "Arcane Harmonics" / "Atavachron";
+    for (const auto stage : {Stage::LegacyBank, Stage::LegacyFavorites}) {
+        fail_at = stage;
+        fault = Inject;
+        plugin = create();
+        fault = nullptr;
+        ok = ok && !fs::exists(new_dir) && !plugin->SaveInWindow(0, u1, L"Cannot replace source")
+            && BytesOf(old_path) == fixture && BytesOf(old_path.wstring() + L".favorites") == favourite;
+    }
+#if defined(_WIN32)
+    HANDLE denied = CreateFileW(old_path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (denied == INVALID_HANDLE_VALUE) return 20;
+    plugin = create();
+    CloseHandle(denied);
+    ok = ok && !fs::exists(new_dir) && !plugin->user_used(u1);
+#endif
+    Check(ok, "B14 failed legacy imports leave both originals intact and no empty destination");
     plugin = create();
     const auto migrated = fs::path(plugin->bank_path());
     ok = ok && BytesOf(migrated) == fixture && BytesOf(migrated.wstring() + L".favorites") == favourite
         && BytesOf(old_path) == fixture && plugin->RenameInWindow(u7, L"New location");
     plugin = create();
     Check(ok && plugin->UserName(u7) == L"New location" && BytesOf(old_path) == fixture, "B14 isolated profile migrates exactly once");
+    // Use a different profile: the process test runner needs the original migrated file.
+    const auto existing = actual / "Already present";
+    fs::create_directories(existing);
+    Check(ImportLegacyBank(old_path.wstring(), existing.wstring()) && fs::is_empty(existing),
+        "B14 a deliberately empty library is not silently re-imported");
     return failures ? 1 : 0;
 }
