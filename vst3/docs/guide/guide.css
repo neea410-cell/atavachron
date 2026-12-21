@@ -4,7 +4,7 @@
     size: A4;
     margin: 16mm 16mm 18mm 16mm;
     @bottom-left {
-        content: "Atavachron 0.6.0";
+        content: "Atavachron 0.7.0";
         font: 8pt "Segoe UI", sans-serif;
         color: #9a96a6;
     }
@@ -22,7 +22,7 @@
 }
 
 :root {
-    --version: "0.6.0";
+    --version: "0.7.0";
     --ink: #24222c;
     --soft: #5d5968;
     --faint: #8e8a9a;
