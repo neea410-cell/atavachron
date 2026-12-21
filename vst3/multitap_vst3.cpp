@@ -55,6 +55,7 @@
 
 // The firmware's headers come first: windows.h turns words they use as names (far, small, IN, OUT) into macros.
 #include "../host/pedal_on_board.h"
+#include "factory_tempo.h"
 #include "graph_spread.h"
 
 #if defined(__clang__)
@@ -579,7 +580,9 @@ constexpr std::uint32_t kSupportCode[kSupportCodeSize] = {
     0x0B123D7Fu,
 };
 // Public releases start at 0.1.0. Keep the VST class ID and state schema independent.
-constexpr char kVersion[] = "0.7.0";
+constexpr char kVersion[] = "0.8.0";
+// Public releases from 0.7: 0.7.0 - Morph as a parameter of the host (not published, part of 0.8); 0.8.0 - the lines in
+// time with the host: the factory's rhythmic patches on notes, In time, Snap to grid.
 // Historical development numbers before the public baseline:
                                            // 0.1.0: the first, without the bypass; 0.2.0: 100 places, the board's model;
                                            // 0.3.0: the original, LEVEL; 0.4.0: the window edits, the controls;
@@ -1623,11 +1626,49 @@ Tempo SaneTempo(const Tempo& from) {
 /// The patch as it plays at `bpm`: a TIME that is a note is that note's length (within what the group's memory holds),
 /// a TAP that is a note is where that note ends in the loop of its group's TIME (within 0 .. 100 %). SPEED is not here:
 /// its pace goes to the engine by itself (RateOf), finer than the steps of SPEED.
-ud::Patch Resolve(const ud::Patch& raw, const Tempo& tempo, double bpm) {
+ud::Patch Resolve(const ud::Patch& raw, const Tempo& tempo, double bpm, int place = -1);
+
+/// The note of the list that lasts `numerator`/`denominator` of a whole note; 0: none.
+constexpr int NoteOfFraction(int numerator, int denominator) {
+    for (int note = 1; note <= kNoteCount; ++note) {
+        if (kNotes[note - 1].numerator * denominator == numerator * kNotes[note - 1].denominator) return note;
+    }
+    return 0;
+}
+
+/// The tempo and notes a factory patch keeps (0.8, factory_tempo.h): the tempo its rhythmic patches were made at and
+/// the notes of their loops; for the others 120 and no notes - their milliseconds as the pedal has them.
+Tempo FactoryTempo(int place) {
+    Tempo tempo;
+    const factory_tempo::Record* record = IsUser(place) || place < 0 ? nullptr : factory_tempo::RecordOf(NumberOf(place));
+    if (record == nullptr) {
+        return tempo;
+    }
+    tempo.bpm = static_cast<float>(record->bpm);
+    for (int at = 0; at < record->loops; ++at) {
+        tempo.time[record->loop[at].band] = static_cast<std::uint8_t>(NoteOfFraction(record->loop[at].numerator, record->loop[at].denominator));
+    }
+    return tempo;
+}
+
+/// At the tempo a factory patch was made at, its loop plays its own milliseconds - to the bit, as before 0.8 - where
+/// its note comes to them: in float the note can be off by its last digit (722, 633, 921). Only the factory's own
+/// data, kept as the factory has it: a user's patches and edits play their notes as they always did.
+bool FactoryLoopAsKept(int place, const ud::Patch& raw, const Tempo& tempo, double bpm, int band) {
+    if (place < 0 || IsUser(place) || bpm != static_cast<double>(tempo.bpm) || tempo.time[band] == 0) {
+        return false;
+    }
+    const float kept = FactoryPatch(place).band[band].time_ms;
+    return raw.band[band].time_ms == kept && std::fabs(NoteMs(tempo.time[band], bpm) - kept) < 0.01 && SameTempo(tempo, FactoryTempo(place));
+}
+
+ud::Patch Resolve(const ud::Patch& raw, const Tempo& tempo, double bpm, int place) {
     ud::Patch patch = raw;
     for (int band = 0; band < ud::kBands; ++band) {
         if (tempo.time[band] != 0 && ud::GroupHead(patch, band) == band) {
-            patch.band[band].time_ms = WithinF(static_cast<float>(NoteMs(tempo.time[band], bpm)), ud::scale::kMinTimeMs, LongestTimeMs(patch, band));
+            patch.band[band].time_ms = FactoryLoopAsKept(place, raw, tempo, bpm, band)
+                ? raw.band[band].time_ms
+                : WithinF(static_cast<float>(NoteMs(tempo.time[band], bpm)), ud::scale::kMinTimeMs, LongestTimeMs(patch, band));
         }
     }
     for (int band = 0; band < ud::kBands; ++band) {
@@ -2186,6 +2227,7 @@ struct MorphSound {
     ud::Patch patch = ud::BlankPatch();
     Tempo tempo;
     int scene = 0;
+    int place = -1;                                 // the place of the end the notes come from
 };
 MorphSound BlendMorph(const MorphMemory& m, float fraction) {
     const float t = WithinF(fraction, 0.f, 1.f);
@@ -2196,6 +2238,7 @@ MorphSound BlendMorph(const MorphMemory& m, float fraction) {
     out.patch = right ? b.patch : a.patch;
     out.tempo = right ? b.tempo : a.tempo;
     out.scene = right ? b.scene : a.scene;
+    out.place = right ? b.place : a.place;
     if (t > 0.f && t < 1.f) {
         const auto mix = [t](float x, float y) { return x + (y - x) * t; };
         auto& patch = out.patch;
@@ -3371,10 +3414,11 @@ class Plugin {
         const UserSlot& slot = user_.slot[UserIndex(place)];
         return slot.used ? slot.patch : ud::BlankPatch();
     }
-    /// The tempo a place keeps: the factory's patches have none of their own (120, no notes).
+    /// The tempo a place keeps: a factory patch the tempo it was made at and the notes of its loops (0.8; 120 and no
+    /// notes where it has none), a user patch what the bank holds.
     Tempo StoredTempo(int place) const {
         if (!IsUser(place)) {
-            return Tempo{};
+            return FactoryTempo(place);
         }
         const UserSlot& slot = user_.slot[UserIndex(place)];
         return slot.used ? slot.tempo : Tempo{};
@@ -3407,9 +3451,9 @@ class Plugin {
         }
         Tempo& tempo = tempo_view_[place];
         const double bpm = ShownBpm(place);
-        const ud::Patch before = Resolve(bank_view_[place], tempo, bpm);
+        const ud::Patch before = Resolve(bank_view_[place], tempo, bpm, place);
         SetNote(tempo, owner, field, note);
-        const ud::Patch after = Resolve(bank_view_[place], tempo, bpm);
+        const ud::Patch after = Resolve(bank_view_[place], tempo, bpm, place);
         ud::Patch& patch = bank_view_[place];
         if (field == Field::Time) {
             patch.band[owner].time_ms = (note != 0 ? after : before).band[owner].time_ms;
@@ -3878,7 +3922,7 @@ class Plugin {
         latch_.Take();
         now.timing = mail_.timing;
         now.playing = mail_.playing_place == now.place && mail_.edits_taken == edits_;
-        now.patch = now.playing ? mail_.playing : Resolve(bank_view_[now.place], now.tempo, now.bpm);
+        now.patch = now.playing ? mail_.playing : Resolve(bank_view_[now.place], now.tempo, now.bpm, now.place);
         for (int band = 0; band < ud::kBands; ++band) {
             now.time_scale[band] = now.playing ? mail_.time_scale[band] : 1.0f;
         }
@@ -5447,6 +5491,7 @@ class Plugin {
         morph_raw_ = sound.patch;
         morph_tempo_ = sound.tempo;
         morph_scene_ = sound.scene;
+        morph_place_ = sound.place;
         morph_engaged_ = true;
         ResolveMorph();
         ReloadPlaying();
@@ -5607,7 +5652,7 @@ class Plugin {
     /// morph_bank_ from the blend, as ResolvePlace does for a place.
     void ResolveMorph() {
         const float bpm = MorphBpm();
-        morph_bank_ = AnyNote(morph_tempo_) ? Resolve(morph_raw_, morph_tempo_, bpm) : morph_raw_;
+        morph_bank_ = AnyNote(morph_tempo_) ? Resolve(morph_raw_, morph_tempo_, bpm, morph_place_) : morph_raw_;
         mix_audio_.Apply(morph_bank_);
         morph_resolved_bpm_ = bpm;
     }
@@ -5615,7 +5660,7 @@ class Plugin {
     /// bank_[place] from the patch as kept, its notes worked out at the tempo of now.
     void ResolvePlace(int place) {
         const float bpm = PlayBpm(place);
-        bank_[place] = AnyNote(tempo_[place]) ? Resolve(raw_[place], tempo_[place], bpm) : raw_[place];
+        bank_[place] = AnyNote(tempo_[place]) ? Resolve(raw_[place], tempo_[place], bpm, place) : raw_[place];
         mix_audio_.Apply(bank_[place]);
         resolved_bpm_[place] = bpm;
     }
@@ -6192,6 +6237,7 @@ class Plugin {
     std::uint32_t morph_serial_now_ = 0;
     bool morph_engaged_ = false;                    // ... whether its blend holds the sound (it moved; no edit since) ...
     float morph_now_ = 0.0f;                        // ... at which point of the way ...
+    int morph_place_ = -1;                          // ... the place its notes come from ...
     ud::Patch morph_raw_ = ud::BlankPatch();        // ... the blend, as kept ...
     ud::Patch morph_bank_ = ud::BlankPatch();       // ... and with its notes worked out
     Tempo morph_tempo_;
