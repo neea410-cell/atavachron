@@ -9876,6 +9876,52 @@ void CheckMorphWindow(Module& module, HostContext& host) {
            "Undo of the switches changed after an edit by hand, Morph standing at A: Morph stays (%.2f), the blend of the ends "
            "restored plays - the project saved plays A (%s apart), not the edit",
            switch_shown, apart(switch_played, project_a).c_str());
+
+    // X11 (R-13 of the review of 7469421): the lane (the processor alone) takes Morph to 0.5 and the window follows; one
+    // more block takes it on to 0.8; right then the host recalls a project - Morph at A, an edit by hand - and the window
+    // looks before the processor's next block, while the processor still says its blend holds the sound. After a recall
+    // the window leads until Morph moves in the processor (PostAll): Morph stays at A, the project saved is the one
+    // recalled and plays as the same recall with no lane before it - the blend does not overwrite it.
+    std::vector<unsigned char> x11_recalled;
+    {
+        MorphWindow window;
+        if (window.Open(module, host, with_ends)) {
+            apply_pattern(window);
+            Pump(150);
+            x11_recalled = window.plugin.State();
+        }
+        window.Close();
+    }
+    struct Recalled {
+        double before = -1.0, shown = -1.0;
+        std::vector<unsigned char> state;
+        Stereo out;
+    };
+    const auto recall_while_following = [&](bool following) {
+        Recalled run;
+        MorphWindow window;
+        if (!x11_recalled.empty() && window.Open(module, host, with_ends)) {
+            window.Play(silence, following ? 0.5 : -1.0);
+            Pump(300);
+            window.Play(lane_block, following ? 0.8 : -1.0);
+            run.before = window.Morph();
+            window.plugin.RecallState(x11_recalled);
+            Pump(300);
+            run.shown = window.Morph();
+            run.state = window.plugin.State();
+            run.out = window.Play(music);
+        }
+        window.Close();
+        return run;
+    };
+    const Recalled x11 = recall_while_following(true);
+    const Recalled x11_still = recall_while_following(false);
+    const bool x11_same_project = !x11.state.empty() && x11.state == x11_still.state;
+    Report(x11.before > 0.0 && x11.shown == 0.0 && x11_same_project && bits_same(x11.out, x11_still.out),
+           "X11 the window follows the lane (%.2f), one more block to 0.8, the host recalls a project at A with an edit and the window "
+           "looks before the next block: Morph stays at A (%.2f), the project saved is the one recalled %d, the sound that of the recall "
+           "with no lane before it (%s apart)",
+           x11.before, x11.shown, x11_same_project, apart(x11.out, x11_still.out).c_str());
 }
 #endif
 
