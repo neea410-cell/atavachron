@@ -408,6 +408,42 @@ int main(int count, char** arguments) {
            "the project does not carry sound otherwise (%zu samples differ) - the documented limit",
            SameBits(by_old, with_bank), apart.samples);
 
+    // ---- S04: the project as the candidate saves it keeps U1, active when saved; U7 and U15, not edited in it, come from
+    // the computer's bank - with that bank, without one, and with one whose U7 and U15 are other patches ----------------
+    {
+        const auto saved_u1 = Resaved(candidate, host, bank, start_u1);
+        std::vector<std::pair<int, ud::Patch>> carried;
+        EditedIn(saved_u1, &carried);
+        const bool keeps_u1 = carried.size() == 1 && carried[0].first == 1001
+            && PatchBytes(carried[0].second) == PatchBytes(ud::kPedalPatches.patch[PlaceOfName("511")]);
+        const std::string other_folder = folder + kSeparator + "other";
+        MakeFolder(other_folder);
+        const std::string other_bank = other_folder + kSeparator + "user.bank";
+        auto other_bytes = BankBytes();
+        for (const auto& slot : {std::make_pair(6, "611"), std::make_pair(14, "222")}) {
+            const auto patch = PatchBytes(ud::kPedalPatches.patch[PlaceOfName(slot.second)]);
+            std::memcpy(other_bytes.data() + 16 + static_cast<std::size_t>(slot.first) * 500 + 100, patch.data(), patch.size());
+        }
+        PutFile(other_bank, other_bytes);
+        const auto with_own = Render(candidate, host, bank, saved_u1, automation);
+        const auto with_other = Render(candidate, host, other_bank, saved_u1, automation);
+        const auto with_none = Render(candidate, host, empty, saved_u1, automation);
+        const auto first_second = [](const Stereo& one, const Stereo& other) {
+            if (one.size() < 48000 || other.size() < 48000) return false;
+            for (std::size_t at = 0; at < 48000; ++at) {
+                if (one.left[at] != other.left[at] || one.right[at] != other.right[at]) return false;
+            }
+            return true;
+        };
+        const bool u1_from_project = first_second(with_own, with_other) && first_second(with_own, with_none) && Peak(with_none) > 0.0001;
+        const bool rest_from_bank = Compare(with_own, with_other).samples > 0 && Compare(with_own, with_none).samples > 0;
+        Report(keeps_u1 && u1_from_project && rest_from_bank && FileBytes(other_bank) == other_bytes,
+               "S04 saved by the candidate with U1 active, Patch automated U1 > U7 > U15 > U1: the project keeps U1 (%d) and its first "
+               "second plays the same with the bank, with another whose U7 and U15 are other patches, and without one (%d); U7 and U15 "
+               "come from the computer's bank - the other bank and none sound otherwise (%d); no bank written",
+               keeps_u1, u1_from_project, rest_from_bank);
+    }
+
     // ---- R03: 0.6.0 updated to the candidate and back again, in one profile -------------------------------------------
     // The project 0.6.0 saved is opened by the candidate, which saves its edited 011 to U2 by its window as a user does;
     // 0.6.0 put back reads that bank and the candidate's project; the candidate, updated again, reads what 0.6.0 left.
