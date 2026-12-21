@@ -76,7 +76,8 @@ jobs:
   # with this commit's checks: vst3_check (the shared window checks too), compat_check against 0.6.0 from its release,
   # and au_check between versions, one AU installed at a time: 0.6.0, the candidate, 0.6.0 again.
   mac-candidate:
-    if: github.ref == 'refs/heads/ci/0.6.1-bank-qa'
+    # Only for a push whose last commit says [candidate]: the bundles below are 0.7's release candidate (RC3).
+    if: github.ref == 'refs/heads/ci/0.6.1-bank-qa' && contains(github.event.head_commit.message, '[candidate]')
     strategy:
       fail-fast: false
       matrix:
