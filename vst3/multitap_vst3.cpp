@@ -1662,21 +1662,13 @@ bool FactoryLoopAsKept(int place, const ud::Patch& raw, const Tempo& tempo, doub
     return raw.band[band].time_ms == kept && std::fabs(NoteMs(tempo.time[band], bpm) - kept) < 0.01 && SameTempo(tempo, FactoryTempo(place));
 }
 
-/// Whether a loop on a note too long for its group's memory plays the note halved - and halved again, as often as it
-/// takes - so that the pattern stays in time, its repeats twice as often (3.5, the author's decision 5.4), rather than
-/// being cut at the end of the memory. The factory's own notes (3.1); for notes a user or a project keeps the author
-/// decides (they were cut as in 0.6 and 0.7 so far: G08 plays them to the bit).
-bool HalvesToFit(int place, const Tempo& tempo, int band) {
-    if (place < 0 || IsUser(place)) {
-        return false;
-    }
-    const Tempo factory = FactoryTempo(place);
-    return factory.time[band] != 0 && tempo.time[band] == factory.time[band];
-}
-
-/// How many times the note of a loop is halved at `bpm` to fit the memory of its group: 0 when it fits as it is.
-int HalvingsOf(const ud::Patch& patch, const Tempo& tempo, double bpm, int place, int band) {
-    if (tempo.time[band] == 0 || ud::GroupHead(patch, band) != band || !HalvesToFit(place, tempo, band)) {
+/// How many times the note of a loop is halved at `bpm` to fit the memory of its group: 0 when it fits as it is. A loop
+/// on a note too long for the memory plays the note halved - and halved again, as often as it takes - so that the
+/// pattern stays in time, its repeats twice as often, rather than being cut at the end of the memory (3.5, the author's
+/// decision 5.4). Every note: the factory's, a user's, a project's (the author's decision 5.11 of 21.12.2026 - 0.6 and
+/// 0.7 cut them; G08 hears them halved).
+int HalvingsOf(const ud::Patch& patch, const Tempo& tempo, double bpm, int band) {
+    if (tempo.time[band] == 0 || ud::GroupHead(patch, band) != band) {
         return 0;
     }
     const double longest = LongestTimeMs(patch, band);
@@ -1694,7 +1686,7 @@ ud::Patch Resolve(const ud::Patch& raw, const Tempo& tempo, double bpm, int plac
     int halvings[ud::kBands] = {};
     for (int band = 0; band < ud::kBands; ++band) {
         if (tempo.time[band] != 0 && ud::GroupHead(patch, band) == band) {
-            halvings[band] = HalvingsOf(raw, tempo, bpm, place, band);
+            halvings[band] = HalvingsOf(raw, tempo, bpm, band);
             const double ms = halvings[band] == 0 ? NoteMs(tempo.time[band], bpm) : std::ldexp(NoteMs(tempo.time[band], bpm), -halvings[band]);
             patch.band[band].time_ms = FactoryLoopAsKept(place, raw, tempo, bpm, band)
                 ? raw.band[band].time_ms

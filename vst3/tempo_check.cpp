@@ -17,7 +17,8 @@
 // G08: what is kept is read as it was kept. Projects saved by 0.7, 0.6.0 and the older build - user patches on notes,
 //      in milliseconds and mixed, edited factory patches (a rhythmic one among them, in milliseconds and on notes), and
 //      user patches the bank holds - reopen with the same state bytes and play the bits of the build that saved them,
-//      with Host sync off and on at 60 ... 180 BPM. The host switching Host sync (a state given back with it switched)
+//      with Host sync off and on at 60 ... 180 BPM; a note too long for its memory there (721's 1/2 at 60 BPM) is halved
+//      (3.5, the author's decision 5.11): the bits that build plays with the note halved, not its cut. The host switching Host sync (a state given back with it switched)
 //      moves nothing: the state then is the one given, and back again the first. The candidate's save reopens in
 //      0.6.0 unchanged.
 //
@@ -528,8 +529,24 @@ int main(int count, char** arguments) {
             std::string name;
             std::vector<unsigned char> state;
             bool notes = false;                     // something of it is a note: no build older than 0.6.0 has notes
+            // A loop's note too long for its memory with Host sync below `fits_from` BPM of the host: halved (3.5, the author's
+            // decision 5.11), it plays as the build that saved it plays `halved` - the same with that note and its group's TAP
+            // notes halved -, or the same state saved by it with the bank whose slot has them halved.
+            bool sync = false;
+            double fits_from = 0.0;
+            std::vector<unsigned char> halved = {};
+            bool halved_in_bank = false;
         };
         std::vector<Project> projects;
+        // U1 mixed and the bank's U3: 721's two-band loop of 1/2 (1430 ms of memory) - halved below 83.9 BPM of the host.
+        const double mixed_fits_from = 240000.0 / 2.0 / LongestMs(rhythm4, 0);
+        const auto mixed_notes = NotesBytes(140.0f, {Note(1, 2)}, {0, Note(1, 8)}, {0, 0, 0, Note(1, 4)});
+        const auto mixed_halved = NotesBytes(140.0f, {Note(1, 4)}, {0, Note(1, 16)}, {0, 0, 0, Note(1, 4)});
+        std::filesystem::create_directories(folder + kSeparator + "bank-halved", made);
+        const std::string bank_halved = folder + kSeparator + "bank-halved" + kSeparator + "user.bank";
+        auto halved_bytes = bank_bytes;
+        std::copy(mixed_halved.begin(), mixed_halved.end(), halved_bytes.begin() + static_cast<std::ptrdiff_t>(16 + 2 * 500 + 472));
+        PutFile(bank_halved, halved_bytes);
         const auto u_bytes = [](int number, const ud::Patch& patch, const std::vector<unsigned char>& tempo, const char16_t* name, bool sync) {
             return StateBytes(number, false, 0, std::vector<ControlBytes>(8), {{number, patch}}, 6, 404, {{number, name}}, sync, {tempo});
         };
@@ -545,7 +562,8 @@ int main(int count, char** arguments) {
             const std::string s = sync ? ", Host sync on" : ", Host sync off";
             projects.push_back({"U1 on notes" + s, u_bytes(1001, u_notes, NotesBytes(100.0f, {Note(1, 1)}, {0, Note(1, 4)}, {Note(1, 2)}), u"Proj Notes", sync), true});
             projects.push_back({"U1 in milliseconds" + s, u_bytes(1001, rhythm2, NotesBytes(96.0f), u"Proj Ms", sync), false});
-            projects.push_back({"U1 mixed" + s, u_bytes(1001, u_mixed, NotesBytes(140.0f, {Note(1, 2)}, {0, Note(1, 8)}, {0, 0, 0, Note(1, 4)}), u"Proj Mixed", sync), true});
+            projects.push_back({"U1 mixed" + s, u_bytes(1001, u_mixed, mixed_notes, u"Proj Mixed", sync), true, sync, mixed_fits_from,
+                                u_bytes(1001, u_mixed, mixed_halved, u"Proj Mixed", sync), false});
             projects.push_back({"732 edited, 120 without notes (as 0.6 and 0.7 keep it)" + s,
                                 StateBytes(732, false, 0, std::vector<ControlBytes>(8), {{732, rhythm5}}, 6, 404, {}, sync), false});
             projects.push_back({"732 not edited, its tempo 100 without notes" + s,
@@ -557,14 +575,15 @@ int main(int count, char** arguments) {
             projects.push_back({"011 edited (Holdsworth)" + s,
                                 StateBytes(11, false, 0, std::vector<ControlBytes>(8), {{11, holdsworth}}, 6, 404, {}, sync), false});
             projects.push_back({"U2 of the bank, on notes" + s, StateBytes(1002, false, 0, std::vector<ControlBytes>(8), {}, 6, 404, {}, sync), true});
-            projects.push_back({"U3 of the bank, mixed" + s, StateBytes(1003, false, 0, std::vector<ControlBytes>(8), {}, 6, 404, {}, sync), true});
+            projects.push_back({"U3 of the bank, mixed" + s, StateBytes(1003, false, 0, std::vector<ControlBytes>(8), {}, 6, 404, {}, sync), true, sync,
+                                mixed_fits_from, {}, true});
             projects.push_back({"U1 of the bank, in milliseconds" + s, StateBytes(1001, false, 0, std::vector<ControlBytes>(8), {}, 6, 404, {}, sync), false});
         }
         const double tempos[] = {60.0, 90.0, 120.0, 150.0, 180.0};
         std::vector<Build*> savers = {&v070, &v060};
         if (has_older) savers.push_back(&older);
         for (Build* saver : savers) {
-            int kept = 0, sounds = 0, sounds_all = 0, switched = 0, switchable = 0, back = 0, opened = 0;
+            int kept = 0, sounds = 0, sounds_all = 0, switched = 0, switchable = 0, back = 0, opened = 0, halved = 0, unlike_cut = 0;
             std::string apart;
             for (const Project& project : projects) {
                 if (saver == &older && project.notes) continue;            // no notes before 0.6.0
@@ -576,7 +595,20 @@ int main(int count, char** arguments) {
                 bool all_bits = true;
                 for (const double bpm : tempos) {
                     ++sounds_all;
-                    const bool bits = SameBits(PlayAt(candidate, host, bank, saved, bpm, 6.0, false), PlayAt(*saver, host, bank, saved, bpm, 6.0, false));
+                    const Stereo now = PlayAt(candidate, host, bank, saved, bpm, 6.0, false);
+                    const Stereo as_saved = PlayAt(*saver, host, bank, saved, bpm, 6.0, false);
+                    bool bits = false;
+                    if (project.sync && bpm < project.fits_from) {
+                        ++halved;
+                        // A project keeps the user patch it has chosen: the one with the halved notes is saved with that bank.
+                        const Stereo as_halved = project.halved_in_bank
+                            ? PlayAt(*saver, host, bank_halved, Resaved(*saver, host, bank_halved, project.state), bpm, 6.0, false)
+                            : PlayAt(*saver, host, bank, Resaved(*saver, host, bank, project.halved), bpm, 6.0, false);
+                        bits = SameBits(now, as_halved);
+                        unlike_cut += Compare(now, as_saved).samples > 0 ? 1 : 0;
+                    } else {
+                        bits = SameBits(now, as_saved);
+                    }
                     sounds += bits ? 1 : 0;
                     all_bits = all_bits && bits;
                 }
@@ -596,15 +628,17 @@ int main(int count, char** arguments) {
                 if (saver == &v060) back += !again.empty() && Resaved(v060, host, bank, again) == again ? 1 : 0;
                 if (!same_state || !all_bits) apart += " [" + project.name + (same_state ? "" : ": state") + (all_bits ? "" : ": sound") + "]";
             }
-            Report(kept == opened && sounds == sounds_all && switched == switchable && (saver != &v060 || back == opened),
+            Report(kept == opened && sounds == sounds_all && switched == switchable && unlike_cut == halved && (saver != &v060 || back == opened),
                    "G08 projects saved by %s (user patches on notes, in ms and mixed, the bank's on notes, mixed and in ms, edited factory "
                    "patches - 732 in ms, on a note, its tempo alone; 011 - Host sync off and on): %d/%d reopen with the same state bytes, the "
-                   "bits of %s at 60 ... 180 BPM of the host %d/%d; the host switching Host sync moves nothing %d/%d%s%s",
-                   saver->name.c_str(), kept, opened, saver->name.c_str(), sounds, sounds_all, switched, switchable,
+                   "bits of %s at 60 ... 180 BPM of the host %d/%d - of them %d with a note too long for its memory, as %s plays it halved "
+                   "(3.5, the author's decision 5.11), not cut as it did %d/%d; the host switching Host sync moves nothing %d/%d%s%s",
+                   saver->name.c_str(), kept, opened, saver->name.c_str(), sounds, sounds_all, halved, saver->name.c_str(), unlike_cut, halved,
+                   switched, switchable,
                    saver == &v060 ? (std::string("; the candidate's save reopens in 0.6.0 unchanged ") + std::to_string(back) + "/" + std::to_string(opened)).c_str() : "",
                    apart.c_str());
         }
-        Report(FileBytes(bank) == bank_bytes && !std::filesystem::exists(empty, made),
+        Report(FileBytes(bank) == bank_bytes && FileBytes(bank_halved) == halved_bytes && !std::filesystem::exists(empty, made),
                "G08 opening and saving the projects writes no bank: byte for byte as it was, the missing one still missing");
     }
 

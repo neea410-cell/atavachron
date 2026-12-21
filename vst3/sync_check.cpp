@@ -1,6 +1,7 @@
 // sync_check: 0.8's actions of time on the plug-in's own code, without its window - In time (3.2, G05), Snap to grid
 // (3.3, G06), the rule of memory (3.5, G07), Revert of a factory patch (3.9, G15) and Host sync switched on in the
-// window (3.4, G17). What the plug-in should choose is worked out here again, by this check's own means.
+// window (3.4, G17). What the plug-in should choose is worked out here again, by this check's own means. The rule of
+// memory halves every note too long - the factory's, a user's, a project's (the author's decision 5.11).
 //
 //   sync_check <folder>        (its own user bank in <folder>; the user's real one is never touched)
 #define ATAVACHRON_BANK_CHECK
@@ -260,15 +261,17 @@ int main(int count, char** arguments) {
         tap_note.tap[1] = static_cast<std::uint8_t>(NoteOfFraction(1, 4));
         const ud::Patch with_tap = Resolve(FactoryPatch(rhythm3), tap_note, 60.0, rhythm3);
         const bool tap_halved = with_tap.band[0].time_ms == 3000.0f && with_tap.band[1].tap == static_cast<float>(100.0 * 500.0 / 3000.0);
-        // A user's note too long is cut as before (the author decides: G08): U4's loop of 1/2 at 30 BPM.
-        const ud::Patch u4_played = Resolve(u4, mixed, 30.0, user4);
-        const bool user_cut = u4_played.band[0].time_ms == LongestTimeMs(u4, 0);
-        Report(halved == all && all > 0 && fits == fits_all && tap_halved && user_cut,
+        // A user's note too long is halved too (the author's decision 5.11): U4's loop of 1/2 at 30 BPM - 4000 ms, its group
+        // of two holding 1430 - plays 1000 ms; at 90 BPM (1333 ms) it fits.
+        const ud::Patch u4_slow = Resolve(u4, mixed, 30.0, user4);
+        const ud::Patch u4_fits = Resolve(u4, mixed, 90.0, user4);
+        const bool user_halved = u4_slow.band[0].time_ms == 1000.0f && u4_fits.band[0].time_ms == static_cast<float>(240000.0 / 2.0 / 90.0);
+        Report(halved == all && all > 0 && fits == fits_all && tap_halved && user_halved,
                "G07 the factory's loops on notes at 30 ... 180 BPM: a note too long for its group's memory halved until it fits %d/%d "
                "(%s ...), the others the note itself %d/%d; a TAP on a note halved with its loop (713 at 60: loop %.1f ms, TAP %.4f %%) (%d); "
-               "a user's note too long still cut at the memory's end (%d) - the author decides",
+               "a user's note too long halved too - U4's 1/2 at 30 BPM %.1f ms, at 90 %.1f (%d)",
                halved, all, seen.c_str(), fits, fits_all, static_cast<double>(with_tap.band[0].time_ms), static_cast<double>(with_tap.band[1].tap),
-               tap_halved, user_cut);
+               tap_halved, static_cast<double>(u4_slow.band[0].time_ms), static_cast<double>(u4_fits.band[0].time_ms), user_halved);
     }
 
     // ---- 3.2: In time on an edit of a rhythmic factory patch kept by an old project (120, no notes), and on one of
