@@ -1,6 +1,12 @@
 // au_check: the Audio Unit as Logic meets it - found by the system among the installed components, opened, played
-// through, its window asked for - and compared with the VST3 of the same file: the same sound, to the bit.
+// through, its window asked for - and compared with the VST3 of the same file: the same sound, to the bit. Then a new
+// instance's window as the VST3's new instance draws it (U01), and in one instance the five layouts by the View menu,
+// four sizes by the corner's menu and the window closed and opened ten times (U03).
 //   au_check <the VST3's binary (Atavachron.vst3/Contents/MacOS/Atavachron)> <folder for its pictures>
+// Between versions (S06, U01, R03), with whichever AU is installed, through files in <exchange folder>:
+//   au_check --step old1 <exchange folder>   0.6.0 installed: a new instance and a project's state (ClassInfo) recorded
+//   au_check --step new <exchange folder>    the candidate installed: both compared, the candidate's state recorded
+//   au_check --step old2 <exchange folder>   0.6.0 installed again: the candidate's state reopened
 // The component must be installed (~/Library/Audio/Plug-Ins/Components) and the system told (build_mac.sh does both).
 // macOS only; nothing of Apple's SDK: AudioToolbox and AppKit are opened at run time, as the plug-in opens them.
 
@@ -11,8 +17,12 @@
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if defined(__clang__)
@@ -145,9 +155,464 @@ OSStatus FeedAu(void*, std::uint32_t*, const AudioTimeStamp*, std::uint32_t, std
     return 0;
 }
 
+
+// ---- what the checks between versions and of the window share --------------------------------------------------------
+struct AUPreset {
+    std::int32_t presetNumber;
+    mac::CFStringRef presetName;
+};
+
+/// CoreFoundation's property lists, data, dictionaries and arrays, opened at run time.
+struct Core {
+    const void* (*CFPropertyListCreateData)(void*, const void*, long, unsigned long, void**) = nullptr;
+    const void* (*CFPropertyListCreateWithData)(void*, const void*, unsigned long, long*, void**) = nullptr;
+    const void* (*CFDataCreate)(void*, const std::uint8_t*, long) = nullptr;
+    const std::uint8_t* (*CFDataGetBytePtr)(const void*) = nullptr;
+    long (*CFDataGetLength)(const void*) = nullptr;
+    const void* (*CFDictionaryGetValue)(const void*, const void*) = nullptr;
+    long (*CFArrayGetCount)(const void*) = nullptr;
+    const void* (*CFArrayGetValueAtIndex)(const void*, long) = nullptr;
+    unsigned char (*CFStringGetCString)(const void*, char*, long, std::uint32_t) = nullptr;
+    void* (*objc_autoreleasePoolPush)() = nullptr;
+    void (*objc_autoreleasePoolPop)(void*) = nullptr;
+    OSStatus (*AudioUnitSetParameter)(AudioUnit, std::uint32_t, std::uint32_t, std::uint32_t, float, std::uint32_t) = nullptr;
+    OSStatus (*AudioUnitGetParameter)(AudioUnit, std::uint32_t, std::uint32_t, std::uint32_t, float*) = nullptr;
+    void (*objc_msgSend_stret)() = nullptr;
+    std::size_t (*CGImageGetWidth)(mac::CGImageRef) = nullptr;
+    std::size_t (*CGImageGetHeight)(mac::CGImageRef) = nullptr;
+    int (*CFRunLoopRunInMode)(mac::CFStringRef, double, mac::ObjBool) = nullptr;
+    mac::CFStringRef* kCFRunLoopDefaultMode = nullptr;
+    bool loaded = false;
+    template <typename F>
+    static void Find(F& into, const char* name) { into = reinterpret_cast<F>(dlsym(RTLD_DEFAULT, name)); }
+    Core() {
+        Find(CFPropertyListCreateData, "CFPropertyListCreateData");
+        Find(CFPropertyListCreateWithData, "CFPropertyListCreateWithData");
+        Find(CFDataCreate, "CFDataCreate");
+        Find(CFDataGetBytePtr, "CFDataGetBytePtr");
+        Find(CFDataGetLength, "CFDataGetLength");
+        Find(CFDictionaryGetValue, "CFDictionaryGetValue");
+        Find(CFArrayGetCount, "CFArrayGetCount");
+        Find(CFArrayGetValueAtIndex, "CFArrayGetValueAtIndex");
+        Find(CFStringGetCString, "CFStringGetCString");
+        Find(objc_autoreleasePoolPush, "objc_autoreleasePoolPush");
+        Find(objc_autoreleasePoolPop, "objc_autoreleasePoolPop");
+        Find(AudioUnitSetParameter, "AudioUnitSetParameter");
+        Find(AudioUnitGetParameter, "AudioUnitGetParameter");
+        Find(objc_msgSend_stret, "objc_msgSend_stret");
+        Find(CGImageGetWidth, "CGImageGetWidth");
+        Find(CGImageGetHeight, "CGImageGetHeight");
+        Find(CFRunLoopRunInMode, "CFRunLoopRunInMode");
+        Find(kCFRunLoopDefaultMode, "kCFRunLoopDefaultMode");
+        loaded = CFPropertyListCreateData && CFPropertyListCreateWithData && CFDataCreate && CFDataGetBytePtr && CFDataGetLength
+                 && CFDictionaryGetValue && CFArrayGetCount && CFArrayGetValueAtIndex && CFStringGetCString && objc_autoreleasePoolPush
+                 && objc_autoreleasePoolPop && AudioUnitSetParameter && AudioUnitGetParameter && CGImageGetWidth && CGImageGetHeight
+                 && CFRunLoopRunInMode && kCFRunLoopDefaultMode;
+    }
+    void Pump(double seconds) const { CFRunLoopRunInMode(*kCFRunLoopDefaultMode, seconds, 0); }
+};
+
+using Bytes = std::vector<std::uint8_t>;
+
+Bytes ReadFile(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    return Bytes(std::istreambuf_iterator<char>(in), {});
+}
+bool WriteFile(const std::string& path, const void* data, std::size_t size) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+    return static_cast<bool>(out);
+}
+
+/// The unit found among the system's components, given the test's formats and its input, initialized.
+AudioUnit OpenUnit(Toolbox& t) {
+    const AudioComponentDescription description{0x61756678, 0x41747663, 0x41726348, 0, 0};    // aufx Atvc ArcH
+    void* found = t.AudioComponentFindNext(nullptr, &description);
+    AudioUnit unit = nullptr;
+    if (found == nullptr || t.AudioComponentInstanceNew(found, &unit) != 0 || unit == nullptr) {
+        return nullptr;
+    }
+    const AudioStreamBasicDescription format{kRate, 0x6C70636D, 1u | 8u | (1u << 5), 4, 1, 4, 2, 32, 0};
+    const std::uint32_t largest = kBlock;
+    const RenderCallbackStruct feed{&FeedAu, nullptr};
+    if (t.AudioUnitSetProperty(unit, 8, 1, 0, &format, sizeof(format)) != 0 || t.AudioUnitSetProperty(unit, 8, 2, 0, &format, sizeof(format)) != 0
+        || t.AudioUnitSetProperty(unit, 14, 0, 0, &largest, sizeof(largest)) != 0 || t.AudioUnitSetProperty(unit, 23, 1, 0, &feed, sizeof(feed)) != 0
+        || t.AudioUnitInitialize(unit) != 0) {
+        t.AudioComponentInstanceDispose(unit);
+        return nullptr;
+    }
+    return unit;
+}
+void CloseUnit(Toolbox& t, AudioUnit unit) {
+    if (unit == nullptr) return;
+    t.AudioUnitUninitialize(unit);
+    t.AudioComponentInstanceDispose(unit);
+}
+/// `blocks` of the test sound through the unit, from its start; left then right, as bytes.
+Bytes Render(Toolbox& t, AudioUnit unit, int blocks = kBlocks) {
+    std::vector<float> left(static_cast<std::size_t>(blocks) * kBlock), right(left.size());
+    bool rendered = unit != nullptr;
+    for (au_block = 0; rendered && au_block < blocks; ++au_block) {
+        AudioBufferList out{};
+        out.mNumberBuffers = 2;
+        out.mBuffers[0] = AudioBuffer{1, kBlock * 4, left.data() + au_block * kBlock};
+        out.mBuffers[1] = AudioBuffer{1, kBlock * 4, right.data() + au_block * kBlock};
+        AudioTimeStamp stamp{};
+        stamp.mSampleTime = static_cast<double>(au_block) * kBlock;
+        stamp.mFlags = 1;
+        std::uint32_t flags = 0;
+        rendered = t.AudioUnitRender(unit, &flags, &stamp, 0, kBlock, &out) == 0;
+    }
+    if (!rendered) return {};
+    Bytes bytes(left.size() * 8);
+    std::memcpy(bytes.data(), left.data(), left.size() * 4);
+    std::memcpy(bytes.data() + left.size() * 4, right.data(), right.size() * 4);
+    return bytes;
+}
+bool Loud(const Bytes& sound) {
+    for (std::size_t at = 0; at + 4 <= sound.size(); at += 4) {
+        float value = 0;
+        std::memcpy(&value, sound.data() + at, 4);
+        if (std::fabs(value) > 0.01f) return true;
+    }
+    return false;
+}
+/// Every parameter the unit lists, "id value" a line.
+std::string Parameters(Toolbox& t, Core& c, AudioUnit unit) {
+    std::uint32_t ids[64] = {};
+    std::uint32_t size = sizeof(ids);
+    std::string lines;
+    if (t.AudioUnitGetProperty(unit, 3, 0, 0, ids, &size) != 0) return lines;
+    for (std::uint32_t at = 0; at < size / 4; ++at) {
+        float value = -1;
+        c.AudioUnitGetParameter(unit, ids[at], 0, 0, &value);
+        char line[64];
+        std::snprintf(line, sizeof(line), "%u %.9g\n", ids[at], static_cast<double>(value));
+        lines += line;
+    }
+    return lines;
+}
+/// The lines of `one` whose parameter `other` lists too, compared: how many there are and how many agree.
+std::pair<int, int> SameParameters(const std::string& one, const std::string& other) {
+    const auto split = [](const std::string& text) {
+        std::vector<std::pair<unsigned, std::string>> lines;
+        std::size_t at = 0;
+        while (at < text.size()) {
+            const std::size_t end = text.find('\n', at);
+            const std::string line = text.substr(at, end == std::string::npos ? std::string::npos : end - at);
+            lines.push_back({static_cast<unsigned>(std::strtoul(line.c_str(), nullptr, 10)), line});
+            at = end == std::string::npos ? text.size() : end + 1;
+        }
+        return lines;
+    };
+    const auto a = split(one), b = split(other);
+    int both = 0, agree = 0;
+    for (const auto& line : a) {
+        for (const auto& with : b) {
+            if (with.first == line.first) {
+                ++both;
+                agree += with.second == line.second ? 1 : 0;
+            }
+        }
+    }
+    return {both, agree};
+}
+std::string Text(Core& c, const void* string) {
+    char buffer[256] = {};
+    if (string == nullptr || !c.CFStringGetCString(string, buffer, sizeof(buffer), 0x08000100 /* UTF-8 */)) return {};
+    return buffer;
+}
+/// The factory presets the host lists: "number name" a line.
+std::string Presets(Toolbox& t, Core& c, mac::Api& m, AudioUnit unit) {
+    const void* array = nullptr;
+    std::uint32_t size = sizeof(array);
+    std::string lines;
+    if (t.AudioUnitGetProperty(unit, 24, 0, 0, &array, &size) != 0 || array == nullptr) return lines;
+    for (long at = 0; at < c.CFArrayGetCount(array); ++at) {
+        const auto* preset = static_cast<const AUPreset*>(c.CFArrayGetValueAtIndex(array, at));
+        lines += std::to_string(preset->presetNumber) + " " + Text(c, preset->presetName) + "\n";
+    }
+    m.CFRelease(array);
+    return lines;
+}
+std::string PresentPreset(Toolbox& t, Core& c, mac::Api& m, AudioUnit unit) {
+    AUPreset preset{-1, nullptr};
+    std::uint32_t size = sizeof(preset);
+    if (t.AudioUnitGetProperty(unit, 36, 0, 0, &preset, &size) != 0) return {};
+    const std::string line = std::to_string(preset.presetNumber) + " " + Text(c, preset.presetName);
+    if (preset.presetName != nullptr) m.CFRelease(preset.presetName);
+    return line;
+}
+/// The project's state as the host keeps it: ClassInfo as an XML property list.
+Bytes TakeState(Toolbox& t, Core& c, mac::Api& m, AudioUnit unit) {
+    const void* info = nullptr;
+    std::uint32_t size = sizeof(info);
+    if (t.AudioUnitGetProperty(unit, 0, 0, 0, &info, &size) != 0 || info == nullptr) return {};
+    const void* data = c.CFPropertyListCreateData(nullptr, info, 100 /* XML */, 0, nullptr);
+    Bytes bytes;
+    if (data != nullptr) {
+        bytes.assign(c.CFDataGetBytePtr(data), c.CFDataGetBytePtr(data) + c.CFDataGetLength(data));
+        m.CFRelease(data);
+    }
+    m.CFRelease(info);
+    return bytes;
+}
+bool GiveState(Toolbox& t, Core& c, mac::Api& m, AudioUnit unit, const Bytes& plist) {
+    const void* data = c.CFDataCreate(nullptr, plist.data(), static_cast<long>(plist.size()));
+    const void* info = data != nullptr ? c.CFPropertyListCreateWithData(nullptr, data, 0, nullptr, nullptr) : nullptr;
+    const bool given = info != nullptr && t.AudioUnitSetProperty(unit, 0, 0, 0, &info, sizeof(info)) == 0;
+    if (info != nullptr) m.CFRelease(info);
+    if (data != nullptr) m.CFRelease(data);
+    return given;
+}
+/// One entry of a state's dictionary, as bytes (the plug-in's own state: "data").
+Bytes StateEntry(Core& c, mac::Api& m, const Bytes& plist, const char* key) {
+    const void* data = c.CFDataCreate(nullptr, plist.data(), static_cast<long>(plist.size()));
+    const void* info = data != nullptr ? c.CFPropertyListCreateWithData(nullptr, data, 0, nullptr, nullptr) : nullptr;
+    Bytes bytes;
+    if (info != nullptr) {
+        const mac::String name(key);
+        const void* entry = c.CFDictionaryGetValue(info, name.get());
+        if (entry != nullptr) bytes.assign(c.CFDataGetBytePtr(entry), c.CFDataGetBytePtr(entry) + c.CFDataGetLength(entry));
+        m.CFRelease(info);
+    }
+    if (data != nullptr) m.CFRelease(data);
+    return bytes;
+}
+std::uint32_t Bypassed(Toolbox& t, AudioUnit unit) {
+    std::uint32_t on = 7;
+    std::uint32_t size = sizeof(on);
+    t.AudioUnitGetProperty(unit, 21, 0, 0, &on, &size);
+    return on;
+}
+/// The test sound itself, as Render puts it: what a unit bypassed from its start gives.
+Bytes InputSound(int blocks = kBlocks) {
+    const std::size_t frames = static_cast<std::size_t>(blocks) * kBlock;
+    Bytes bytes(frames * 8);
+    std::memcpy(bytes.data(), test_left.data(), frames * 4);
+    std::memcpy(bytes.data() + frames * 4, test_right.data(), frames * 4);
+    return bytes;
+}
+
+// ---- the window: pictures and clicks ---------------------------------------------------------------------------------
+struct Pixels {
+    int width = 0, height = 0;
+    std::vector<std::uint8_t> rgb;
+    unsigned At(int x, int y) const {
+        const std::uint8_t* p = rgb.data() + (static_cast<std::size_t>(y) * width + x) * 3;
+        return static_cast<unsigned>(p[0]) << 16 | static_cast<unsigned>(p[1]) << 8 | p[2];
+    }
+};
+mac::CGRect FrameOf(mac::Api& m, Core& c, mac::id view) {
+#if defined(__x86_64__)
+    mac::CGRect frame{};
+    using Method = void (*)(mac::CGRect*, mac::id, mac::SEL);
+    reinterpret_cast<Method>(c.objc_msgSend_stret)(&frame, view, m.sel_registerName("frame"));
+    return frame;
+#else
+    (void)c;
+    return m.Send<mac::CGRect>(view, "frame");
+#endif
+}
+/// A view drawn into a bitmap by AppKit itself (cacheDisplayInRect:).
+Pixels Snap(mac::Api& m, Core& c, mac::id view) {
+    Pixels shot;
+    if (view == nullptr) return shot;
+    const mac::CGRect frame = FrameOf(m, c, view);
+    const mac::CGRect bounds{{0, 0}, {frame.size.width, frame.size.height}};
+    if (bounds.size.width < 1 || bounds.size.height < 1) return shot;
+    mac::id rep = m.Send<mac::id, mac::CGRect>(view, "bitmapImageRepForCachingDisplayInRect:", bounds);
+    if (rep == nullptr) return shot;
+    m.Send<void, mac::CGRect, mac::id>(view, "cacheDisplayInRect:toBitmapImageRep:", bounds, rep);
+    mac::CGImageRef image = m.Send<mac::CGImageRef>(rep, "CGImage");
+    if (image == nullptr) return shot;
+    shot.width = static_cast<int>(c.CGImageGetWidth(image));
+    shot.height = static_cast<int>(c.CGImageGetHeight(image));
+    std::vector<std::uint8_t> rgba(static_cast<std::size_t>(shot.width) * shot.height * 4);
+    mac::CGColorSpaceRef space = m.CGColorSpaceCreateWithName(*m.kCGColorSpaceSRGB);
+    mac::CGContextRef into = m.CGBitmapContextCreate(rgba.data(), shot.width, shot.height, 8, static_cast<std::size_t>(shot.width) * 4, space, 1);
+    m.CGContextDrawImage(into, mac::CGRect{{0, 0}, {double(shot.width), double(shot.height)}}, image);
+    m.CGContextRelease(into);
+    m.CGColorSpaceRelease(space);
+    shot.rgb.resize(static_cast<std::size_t>(shot.width) * shot.height * 3);
+    for (std::size_t i = 0; i < static_cast<std::size_t>(shot.width) * shot.height; ++i) {
+        shot.rgb[i * 3] = rgba[i * 4];
+        shot.rgb[i * 3 + 1] = rgba[i * 4 + 1];
+        shot.rgb[i * 3 + 2] = rgba[i * 4 + 2];
+    }
+    return shot;
+}
+/// Something is drawn: many colours, and the paper does not cover nearly all of it.
+bool Drawn(const Pixels& shot) {
+    if (shot.width == 0) return false;
+    std::vector<unsigned> seen;
+    std::size_t paper = 0, total = 0;
+    for (int y = 0; y < shot.height; y += 3) {
+        for (int x = 0; x < shot.width; x += 3) {
+            const unsigned colour = shot.At(x, y);
+            ++total;
+            if (colour == shot.At(0, 0)) ++paper;
+            if (seen.size() < 400 && std::find(seen.begin(), seen.end(), colour) == seen.end()) seen.push_back(colour);
+        }
+    }
+    return seen.size() > 40 && paper * 10 < total * 9;
+}
+/// The share of the pixels two pictures differ in (all when their sizes differ).
+double Apart(const Pixels& one, const Pixels& other) {
+    if (one.width != other.width || one.height != other.height || one.width == 0) return 1.0;
+    std::size_t changed = 0;
+    for (std::size_t at = 0; at + 2 < one.rgb.size(); at += 3) {
+        changed += one.rgb[at] != other.rgb[at] || one.rgb[at + 1] != other.rgb[at + 1] || one.rgb[at + 2] != other.rgb[at + 2] ? 1 : 0;
+    }
+    return static_cast<double>(changed) / (static_cast<double>(one.width) * one.height);
+}
+/// A mouse event into `window` at a point of its content (y down), as AppKit sends a user's.
+void Mouse(mac::Api& m, mac::id window, double content_height, unsigned long type, int x, int y, long clicks, double& clock) {
+    clock += 0.05;
+    const long number = m.Send<long>(window, "windowNumber");
+    const bool up = type == 2 || type == 4;
+    mac::id event = m.SendClass<mac::id, unsigned long, mac::CGPoint, unsigned long, double, long, mac::id, long, long, float>(
+        "NSEvent", "mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:",
+        type, mac::CGPoint{x + 0.5, content_height - y - 0.5}, 0ul, clock, number, nullptr, 0, clicks, up ? 0.0f : 1.0f);
+    m.Send<void, mac::id>(window, "sendEvent:", event);
+}
+
+/// S06, U01 and R03 between 0.6.0 and the candidate, each step with the AU that is installed. The user bank
+/// (MULTITAP_USER_BANK) holds U1 = 511 named "Bank U1"; no step may write it.
+int Step(const std::string& step, const std::string& folder) {
+    mac::Api& m = mac::Api::Get();
+    Toolbox t;
+    Core c;
+    if (!m.loaded || !t.loaded || !c.loaded) {
+        Report(false, "AudioToolbox, CoreFoundation and AppKit to check the AU with");
+        return 1;
+    }
+    MakeTestSound();
+    const char* bank_path = std::getenv("MULTITAP_USER_BANK");
+    const Bytes bank_before = bank_path != nullptr ? ReadFile(bank_path) : Bytes();
+    const auto put = [&](const char* name, const Bytes& bytes) { WriteFile(folder + "/" + name, bytes.data(), bytes.size()); };
+    const auto put_text = [&](const char* name, const std::string& text) { WriteFile(folder + "/" + name, text.data(), text.size()); };
+    const auto get = [&](const char* name) { return ReadFile(folder + "/" + name); };
+    const auto get_text = [&](const char* name) {
+        const Bytes bytes = get(name);
+        return std::string(bytes.begin(), bytes.end());
+    };
+    if (step == "old1") {
+        // A new instance: its parameters, sound, presets.
+        AudioUnit unit = OpenUnit(t);
+        const std::string fresh_parameters = unit != nullptr ? Parameters(t, c, unit) : std::string();
+        const Bytes fresh_sound = Render(t, unit);
+        const std::string presets = unit != nullptr ? Presets(t, c, m, unit) : std::string();
+        CloseUnit(t, unit);
+        put_text("new.params", fresh_parameters);
+        put("new.render", fresh_sound);
+        put_text("presets.txt", presets);
+        // A project: U1 (the bank's), Controls 1 and 4, Expression; then the same bypassed.
+        unit = OpenUnit(t);
+        bool made = unit != nullptr && c.AudioUnitSetParameter(unit, 0, 0, 0, 90.0f, 0) == 0 && c.AudioUnitSetParameter(unit, 3, 0, 0, 0.25f, 0) == 0
+                    && c.AudioUnitSetParameter(unit, 6, 0, 0, 0.75f, 0) == 0 && c.AudioUnitSetParameter(unit, 11, 0, 0, 0.6f, 0) == 0;
+        Render(t, unit, 20);
+        const Bytes state_a = unit != nullptr ? TakeState(t, c, m, unit) : Bytes();
+        const std::uint32_t on = 1;
+        made = made && t.AudioUnitSetProperty(unit, 21, 0, 0, &on, sizeof(on)) == 0;
+        Render(t, unit, 4);
+        const Bytes state_b = unit != nullptr ? TakeState(t, c, m, unit) : Bytes();
+        CloseUnit(t, unit);
+        put("a.plist", state_a);
+        put("b.plist", state_b);
+        // A as a project reopens it in this version.
+        unit = OpenUnit(t);
+        const bool given = unit != nullptr && GiveState(t, c, m, unit, state_a);
+        const std::string parameters = given ? Parameters(t, c, unit) : std::string();
+        const std::string present = given ? PresentPreset(t, c, m, unit) : std::string();
+        const Bytes sound = given ? Render(t, unit) : Bytes();
+        CloseUnit(t, unit);
+        put_text("a.params", parameters);
+        put_text("a.preset", present);
+        put("a.render", sound);
+        Report(!fresh_parameters.empty() && Loud(fresh_sound) && !presets.empty(),
+               "0.6.0's AU, a new instance recorded: its parameters, 3.2 s of its sound, its %zu factory presets",
+               static_cast<std::size_t>(std::count(presets.begin(), presets.end(), '\n')));
+        Report(made && !state_a.empty() && !state_b.empty() && given && Loud(sound) && present.rfind("90 ", 0) == 0,
+               "0.6.0's AU, a project recorded: U1 chosen, Control 1 at 0.25, Control 4 at 0.75, Expression at 0.6 (ClassInfo %zu bytes), the same "
+               "bypassed; reopened in 0.6.0 it shows \"%s\" and plays", state_a.size(), present.c_str());
+    } else if (step == "new") {
+        // U01: a new instance as 0.6.0's.
+        AudioUnit unit = OpenUnit(t);
+        const std::string fresh_parameters = unit != nullptr ? Parameters(t, c, unit) : std::string();
+        const Bytes fresh_sound = Render(t, unit);
+        const std::string presets = unit != nullptr ? Presets(t, c, m, unit) : std::string();
+        CloseUnit(t, unit);
+        const auto fresh_same = SameParameters(get_text("new.params"), fresh_parameters);
+        Report(fresh_same.first >= 11 && fresh_same.first == fresh_same.second && fresh_sound == get("new.render") && Loud(fresh_sound),
+               "U01 AU: a new instance as 0.6.0's - the %d parameters 0.6.0 has (patch, LEVEL, the controls, Expression) %d the same, "
+               "the same bits of sound (%d)", fresh_same.first, fresh_same.second, fresh_sound == get("new.render"));
+        Report(!presets.empty() && presets == get_text("presets.txt"),
+               "S06 AU: the factory presets the host lists - numbers and names - as 0.6.0's (%zu)",
+               static_cast<std::size_t>(std::count(presets.begin(), presets.end(), '\n')));
+        // S06: 0.6.0's project reopened.
+        const Bytes state_a = get("a.plist");
+        unit = OpenUnit(t);
+        const bool given = unit != nullptr && GiveState(t, c, m, unit, state_a);
+        const std::string parameters = given ? Parameters(t, c, unit) : std::string();
+        const std::string present = given ? PresentPreset(t, c, m, unit) : std::string();
+        const Bytes resaved = given ? TakeState(t, c, m, unit) : Bytes();
+        const Bytes sound = given ? Render(t, unit) : Bytes();
+        CloseUnit(t, unit);
+        put("a-rc.plist", resaved);
+        const auto same = SameParameters(get_text("a.params"), parameters);
+        const bool same_state = !resaved.empty() && StateEntry(c, m, resaved, "data") == StateEntry(c, m, state_a, "data")
+                                && StateEntry(c, m, resaved, "atavachron-parameters") == StateEntry(c, m, state_a, "atavachron-parameters");
+        Report(given && same.first >= 11 && same.first == same.second && present == get_text("a.preset") && sound == get("a.render") && Loud(sound),
+               "S06 AU: 0.6.0's project (U1, Controls 1 and 4, Expression) given by ClassInfo - the %d parameters %d as in 0.6.0, the preset "
+               "shown \"%s\" as in 0.6.0 (%d), the bits 0.6.0 played (%d)", same.first, same.second, present.c_str(),
+               present == get_text("a.preset"), sound == get("a.render"));
+        Report(same_state, "S06 AU: saved again by the candidate, the project holds the same state - the plug-in's bytes and the "
+               "parameters a host keeps - as 0.6.0 saved");
+        // The same project bypassed.
+        unit = OpenUnit(t);
+        const bool given_b = unit != nullptr && GiveState(t, c, m, unit, get("b.plist"));
+        const std::uint32_t bypass = given_b ? Bypassed(t, unit) : 7;
+        const Bytes through = given_b ? Render(t, unit) : Bytes();
+        CloseUnit(t, unit);
+        Report(given_b && bypass == 1 && through == InputSound(),
+               "S06 AU: the same project bypassed - the host is told the bypass is on (%u), the input comes out to the bit", bypass);
+        // Saved by the candidate and reopened by it.
+        unit = OpenUnit(t);
+        const bool again = unit != nullptr && GiveState(t, c, m, unit, resaved);
+        const std::string parameters_again = again ? Parameters(t, c, unit) : std::string();
+        const Bytes sound_again = again ? Render(t, unit) : Bytes();
+        CloseUnit(t, unit);
+        Report(again && parameters_again == parameters && sound_again == sound,
+               "S06 AU: the candidate's own save reopened in the candidate - the same parameters and bits");
+        Report(bank_path != nullptr && !bank_before.empty() && ReadFile(bank_path) == bank_before,
+               "S06 AU: the user bank (%s) byte for byte as it was", bank_path != nullptr ? bank_path : "not set");
+    } else if (step == "old2") {
+        // R03: the candidate's project back in 0.6.0.
+        AudioUnit unit = OpenUnit(t);
+        const bool given = unit != nullptr && GiveState(t, c, m, unit, get("a-rc.plist"));
+        const std::string parameters = given ? Parameters(t, c, unit) : std::string();
+        const std::string present = given ? PresentPreset(t, c, m, unit) : std::string();
+        const Bytes sound = given ? Render(t, unit) : Bytes();
+        CloseUnit(t, unit);
+        Report(given && parameters == get_text("a.params") && present == get_text("a.preset") && sound == get("a.render") && Loud(sound),
+               "R03 AU rolled back: the candidate's save of 0.6.0's project reopened in 0.6.0 - its parameters, preset \"%s\" and bits as "
+               "0.6.0's own", present.c_str());
+        Report(bank_path != nullptr && !bank_before.empty() && ReadFile(bank_path) == bank_before,
+               "R03 AU: the user bank (%s) byte for byte as it was", bank_path != nullptr ? bank_path : "not set");
+    } else {
+        Report(false, "--step old1, new or old2");
+    }
+    std::printf("%d checks passed, %d failed\n", passed, failed);
+    return failed == 0 ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int count, char** arguments) {
+    if (count == 4 && std::string(arguments[1]) == "--step") {
+        return Step(arguments[2], arguments[3]);
+    }
     if (count < 3) {
         std::printf("au_check <Atavachron.vst3/Contents/MacOS/Atavachron> <folder for its pictures>\n");
         return 2;
@@ -362,6 +827,200 @@ int main(int count, char** arguments) {
     }
     Report(shown, "the AU's window as Logic asks for it - the view's bundle and class (CocoaUI), the class from the bundle, its view: drawn, %d x %d pixels, %zu colours",
            width, height, colours);
+
+    // ---- U01 AU: a new instance's window - Modern at 100 % in Dusk, as the VST3's new instance draws it - and opening it
+    // changes nothing a project keeps. U03 AU: in that instance the five layouts by the View menu, three sizes by the
+    // corner's menu and back to 100 % by a double click on it, the window closed and opened ten times; the host's window
+    // follows its view's size each time, as an AU host does. ----
+    {
+        Core c;
+        AudioUnit fresh = c.loaded ? OpenUnit(t) : nullptr;
+        const Bytes state_before = fresh != nullptr ? TakeState(t, c, m, fresh) : Bytes();
+        const std::string parameters_before = fresh != nullptr ? Parameters(t, c, fresh) : std::string();
+        mac::id factory = nullptr;
+        CocoaViewInfo fresh_cocoa{};
+        std::uint32_t fresh_size = sizeof(fresh_cocoa);
+        if (fresh != nullptr && t.AudioUnitGetProperty(fresh, 31, 0, 0, &fresh_cocoa, &fresh_size) == 0 && fresh_cocoa.bundle != nullptr) {
+            mac::id bundle = m.SendClass<mac::id, mac::id>("NSBundle", "bundleWithURL:", const_cast<void*>(fresh_cocoa.bundle));
+            mac::id kind = bundle != nullptr ? m.Send<mac::id, mac::id>(bundle, "classNamed:", const_cast<void*>(fresh_cocoa.name)) : nullptr;
+            factory = kind != nullptr ? m.Send<mac::id>(m.Send<mac::id>(kind, "alloc"), "init") : nullptr;
+        }
+        mac::id host_window = m.SendClass<mac::id>("NSWindow", "alloc");
+        host_window = m.Send<mac::id, mac::CGRect, unsigned long, unsigned long, mac::ObjBool>(
+            host_window, "initWithContentRect:styleMask:backing:defer:", mac::CGRect{{140, 140}, {1120, 700}}, 1 | 2, 2, 0);
+        m.Send<void, mac::id>(host_window, "makeKeyAndOrderFront:", nullptr);
+        mac::id host_content = m.Send<mac::id>(host_window, "contentView");
+        mac::id container = nullptr;
+        double clock = 9000.0;
+        const auto size_now = [&](int& width, int& height) {
+            const mac::CGRect frame = container != nullptr ? FrameOf(m, c, container) : mac::CGRect{};
+            width = static_cast<int>(std::lround(frame.size.width));
+            height = static_cast<int>(std::lround(frame.size.height));
+        };
+        const auto follow = [&]() {                  // the host's window as large as its view, the view at its corner
+            if (container == nullptr) return;
+            const mac::CGRect frame = FrameOf(m, c, container);
+            m.Send<void, mac::CGSize>(host_window, "setContentSize:", frame.size);
+            m.Send<void, mac::CGPoint>(container, "setFrameOrigin:", mac::CGPoint{0, 0});
+            c.Pump(0.2);
+        };
+        const auto open_view = [&]() {
+            void* pool = c.objc_autoreleasePoolPush();
+            container = factory != nullptr ? m.Send<mac::id, AudioUnit, mac::CGSize>(factory, "uiViewForAudioUnit:withSize:", fresh, mac::CGSize{0, 0})
+                                           : nullptr;
+            if (container != nullptr) m.Send<void, mac::id>(host_content, "addSubview:", container);
+            c.objc_autoreleasePoolPop(pool);
+            follow();
+            c.Pump(0.4);
+            return container != nullptr;
+        };
+        const auto close_view = [&]() {
+            void* pool = c.objc_autoreleasePoolPush();
+            if (container != nullptr) m.Send<void>(container, "removeFromSuperview");     // its last hold: the plug-in's view goes
+            c.objc_autoreleasePoolPop(pool);
+            container = nullptr;
+            c.Pump(0.1);
+        };
+        const auto press = [&](int x, int y, unsigned long down, long clicks) {
+            int width = 0, height = 0;
+            size_now(width, height);
+            Mouse(m, host_window, height, down, x, y, 1, clock);
+            Mouse(m, host_window, height, down + 1, x, y, 1, clock);
+            if (clicks == 2) {
+                Mouse(m, host_window, height, down, x, y, 2, clock);
+                Mouse(m, host_window, height, down + 1, x, y, 2, clock);
+            }
+            c.Pump(0.45);
+        };
+        const auto save = [&](const std::string& name, const Pixels& shot) {
+            if (shot.width > 0) png::WriteRgb(folder + "/" + name, shot.rgb.data(), shot.width, shot.height);
+        };
+
+        // U01: the AU's new instance and the VST3's, side by side.
+        const bool opened = c.loaded && open_view();
+        int width = 0, height = 0;
+        size_now(width, height);
+        const Pixels au_new = Snap(m, c, container);
+        save("au_new_instance.png", au_new);
+        const bool quiet = fresh != nullptr && StateEntry(c, m, TakeState(t, c, m, fresh), "data") == StateEntry(c, m, state_before, "data")
+                           && Parameters(t, c, fresh) == parameters_before;
+        Pixels vst3_new;
+        if (get_factory != nullptr && c.loaded) {
+            Steinberg_IPluginFactory* vst3_factory = get_factory();
+            Steinberg_PClassInfo info{};
+            vst3_factory->lpVtbl->getClassInfo(vst3_factory, 0, &info);
+            void* object = nullptr;
+            vst3_factory->lpVtbl->createInstance(vst3_factory, info.cid, Steinberg_Vst_IComponent_iid, &object);
+            auto* component = static_cast<Steinberg_Vst_IComponent*>(object);
+            if (component != nullptr && component->lpVtbl->initialize(component, nullptr) == Steinberg_kResultOk
+                && component->lpVtbl->queryInterface(component, Steinberg_Vst_IEditController_iid, &object) == Steinberg_kResultOk) {
+                auto* controller = static_cast<Steinberg_Vst_IEditController*>(object);
+                Steinberg_IPlugView* view = controller->lpVtbl->createView(controller, "editor");
+                mac::id vst3_window = m.SendClass<mac::id>("NSWindow", "alloc");
+                vst3_window = m.Send<mac::id, mac::CGRect, unsigned long, unsigned long, mac::ObjBool>(
+                    vst3_window, "initWithContentRect:styleMask:backing:defer:", mac::CGRect{{160, 160}, {1120, 700}}, 1 | 2, 2, 0);
+                m.Send<void, mac::id>(vst3_window, "makeKeyAndOrderFront:", nullptr);
+                mac::id vst3_content = m.Send<mac::id>(vst3_window, "contentView");
+                if (view != nullptr && view->lpVtbl->attached(view, vst3_content, "NSView") == Steinberg_kResultOk) {
+                    c.Pump(0.5);
+                    mac::id subviews = m.Send<mac::id>(vst3_content, "subviews");
+                    if (subviews != nullptr && m.Send<unsigned long>(subviews, "count") == 1) {
+                        vst3_new = Snap(m, c, m.Send<mac::id, unsigned long>(subviews, "objectAtIndex:", 0));
+                    }
+                    view->lpVtbl->removed(view);
+                }
+                if (view != nullptr) view->lpVtbl->release(view);
+                m.Send<void>(vst3_window, "close");
+                controller->lpVtbl->release(controller);
+            }
+            if (component != nullptr) {
+                component->lpVtbl->terminate(component);
+                component->lpVtbl->release(component);
+            }
+            vst3_factory->lpVtbl->release(vst3_factory);
+        }
+        save("vst3_new_instance.png", vst3_new);
+        const double apart = Apart(au_new, vst3_new);
+        Report(opened && width == 1120 && height == 700 && Drawn(au_new) && apart < 0.02 && quiet,
+               "U01 AU: a new instance's window - %d x %d, drawn as the VST3's new instance draws it (Modern at 100 %% in Dusk; %.2f %% of "
+               "the pixels other); opening it changes nothing the project keeps (%d)", width, height, apart * 100, quiet);
+
+        // U03: the layouts by the View menu - from Modern - and back to Modern.
+        struct Move {
+            int button_x, button_y, item_x, item_y, width, height;
+            const char* name;
+        };
+        const Move moves[] = {{1035, 30, 1035, 69, 1120, 700, "wide"},     {1035, 30, 1035, 117, 1120, 700, "matrix"},
+                              {1035, 30, 1035, 165, 1120, 700, "vintage"},  {1035, 43, 1035, 109, 628, 608, "compact"},
+                              {593, 25, 590, 55, 1120, 700, "wide-again"}, {1035, 30, 1035, 141, 1120, 700, "modern"}};
+        int moved = 0;
+        std::string wrong;
+        Pixels last = au_new;
+        for (const Move& move : moves) {
+            if (container == nullptr) break;
+            press(move.button_x, move.button_y, 1, 1);
+            press(move.item_x, move.item_y, 1, 1);
+            follow();
+            size_now(width, height);
+            const Pixels shot = Snap(m, c, container);
+            save(std::string("au_layout_") + move.name + ".png", shot);
+            const double changed = Apart(shot, last);
+            const bool good = width == move.width && height == move.height && Drawn(shot) && changed > 0.3;
+            moved += good ? 1 : 0;
+            if (!good) wrong += std::string(" [") + move.name + ": " + std::to_string(width) + " x " + std::to_string(height) + "]";
+            last = shot;
+        }
+        Report(moved == 6, "U03 AU: the View menu in the AU's window - Expert Wide, Matrix, Vintage, Expert Compact, Expert Wide, Modern - "
+               "each at its size, the host's window following, drawn and other than the layout before: %d/6%s", moved, wrong.c_str());
+
+        // Sizes by the corner's menu (a right click on it): 75 % from 100, 150 % from 75, 200 % from 150; a double click
+        // on the corner: 100 %.
+        struct Size {
+            int grip_x, grip_y, item_x, item_y, width, height;
+        };
+        const Size sizes[] = {{1112, 692, 1090, 565, 840, 525}, {834, 519, 817, 478, 1680, 1050}, {1668, 1038, 1635, 1027, 2240, 1400}};
+        int sized = 0;
+        std::string sizes_seen;
+        for (const Size& size : sizes) {
+            if (container == nullptr) break;
+            press(size.grip_x, size.grip_y, 3, 1);   // NSEventTypeRightMouseDown, Up
+            press(size.item_x, size.item_y, 1, 1);
+            follow();
+            size_now(width, height);
+            const Pixels shot = Snap(m, c, container);
+            save("au_size_" + std::to_string(size.width) + ".png", shot);
+            sized += width == size.width && height == size.height && Drawn(shot) ? 1 : 0;
+            sizes_seen += " " + std::to_string(width) + " x " + std::to_string(height);
+        }
+        press(2224, 1384, 1, 2);
+        follow();
+        size_now(width, height);
+        sized += width == 1120 && height == 700 && Drawn(Snap(m, c, container)) ? 1 : 0;
+        sizes_seen += ", " + std::to_string(width) + " x " + std::to_string(height);
+        Report(sized == 4, "U03 AU: the corner's menu to 75, 150 and 200 %% and its double click to 100 %% - the window that size, drawn: "
+               "%d/4 (%s)", sized, sizes_seen.c_str());
+
+        // 150 %, then the window closed and opened ten times.
+        press(1112, 692, 3, 1);
+        press(1090, 637, 1, 1);
+        follow();
+        int reopened = 0;
+        for (int time = 0; time < 10; ++time) {
+            close_view();
+            const bool again = open_view();
+            size_now(width, height);
+            reopened += again && width == 1680 && height == 1050 && Drawn(Snap(m, c, container)) ? 1 : 0;
+        }
+        close_view();
+        const bool kept = fresh != nullptr && StateEntry(c, m, TakeState(t, c, m, fresh), "data") == StateEntry(c, m, state_before, "data");
+        Report(reopened == 10 && kept, "U03 AU: the window closed and opened again 10 times in one instance - Modern at 150 %% each time "
+               "(1680 x 1050), drawn: %d/10; the project's state untouched (%d)", reopened, kept);
+        m.Send<void>(host_window, "close");
+        if (factory != nullptr) m.Send<void>(factory, "release");
+        if (fresh_cocoa.bundle != nullptr) m.CFRelease(fresh_cocoa.bundle);
+        if (fresh_cocoa.name != nullptr) m.CFRelease(fresh_cocoa.name);
+        CloseUnit(t, fresh);
+    }
 
     t.AudioUnitUninitialize(unit);
     t.AudioComponentInstanceDispose(unit);

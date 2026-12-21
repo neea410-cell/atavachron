@@ -72,6 +72,137 @@ jobs:
           path: vst3/build/mac/*.txt
           if-no-files-found: warn
 
+  # A release candidate's own Mac binaries - the bundles of a run's artifact, checked against the candidate's manifest -
+  # with this commit's checks: vst3_check (the shared window checks too), compat_check against 0.6.0 from its release,
+  # and au_check between versions, one AU installed at a time: 0.6.0, the candidate, 0.6.0 again.
+  mac-candidate:
+    if: github.ref == 'refs/heads/ci/0.6.1-bank-qa'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    env:
+      CANDIDATE: 0.7.0-RC3-36eee573
+      CANDIDATE_ARTIFACT: '17425305256'
+      CANDIDATE_VST3_SHA256: 485736df455604fe759d4be28b478a13f97df1dc558645d1f45f735e8ceef100
+      CANDIDATE_AU_SHA256: 9ee95cdd6f35837eb45177b1528ecd08454d24e519f50664bfb82d0dbf506b5f
+      OLD_ZIP: Atavachron-0.6.0-macos-alpha.zip
+      OLD_ZIP_SHA256: b0d9c0d20683823e3a0af3fcb0075353aa2c6039a3fdfa30249ece13db5a3f70
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: zig 0.17.1, kept between runs
+        uses: actions/cache@v4
+        with:
+          path: zig-cached
+          key: zig-0.17.1-${{ matrix.runner }}
+
+      - name: zig 0.17.1
+        run: |
+          if [ "$(uname -m)" = arm64 ]; then
+            arch=aarch64
+            sum=75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d
+          else
+            arch=x86_64
+            sum=9af07b20319fbd0c92ee46ad23e81d6a782b1aaea2cfb8dcbff35f1d2c7ddbb7
+          fi
+          if [ ! -x zig-cached/zig ]; then
+            curl -sSfL --retry 6 --retry-delay 10 --retry-all-errors "https://ziglang.org/download/0.17.1/zig-$arch-macos-0.17.1.tar.xz" -o zig.tar.xz
+            echo "$sum  zig.tar.xz" | shasum -a 256 -c -
+            tar -xJf zig.tar.xz
+            rm -rf zig-cached
+            mv "zig-$arch-macos-0.17.1" zig-cached
+          fi
+          echo "ZIG=$PWD/zig-cached/zig" >> "$GITHUB_ENV"
+
+      - name: the candidate's bundles and 0.6.0's, by their hashes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p rc/artifact rc/candidate rc/old rc/logs
+          gh api "repos/${{ github.repository }}/actions/artifacts/$CANDIDATE_ARTIFACT/zip" > rc/artifact.zip
+          unzip -q rc/artifact.zip -d rc/artifact
+          unzip -q rc/artifact/Atavachron-mac.zip -d rc/candidate
+          echo "$CANDIDATE_VST3_SHA256  rc/candidate/Atavachron.vst3/Contents/MacOS/Atavachron" | shasum -a 256 -c -
+          echo "$CANDIDATE_AU_SHA256  rc/candidate/Atavachron.component/Contents/MacOS/Atavachron" | shasum -a 256 -c -
+          gh release download v0.6.0 --repo "${{ github.repository }}" --pattern "$OLD_ZIP" --dir rc
+          echo "$OLD_ZIP_SHA256  rc/$OLD_ZIP" | shasum -a 256 -c -
+          unzip -q "rc/$OLD_ZIP" -d rc/old
+          {
+            echo "candidate $CANDIDATE: artifact $CANDIDATE_ARTIFACT"
+            shasum -a 256 rc/candidate/Atavachron.vst3/Contents/MacOS/Atavachron rc/candidate/Atavachron.component/Contents/MacOS/Atavachron
+            shasum -a 256 "rc/$OLD_ZIP" rc/old/Atavachron.vst3/Contents/MacOS/Atavachron rc/old/Atavachron.component/Contents/MacOS/Atavachron
+            plutil -extract CFBundleShortVersionString raw rc/candidate/Atavachron.vst3/Contents/Info.plist
+            plutil -extract CFBundleShortVersionString raw rc/old/Atavachron.vst3/Contents/Info.plist
+            uname -a
+            sw_vers
+          } | tee rc/logs/inputs.txt
+
+      - name: checks on the candidate
+        run: |
+          set -uo pipefail
+          out=$PWD/rc/out
+          logs=$PWD/rc/logs
+          mkdir -p "$out/exchange" "$out/au-pictures"
+          if [ "$(uname -m)" = arm64 ]; then target=aarch64-macos.11.0; else target=x86_64-macos.10.13; fi
+          export ZIG_GLOBAL_CACHE_DIR=$PWD/zig-cache-rc ZIG_LOCAL_CACHE_DIR=$PWD/zig-cache-rc
+          flags=(-std=c++17 -O2 -ffp-contract=off -Wall -Wextra -mcpu=baseline -target "$target")
+          for tool in vst3_check compat_check au_check; do
+            "$ZIG" c++ "${flags[@]}" "vst3/$tool.cpp" -o "$out/$tool" > "$logs/build-$tool.txt" 2>&1 || { cat "$logs/build-$tool.txt"; exit 1; }
+            codesign --force --sign - --timestamp=none "$out/$tool"
+          done
+          candidate=$PWD/rc/candidate
+          old=$PWD/rc/old
+          code=0
+          run() {
+            local name=$1
+            shift
+            "$@" > "$logs/$name.txt" 2>&1
+            local result=$?
+            echo "$name: exit $result - $(tail -n 1 "$logs/$name.txt")"
+            grep '^FAIL' "$logs/$name.txt" || true
+            [ $result = 0 ] || code=1
+          }
+          run vst3-check "$out/vst3_check" "$candidate/Atavachron.vst3/Contents/MacOS/Atavachron" "$out/check"
+          run compat "$out/compat_check" "$candidate/Atavachron.vst3/Contents/MacOS/Atavachron" "$old/Atavachron.vst3/Contents/MacOS/Atavachron" "$out/compat"
+          # The AU: one version installed at a time, the system told each time; the bank of the checks, never the user's.
+          "$out/compat_check" --write-bank "$out/au-bank.bank"
+          export MULTITAP_USER_BANK=$out/au-bank.bank
+          components=$HOME/Library/Audio/Plug-Ins/Components
+          mkdir -p "$components"
+          install_au() {
+            rm -rf "$components/Atavachron.component"
+            cp -R "$1" "$components/"
+            killall -9 AudioComponentRegistrar > /dev/null 2>&1 || true
+            sleep 3
+            shasum -a 256 "$components/Atavachron.component/Contents/MacOS/Atavachron" | tee -a "$logs/au-installed.txt"
+          }
+          install_au "$old/Atavachron.component"
+          run au-old1 "$out/au_check" --step old1 "$out/exchange"
+          install_au "$candidate/Atavachron.component"
+          run au-new "$out/au_check" --step new "$out/exchange"
+          run au-check "$out/au_check" "$candidate/Atavachron.vst3/Contents/MacOS/Atavachron" "$out/au-pictures"
+          install_au "$old/Atavachron.component"
+          run au-old2 "$out/au_check" --step old2 "$out/exchange"
+          rm -rf "$components/Atavachron.component"
+          exit "$code"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: candidate-${{ matrix.runner }}
+          path: |
+            rc/logs/*.txt
+            rc/out/check/*.png
+            rc/out/au-pictures/*.png
+          if-no-files-found: warn
+
   linux-bank-qa:
     if: github.ref == 'refs/heads/ci/0.6.1-bank-qa'
     runs-on: ubuntu-24.04
@@ -112,7 +243,7 @@ jobs:
           ) 2>&1 | tee ci-logs/linux-build.txt
           code=0
           python3 vst3/bank_check_processes.py "$out/bank_check" "$out" 2>&1 | tee ci-logs/linux-bank.txt || code=1
-          xvfb-run -a -s '-screen 0 1920x1200x24' "$out/vst3_check" "$module" "$out/check" 2>&1 | tee ci-logs/linux-vst3.txt || code=1
+          xvfb-run -a -s '-screen 0 2560x1600x24' "$out/vst3_check" "$module" "$out/check" 2>&1 | tee ci-logs/linux-vst3.txt || code=1
           exit "$code"
 
       - uses: actions/upload-artifact@v4
