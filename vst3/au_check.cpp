@@ -533,7 +533,8 @@ int Step(const std::string& step, const std::string& folder) {
         Report(!fresh_parameters.empty() && Loud(fresh_sound) && !presets.empty(),
                "0.6.0's AU, a new instance recorded: its parameters, 3.2 s of its sound, its %zu factory presets",
                static_cast<std::size_t>(std::count(presets.begin(), presets.end(), '\n')));
-        Report(made && !state_a.empty() && !state_b.empty() && given && Loud(sound) && present.rfind("90 ", 0) == 0,
+        // A state given back names the preset by the state's own name (the wrapper's number for it: -1).
+        Report(made && !state_a.empty() && !state_b.empty() && given && Loud(sound) && present.find("U1 Bank U1") != std::string::npos,
                "0.6.0's AU, a project recorded: U1 chosen, Control 1 at 0.25, Control 4 at 0.75, Expression at 0.6 (ClassInfo %zu bytes), the same "
                "bypassed; reopened in 0.6.0 it shows \"%s\" and plays", state_a.size(), present.c_str());
     } else if (step == "new") {

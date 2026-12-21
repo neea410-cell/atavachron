@@ -146,7 +146,7 @@ jobs:
 
       - name: checks on the candidate
         run: |
-          set -uo pipefail
+          set +e -uo pipefail                         # every check runs; the step fails at its end if one did
           out=$PWD/rc/out
           logs=$PWD/rc/logs
           mkdir -p "$out/exchange" "$out/au-pictures"
