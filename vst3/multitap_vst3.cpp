@@ -1662,22 +1662,97 @@ bool FactoryLoopAsKept(int place, const ud::Patch& raw, const Tempo& tempo, doub
     return raw.band[band].time_ms == kept && std::fabs(NoteMs(tempo.time[band], bpm) - kept) < 0.01 && SameTempo(tempo, FactoryTempo(place));
 }
 
+/// Whether a loop on a note too long for its group's memory plays the note halved - and halved again, as often as it
+/// takes - so that the pattern stays in time, its repeats twice as often (3.5, the author's decision 5.4), rather than
+/// being cut at the end of the memory. The factory's own notes (3.1); for notes a user or a project keeps the author
+/// decides (they were cut as in 0.6 and 0.7 so far: G08 plays them to the bit).
+bool HalvesToFit(int place, const Tempo& tempo, int band) {
+    if (place < 0 || IsUser(place)) {
+        return false;
+    }
+    const Tempo factory = FactoryTempo(place);
+    return factory.time[band] != 0 && tempo.time[band] == factory.time[band];
+}
+
+/// How many times the note of a loop is halved at `bpm` to fit the memory of its group: 0 when it fits as it is.
+int HalvingsOf(const ud::Patch& patch, const Tempo& tempo, double bpm, int place, int band) {
+    if (tempo.time[band] == 0 || ud::GroupHead(patch, band) != band || !HalvesToFit(place, tempo, band)) {
+        return 0;
+    }
+    const double longest = LongestTimeMs(patch, band);
+    double ms = NoteMs(tempo.time[band], bpm);
+    int halvings = 0;
+    while (ms > longest && halvings < 16) {
+        ms *= 0.5;
+        ++halvings;
+    }
+    return halvings;
+}
+
 ud::Patch Resolve(const ud::Patch& raw, const Tempo& tempo, double bpm, int place) {
     ud::Patch patch = raw;
+    int halvings[ud::kBands] = {};
     for (int band = 0; band < ud::kBands; ++band) {
         if (tempo.time[band] != 0 && ud::GroupHead(patch, band) == band) {
+            halvings[band] = HalvingsOf(raw, tempo, bpm, place, band);
+            const double ms = halvings[band] == 0 ? NoteMs(tempo.time[band], bpm) : std::ldexp(NoteMs(tempo.time[band], bpm), -halvings[band]);
             patch.band[band].time_ms = FactoryLoopAsKept(place, raw, tempo, bpm, band)
                 ? raw.band[band].time_ms
-                : WithinF(static_cast<float>(NoteMs(tempo.time[band], bpm)), ud::scale::kMinTimeMs, LongestTimeMs(patch, band));
+                : WithinF(static_cast<float>(ms), ud::scale::kMinTimeMs, LongestTimeMs(patch, band));
         }
     }
     for (int band = 0; band < ud::kBands; ++band) {
         if (tempo.tap[band] != 0) {
-            const float loop = patch.band[ud::GroupHead(patch, band)].time_ms;
-            patch.band[band].tap = loop > 0.0f ? WithinF(static_cast<float>(100.0 * NoteMs(tempo.tap[band], bpm) / loop), 0.0f, 100.0f) : 100.0f;
+            const int head = ud::GroupHead(patch, band);
+            const float loop = patch.band[head].time_ms;
+            // A TAP on a note keeps its place in a loop halved to fit: it is halved with it.
+            const double tap = halvings[head] == 0 ? NoteMs(tempo.tap[band], bpm) : std::ldexp(NoteMs(tempo.tap[band], bpm), -halvings[head]);
+            patch.band[band].tap = loop > 0.0f ? WithinF(static_cast<float>(100.0 * tap / loop), 0.0f, 100.0f) : 100.0f;
         }
     }
     return patch;
+}
+
+/// The notes In time may choose (3.2): straight, dotted and triplet from 1 to 1/64, 2, 3 and 4 - the first 24 of the
+/// list -, and the multiples of the grid's step up to a whole note. No other 64ths: those are set by hand.
+bool MusicalNote(int note, double step_wholes) {
+    if (note >= 1 && note <= 24) {
+        return true;
+    }
+    const double wholes = NoteWholes(note);
+    const double steps = wholes / step_wholes;
+    return wholes <= 1.0 && std::fabs(steps - std::floor(steps + 0.5)) < 1e-9;
+}
+
+/// The musical note nearest `ms` at `bpm` - by their ratio - among those no longer than `longest`; 0: none.
+int NearestMusicalNote(double ms, double bpm, double step_wholes, double longest) {
+    int best = 0;
+    double distance = 0.0;
+    for (int note = 1; note <= kNoteCount; ++note) {
+        const double length = NoteMs(note, bpm);
+        if (!MusicalNote(note, step_wholes) || length > longest) {
+            continue;
+        }
+        const double apart = std::fabs(std::log(length / ms));
+        if (best == 0 || apart < distance - 1e-12) {
+            best = note;
+            distance = apart;
+        }
+    }
+    return best;
+}
+
+/// The note of a 1/32: shorter loops are choruses, doublings and slaps, not rhythm (3.2).
+constexpr int kThirtySecond = 16;
+static_assert(kNotes[kThirtySecond - 1].numerator == 1 && kNotes[kThirtySecond - 1].denominator == 32, "1/32");
+
+/// Whether any band of the group `head` heads sounds.
+bool GroupSounds(const ud::Patch& patch, int head) {
+    const int last = ud::GroupEnd(patch, head);
+    for (int band = head; band <= last && band < ud::kBands; ++band) {
+        if (patch.band[band].on) return true;
+    }
+    return false;
 }
 
 // Apply offsets once to an unmodified sound. Midpoint is an exact bypass. The effect
@@ -3481,13 +3556,170 @@ class Plugin {
         Post(place, false);
     }
 
-    /// Sync to host, switched in the window: the plug-in's, not a patch's.
+    /// Sync to host, switched in the window: the plug-in's, not a patch's. Switched on here - only here, never by the
+    /// host, a project or a preset loaded (3.4) - the shown patch's loops in milliseconds go onto notes in the same step
+    /// of Undo (In time): a user's patch, or a factory patch with notes of its own; the factory's others (Allan
+    /// Holdsworth's, the choruses ...) stay as they are.
     void SyncInWindow(bool on) {
         BeginStep(L"Host sync");
         if (Locks() & MixHold::Sync) compare_.hold.sync = on;
         else sync_base_ = on;
         RefreshSync();
+        const int place = shown_place();
+        if (on && (IsUser(place) || AnyNote(FactoryTempo(place)))) {
+            ud::Patch patch = bank_view_[place];
+            Tempo tempo = tempo_view_[place];
+            TimeChange change;
+            InTime(place, patch, tempo, change);
+            if (!SamePatch(patch, bank_view_[place]) || !SameTempo(tempo, tempo_view_[place])) {
+                bank_view_[place] = patch;
+                tempo_view_[place] = tempo;
+                Post(place, false);
+            }
+        }
         Dirty();
+    }
+
+    /// What In time and Snap to grid did, for the window to say: the loops and TAPs that moved, and the largest move in
+    /// milliseconds at the patch's tempo.
+    struct TimeChange {
+        int lines = 0;
+        float largest_ms = 0.0f;
+        const wchar_t* refused = nullptr;           // Snap to grid cannot: why - nothing has changed
+    };
+
+    /// The step of Snap to grid (3.3): 1/4, 1/8, 1/16, 1/32 or 1/64 of a whole note, straight or triplet - a setting of
+    /// the plug-in's, not of a patch; 1/16 at first.
+    void GridInWindow(int denominator, bool triplet) {
+        grid_denominator_ = denominator == 4 || denominator == 8 || denominator == 32 || denominator == 64 ? denominator : 16;
+        grid_triplet_ = triplet;
+    }
+    int grid_denominator() const { return grid_denominator_; }
+    bool grid_triplet() const { return grid_triplet_; }
+    double GridWholes() const { return (grid_triplet_ ? 2.0 / 3.0 : 1.0) / grid_denominator_; }
+
+    /// In time on a patch (3.2): its loops that are numbers - the TIME of the head of each sounding group - become the
+    /// nearest musical notes at the patch's own tempo (not the host's: its milliseconds were made for it); loops
+    /// shorter than 1/32 stay, and so do loops on notes already. A factory patch with notes of its own (3.1) gets
+    /// those back for its loops that are numbers - and, kept with no notes at all (as 0.6 and 0.7 keep an edit of it),
+    /// the tempo it was made at too: at that tempo it sounds as it did. A tempo the user gave it beside notes stays.
+    /// The TAPs keep their percentages; those on notes follow their loop.
+    void InTime(int place, ud::Patch& patch, Tempo& tempo, TimeChange& change) const {
+        const ud::Patch before = Resolve(patch, tempo, tempo.bpm, place);
+        const Tempo factory = FactoryTempo(place);
+        if (AnyNote(factory)) {
+            const bool numbers_only = !AnyNote(tempo);
+            for (int band = 0; band < ud::kBands; ++band) {
+                if (factory.time[band] != 0 && tempo.time[band] == 0 && ud::GroupHead(patch, band) == band) {
+                    tempo.time[band] = factory.time[band];
+                    patch.band[band].time_ms = FactoryPatch(place).band[band].time_ms;
+                }
+            }
+            if (numbers_only) {
+                tempo.bpm = factory.bpm;
+            }
+        }
+        const double bpm = tempo.bpm;
+        bool chosen[ud::kBands] = {};
+        for (int band = 0; band < ud::kBands; ++band) {
+            if (ud::GroupHead(patch, band) != band || tempo.time[band] != 0 || !GroupSounds(patch, band)) {
+                continue;
+            }
+            const double ms = patch.band[band].time_ms;
+            if (ms < NoteMs(kThirtySecond, bpm)) {
+                continue;                           // a chorus, a doubling, a slap
+            }
+            tempo.time[band] = static_cast<std::uint8_t>(NearestMusicalNote(ms, bpm, GridWholes(), LongestTimeMs(patch, band)));
+            chosen[band] = tempo.time[band] != 0;
+        }
+        const ud::Patch after = Resolve(patch, tempo, bpm, place);
+        for (int band = 0; band < ud::kBands; ++band) {
+            if (tempo.time[band] != 0 && ud::GroupHead(patch, band) == band) {
+                if (chosen[band]) {
+                    patch.band[band].time_ms = after.band[band].time_ms;  // the note chosen, its value kept as a number too
+                }                                                         // (the factory's notes keep the factory's numbers)
+                const float moved = std::fabs(after.band[band].time_ms - before.band[band].time_ms);
+                if (moved > 0.0005f) {
+                    ++change.lines;
+                    change.largest_ms = moved > change.largest_ms ? moved : change.largest_ms;
+                }
+            }
+            if (tempo.tap[band] != 0) {
+                patch.band[band].tap = after.band[band].tap;
+            }
+        }
+    }
+
+    /// In time in the window: one step of Undo. Nothing to do: no step.
+    TimeChange InTimeInWindow() {
+        const int place = shown_place();
+        ud::Patch patch = bank_view_[place];
+        Tempo tempo = tempo_view_[place];
+        TimeChange change;
+        InTime(place, patch, tempo, change);
+        if (SamePatch(patch, bank_view_[place]) && SameTempo(tempo, tempo_view_[place])) {
+            return change;
+        }
+        BeginStep(L"In time");
+        bank_view_[place] = patch;
+        tempo_view_[place] = tempo;
+        Post(place, false);
+        return change;
+    }
+
+    /// Snap to grid (3.3): each TAP of a sounding group becomes the nearest k/n of its loop, n the grid's steps in the
+    /// loop's note - as a percentage, so that it keeps to the loop at any tempo; TAPs at 0 and 100 % stay. Loops not on
+    /// notes yet go onto them first (In time), in the same step. A loop that is no whole number of steps (a dotted
+    /// quarter on a grid of 1/16 triplets): nothing changes, and the change says why.
+    TimeChange SnapInWindow() {
+        const int place = shown_place();
+        ud::Patch patch = bank_view_[place];
+        Tempo tempo = tempo_view_[place];
+        TimeChange change;
+        InTime(place, patch, tempo, change);
+        const double bpm = tempo.bpm;
+        const ud::Patch now = Resolve(patch, tempo, bpm, place);
+        const double step = GridWholes();
+        const auto steps_of = [&](int head) { return NoteWholes(tempo.time[head]) / step; };
+        const auto snapped_group = [&](int head) {
+            return ud::GroupHead(patch, head) == head && tempo.time[head] != 0 && GroupSounds(patch, head);
+        };
+        for (int head = 0; head < ud::kBands; ++head) {
+            if (snapped_group(head) && std::fabs(steps_of(head) - std::floor(steps_of(head) + 0.5)) > 1e-9) {
+                TimeChange refused;
+                refused.refused = L"A loop is no whole number of grid steps: choose another grid.";
+                return refused;
+            }
+        }
+        for (int head = 0; head < ud::kBands; ++head) {
+            if (!snapped_group(head)) {
+                continue;
+            }
+            const double n = std::floor(steps_of(head) + 0.5);
+            const float loop = now.band[head].time_ms;
+            for (int band = head; band <= ud::GroupEnd(patch, head) && band < ud::kBands; ++band) {
+                const float tap = now.band[band].tap;
+                if (!patch.band[band].on || tap <= 0.0f || tap >= 100.0f) {
+                    continue;
+                }
+                const float snapped = static_cast<float>(100.0 * std::floor(static_cast<double>(tap) / 100.0 * n + 0.5) / n);
+                if (snapped != tap) {
+                    const float moved = std::fabs(snapped - tap) * loop / 100.0f;
+                    ++change.lines;
+                    change.largest_ms = moved > change.largest_ms ? moved : change.largest_ms;
+                }
+                patch.band[band].tap = snapped;
+                tempo.tap[band] = 0;
+            }
+        }
+        if (SamePatch(patch, bank_view_[place]) && SameTempo(tempo, tempo_view_[place])) {
+            return change;
+        }
+        BeginStep(L"Snap to grid");
+        bank_view_[place] = patch;
+        tempo_view_[place] = tempo;
+        Post(place, false);
+        return change;
     }
 
     /// The user's bank holds a patch at this place.
@@ -6155,6 +6387,8 @@ class Plugin {
     Steinberg_Vst_IComponentHandler* handler_ = nullptr;
     ud::Patch bank_view_[kPlaces];                  // every place's patch as the window has edited it ...
     bool edited_[kPlaces] = {};                     // ... and whether it is the factory's no longer
+    int grid_denominator_ = 16;                     // Snap to grid's step: 1/16 ...
+    bool grid_triplet_ = false;                     // ... straight
     int scene_[kPlaces] = {};
     ud::ControlSetting assignment_[kControls];      // what the controls are assigned to
     unsigned expression_macros_ = 0;                // the macros the user has given Expression, a bit each
