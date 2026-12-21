@@ -11,6 +11,10 @@
 // macOS only; nothing of Apple's SDK: AudioToolbox and AppKit are opened at run time, as the plug-in opens them.
 
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -477,6 +481,30 @@ void Mouse(mac::Api& m, mac::id window, double content_height, unsigned long typ
     m.Send<void, mac::id>(window, "sendEvent:", event);
 }
 
+/// A key into `window`, down and up, as AppKit sends a user's: `characters` and the key's code.
+void Key(mac::Api& m, mac::id window, const char* characters, unsigned short code, double& clock) {
+    const mac::String typed(characters);
+    clock += 0.05;
+    const long number = m.Send<long>(window, "windowNumber");
+    for (unsigned long type : {10ul, 11ul}) {       // NSEventTypeKeyDown, NSEventTypeKeyUp
+        mac::id event = m.SendClass<mac::id, unsigned long, mac::CGPoint, unsigned long, double, long, mac::id, mac::id, mac::id,
+                                    mac::ObjBool, unsigned short>(
+            "NSEvent", "keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:",
+            type, mac::CGPoint{0, 0}, 0ul, clock, number, nullptr, const_cast<void*>(typed.get()), const_cast<void*>(typed.get()), 0, code);
+        m.Send<void, mac::id>(window, "sendEvent:", event);
+    }
+}
+int VisibleWindows(mac::Api& m) {
+    mac::id application = m.SendClass<mac::id>("NSApplication", "sharedApplication");
+    mac::id windows = m.Send<mac::id>(application, "windows");
+    const unsigned long count = windows != nullptr ? m.Send<unsigned long>(windows, "count") : 0;
+    int visible = 0;
+    for (unsigned long at = 0; at < count; ++at) {
+        visible += m.Send<mac::ObjBool>(m.Send<mac::id, unsigned long>(windows, "objectAtIndex:", at), "isVisible") ? 1 : 0;
+    }
+    return visible;
+}
+
 /// S06, U01 and R03 between 0.6.0 and the candidate, each step with the AU that is installed. The user bank
 /// (MULTITAP_USER_BANK) holds U1 = 511 named "Bank U1"; no step may write it.
 int Step(const std::string& step, const std::string& folder) {
@@ -852,6 +880,7 @@ int main(int count, char** arguments) {
         m.Send<void, mac::id>(host_window, "makeKeyAndOrderFront:", nullptr);
         mac::id host_content = m.Send<mac::id>(host_window, "contentView");
         mac::id container = nullptr;
+        AudioUnit shown_unit = fresh;                 // the unit whose view is asked for
         double clock = 9000.0;
         const auto size_now = [&](int& width, int& height) {
             const mac::CGRect frame = container != nullptr ? FrameOf(m, c, container) : mac::CGRect{};
@@ -867,7 +896,8 @@ int main(int count, char** arguments) {
         };
         const auto open_view = [&]() {
             void* pool = c.objc_autoreleasePoolPush();
-            container = factory != nullptr ? m.Send<mac::id, AudioUnit, mac::CGSize>(factory, "uiViewForAudioUnit:withSize:", fresh, mac::CGSize{0, 0})
+            container = factory != nullptr ? m.Send<mac::id, AudioUnit, mac::CGSize>(factory, "uiViewForAudioUnit:withSize:", shown_unit,
+                                                                                     mac::CGSize{0, 0})
                                            : nullptr;
             if (container != nullptr) m.Send<void, mac::id>(host_content, "addSubview:", container);
             c.objc_autoreleasePoolPop(pool);
@@ -1016,6 +1046,123 @@ int main(int count, char** arguments) {
         const bool kept = fresh != nullptr && StateEntry(c, m, TakeState(t, c, m, fresh), "data") == StateEntry(c, m, state_before, "data");
         Report(reopened == 10 && kept, "U03 AU: the window closed and opened again 10 times in one instance - Modern at 150 %% each time "
                "(1680 x 1050), drawn: %d/10; the project's state untouched (%d)", reopened, kept);
+        // U04 AU: in the AU's window (Expert Wide) a new instance's patch, edited, saved to U2 by the list while the bank is busy (its lock
+        // held), damaged (not a bank) or unreadable (a folder where the file should be): refused, the file as it was, a
+        // notice in the window and no window of its own; the cause taken away, the same save goes through. Escape while
+        // the name is typed saves nothing. A unit of its own for each, made with the bank as 0.6.0 writes it.
+        {
+            // The bank of the checks when one is given (MULTITAP_USER_BANK), else an empty one as 0.6.0 writes it.
+            const char* source_variable = std::getenv("MULTITAP_USER_BANK");
+            const std::string source = source_variable != nullptr ? source_variable : "";     // a copy: setenv below replaces it
+            Bytes good = !source.empty() ? ReadFile(source) : Bytes();
+            if (good.size() != 45016) {
+                good.assign(45016, 0);
+                const std::uint32_t header[4] = {0x42554455u /* "UDUB" */, 2, 90, 500};
+                std::memcpy(good.data(), header, sizeof(header));
+            }
+            const std::string bank = folder + "/u04-au.bank";
+            const char* causes[3] = {"busy", "damaged", "unreadable"};
+            const auto slot_used = [&](int slot, const char* name) {
+                const Bytes bytes = ReadFile(bank);
+                const std::size_t at = 16 + static_cast<std::size_t>(slot) * 500;
+                if (bytes.size() != 45016 || bytes[at] != 1) return false;
+                for (std::size_t sign = 0; sign <= std::strlen(name); ++sign) {
+                    if (bytes[at + 4 + 2 * sign] != static_cast<std::uint8_t>(name[sign]) || bytes[at + 5 + 2 * sign] != 0) return false;
+                }
+                return true;
+            };
+            const auto save_by_list = [&](bool cancel) {
+                Key(m, host_window, "\x1b", 53, clock);
+                c.Pump(0.05);
+                press(346, 31, 1, 1);                // the name: the list drops down
+                press(277, 67, 1, 1);                // its Save
+                press(335, 162 + 27 + 13, 1, 1);     // the second row: U2
+                for (const char* digit : {"4", "0", "4"}) {
+                    Key(m, host_window, digit, digit[0] == '4' ? 21 : 29, clock);
+                }
+                Key(m, host_window, cancel ? "\x1b" : "\r", cancel ? 53 : 36, clock);
+                c.Pump(0.25);
+            };
+            int refused = 0, again = 0, cancelled = 0;
+            bool no_dialog = true;
+            std::string wrong;
+            for (int cause = 0; cause < 3 && !good.empty(); ++cause) {
+                rmdir(bank.c_str());
+                std::remove(bank.c_str());
+                std::remove((bank + ".lock").c_str());
+                std::remove((bank + ".bak").c_str());
+                WriteFile(bank, good.data(), good.size());
+                setenv("MULTITAP_USER_BANK", bank.c_str(), 1);
+                shown_unit = OpenUnit(t);
+                if (shown_unit == nullptr || !open_view()) {
+                    wrong += std::string(" [") + causes[cause] + ": the unit or its view]";
+                    CloseUnit(t, shown_unit);
+                    continue;
+                }
+                const int windows_open = VisibleWindows(m);
+                press(1035, 30, 1, 1);               // View > Expert Wide
+                press(1035, 69, 1, 1);
+                follow();
+                press(223 + 120 * 4, 326, 1, 1);     // tap 5's TIME, typed: 310 ms
+                for (const char* digit : {"3", "1", "0"}) {
+                    Key(m, host_window, digit, digit[0] == '3' ? 20 : digit[0] == '1' ? 18 : 29, clock);
+                }
+                Key(m, host_window, "\r", 36, clock);
+                c.Pump(0.2);
+                save_by_list(true);
+                cancelled += ReadFile(bank) == good ? 1 : 0;
+                int lock = -1;
+                bool caused = true;
+                if (cause == 0) {
+                    lock = open((bank + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+                    caused = lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) == 0;
+                }
+                if (cause == 1) caused = WriteFile(bank, "Bad", 3);
+                if (cause == 2) {
+                    std::remove(bank.c_str());
+                    caused = mkdir(bank.c_str(), 0755) == 0;
+                }
+                const Pixels before = Snap(m, c, container);
+                save_by_list(false);
+                const Pixels failed = Snap(m, c, container);
+                save(std::string("au_u04_") + causes[cause] + ".png", failed);
+                const std::string present_failed = PresentPreset(t, c, m, shown_unit);
+                const bool untouched = cause == 0 ? ReadFile(bank) == good : cause == 1 ? ReadFile(bank) == Bytes{'B', 'a', 'd'} : ReadFile(bank).empty();
+                const bool refused_here = caused && untouched && Apart(before, failed) > 0.0005 && present_failed.find("U2") == std::string::npos;
+                refused += refused_here ? 1 : 0;
+                no_dialog = no_dialog && VisibleWindows(m) == windows_open;
+                if (lock >= 0) close(lock);
+                if (cause == 1) WriteFile(bank, good.data(), good.size());
+                if (cause == 2) {
+                    rmdir(bank.c_str());
+                    WriteFile(bank, good.data(), good.size());
+                }
+                save_by_list(false);
+                const Pixels saved = Snap(m, c, container);
+                save(std::string("au_u04_") + causes[cause] + "-again.png", saved);
+                const std::string present_saved = PresentPreset(t, c, m, shown_unit);
+                const bool through = slot_used(1, "404") && present_saved.find("U2 404") != std::string::npos && Apart(failed, saved) > 0.0005;
+                again += through ? 1 : 0;
+                no_dialog = no_dialog && VisibleWindows(m) == windows_open;
+                if (!refused_here || !through) {
+                    wrong += std::string(" [") + causes[cause] + ": caused " + std::to_string(caused) + ", file as it was " + std::to_string(untouched)
+                             + ", shown \"" + present_failed + "\"; again \"" + present_saved + "\"]";
+                }
+                close_view();
+                CloseUnit(t, shown_unit);
+                shown_unit = nullptr;
+            }
+            rmdir(bank.c_str());
+            if (!source.empty()) {
+                setenv("MULTITAP_USER_BANK", source.c_str(), 1);
+            } else {
+                unsetenv("MULTITAP_USER_BANK");
+            }
+            Report(refused == 3 && again == 3 && cancelled == 3 && no_dialog,
+                   "U04 AU: in the AU's window (Expert Wide) the save of the edited patch to U2 with the bank busy, damaged and unreadable "
+                   "refused with a notice, the file as it was: %d/3; the cause taken away, the same save goes through: %d/3; Escape while "
+                   "naming saves nothing %d/3; no window of its own %d%s", refused, again, cancelled, no_dialog, wrong.c_str());
+        }
         m.Send<void>(host_window, "close");
         if (factory != nullptr) m.Send<void>(factory, "release");
         if (fresh_cocoa.bundle != nullptr) m.CFRelease(fresh_cocoa.bundle);
