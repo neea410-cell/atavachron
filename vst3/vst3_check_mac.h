@@ -331,3 +331,142 @@ void CheckMacWindow(Module& module, HostContext& host, const Paths& paths) {
     plugin.Stop();
     plugin.Free();
 }
+
+/// The window of the checks all systems share (vst3_check_window.h), on macOS: a host's NSWindow, the view a subview of
+/// its content view; clicks are NSEvents sent to the window as AppKit sends a user's.
+struct MacDriver : WindowDriver {
+    MacHost x;
+    mac::id application = nullptr, window = nullptr, content = nullptr;
+    std::unique_ptr<MacFrame> frame;
+    long window_number = 0;
+    double clock = 5000.0;
+
+    MacDriver() {
+        if (!x.loaded) {
+            return;
+        }
+        mac::Api& m = x.m;
+        application = m.SendClass<mac::id>("NSApplication", "sharedApplication");
+        m.Send<mac::ObjBool, long>(application, "setActivationPolicy:", 0);
+        m.Send<void>(application, "finishLaunching");
+        window = m.SendClass<mac::id>("NSWindow", "alloc");
+        window = m.Send<mac::id, mac::CGRect, unsigned long, unsigned long, mac::ObjBool>(
+            window, "initWithContentRect:styleMask:backing:defer:", mac::CGRect{{120, 120}, {1120, 700}}, 1 | 2, 2, 0);
+        m.Send<void, mac::id>(window, "makeKeyAndOrderFront:", nullptr);
+        m.Send<void, mac::ObjBool>(application, "activateIgnoringOtherApps:", 1);
+        content = m.Send<mac::id>(window, "contentView");
+        frame.reset(new MacFrame(x, window));
+        window_number = m.Send<long>(window, "windowNumber");
+    }
+    ~MacDriver() override {
+        if (window != nullptr) {
+            x.m.Send<void>(window, "close");
+            x.Pump(0.1);
+        }
+    }
+    const char* System() const override { return "macOS"; }
+    bool Ready() const override { return x.loaded && window != nullptr && content != nullptr; }
+
+    mac::id Child() {
+        mac::id subviews = x.m.Send<mac::id>(content, "subviews");
+        return subviews != nullptr && x.m.Send<unsigned long>(subviews, "count") == 1
+            ? x.m.Send<mac::id, unsigned long>(subviews, "objectAtIndex:", 0) : nullptr;
+    }
+    static bool SizeOf(MacHost& host, mac::id of, int& width, int& height) {
+        const mac::CGRect now = of != nullptr ? host.FrameOf(of) : mac::CGRect{};
+        width = static_cast<int>(std::lround(now.size.width));
+        height = static_cast<int>(std::lround(now.size.height));
+        return of != nullptr;
+    }
+    bool Open(Steinberg_IPlugView* view) override {
+        view->lpVtbl->setFrame(view, frame->AsFrame());
+        Steinberg_ViewRect size = {};
+        view->lpVtbl->getSize(view, &size);
+        x.m.Send<void, mac::CGSize>(window, "setContentSize:",
+                                    mac::CGSize{double(size.right - size.left), double(size.bottom - size.top)});
+        const bool attached = view->lpVtbl->attached(view, content, "NSView") == Steinberg_kResultOk;
+        x.Pump(0.3);
+        return attached && Child() != nullptr;
+    }
+    bool Close(Steinberg_IPlugView* view) override {
+        const bool removed = view->lpVtbl->removed(view) == Steinberg_kResultOk;
+        x.Pump(0.1);
+        const bool gone = Child() == nullptr;
+        view->lpVtbl->setFrame(view, nullptr);
+        return removed && gone;
+    }
+    /// At points of the view (y down) - the window's are y up.
+    void Mouse(unsigned long type, int px, int py, long clicks) {
+        int width = 0, height = 0;
+        SizeOf(x, content, width, height);
+        clock += 0.05;
+        mac::id event = x.m.SendClass<mac::id, unsigned long, mac::CGPoint, unsigned long, double, long, mac::id, long, long, float>(
+            "NSEvent", "mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:",
+            type, mac::CGPoint{px + 0.5, height - py - 0.5}, 0ul, clock, window_number, nullptr, 0, clicks, type == 2 ? 0.0f : 1.0f);
+        x.m.Send<void, mac::id>(window, "sendEvent:", event);
+    }
+    void Click(int px, int py) override {
+        Mouse(1, px, py, 1);                        // NSEventTypeLeftMouseDown
+        Mouse(2, px, py, 1);                        // NSEventTypeLeftMouseUp
+        x.Pump(0.45);
+    }
+    void DoubleClick(int px, int py) override {
+        Mouse(1, px, py, 1);
+        Mouse(2, px, py, 1);
+        Mouse(1, px, py, 2);
+        Mouse(2, px, py, 2);
+        x.Pump(0.45);
+    }
+    void Pump(int milliseconds) override { x.Pump(milliseconds / 1000.0); }
+    bool ViewSize(int& width, int& height) override { return SizeOf(x, Child(), width, height); }
+    /// Drawn into a bitmap by AppKit itself (cacheDisplayInRect:), as the other macOS checks take their pictures.
+    Shot Picture() override {
+        Shot shot;
+        mac::Api& m = x.m;
+        mac::id ours = Child();
+        int width = 0, height = 0;
+        if (!SizeOf(x, ours, width, height) || width <= 0) {
+            return shot;
+        }
+        const mac::CGRect bounds{{0, 0}, {double(width), double(height)}};
+        mac::id rep = m.Send<mac::id, mac::CGRect>(ours, "bitmapImageRepForCachingDisplayInRect:", bounds);
+        if (rep == nullptr) {
+            return shot;
+        }
+        m.Send<void, mac::CGRect, mac::id>(ours, "cacheDisplayInRect:toBitmapImageRep:", bounds, rep);
+        mac::CGImageRef image = m.Send<mac::CGImageRef>(rep, "CGImage");
+        if (image == nullptr) {
+            return shot;
+        }
+        shot.width = static_cast<int>(x.CGImageGetWidth(image));
+        shot.height = static_cast<int>(x.CGImageGetHeight(image));
+        density = static_cast<double>(shot.width) / width;
+        std::vector<std::uint8_t> rgba(static_cast<std::size_t>(shot.width) * shot.height * 4);
+        mac::CGColorSpaceRef space = m.CGColorSpaceCreateWithName(*m.kCGColorSpaceSRGB);
+        mac::CGContextRef into = m.CGBitmapContextCreate(rgba.data(), shot.width, shot.height, 8, static_cast<std::size_t>(shot.width) * 4,
+                                                         space, 1 /* premultiplied last: RGBA */);
+        m.CGContextDrawImage(into, mac::CGRect{{0, 0}, {double(shot.width), double(shot.height)}}, image);
+        m.CGContextRelease(into);
+        m.CGColorSpaceRelease(space);
+        shot.rgb.resize(static_cast<std::size_t>(shot.width) * shot.height * 3);
+        for (std::size_t i = 0; i < static_cast<std::size_t>(shot.width) * shot.height; ++i) {
+            shot.rgb[i * 3] = rgba[i * 4];
+            shot.rgb[i * 3 + 1] = rgba[i * 4 + 1];
+            shot.rgb[i * 3 + 2] = rgba[i * 4 + 2];
+        }
+        return shot;
+    }
+    int TopWindows() override {
+        mac::id windows = x.m.Send<mac::id>(application, "windows");
+        int visible = 0;
+        const unsigned long count = windows != nullptr ? x.m.Send<unsigned long>(windows, "count") : 0;
+        for (unsigned long at = 0; at < count; ++at) {
+            mac::id one = x.m.Send<mac::id, unsigned long>(windows, "objectAtIndex:", at);
+            visible += x.m.Send<mac::ObjBool>(one, "isVisible") ? 1 : 0;
+        }
+        return visible;
+    }
+    int FrameHolds() const override { return static_cast<int>(frame->holds); }
+};
+
+std::unique_ptr<WindowDriver> MakeWindowDriver() { return std::unique_ptr<WindowDriver>(new MacDriver()); }

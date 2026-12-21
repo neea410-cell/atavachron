@@ -1,12 +1,19 @@
-// Cross-version checks for 0.6.1, on Windows: the release candidate side by side with published builds in one host.
+// Cross-version checks: the release candidate side by side with published builds in one host - on Windows, Linux and
+// macOS, each with the builds published for it.
 //
-//   compat_check <candidate> <0.6.0> <0.4.5> <folder>
+//   compat_check <candidate> <0.6.0> [<older> [<its name>]] <folder>
 //
-// S: projects saved by 0.4.5 and 0.6.0 reopen in the candidate - the same state bytes, the same bits of sound - and a
-//    project saved by the candidate reopens in 0.6.0; the view states travel both ways; Patch automation across user
-//    slots plays the same bits with the same bank (and, as documented, not without it).
-// A: the candidate plays the bits of 0.6.0 at every sample rate, block size, in place, bypassed and offline, and takes
-//    no more than 110 % of its processor time.
+// <older> is 0.4.5 on Windows (the name, when not given); Linux had 0.5.0 before 0.6.0, macOS nothing. On macOS each
+// build is the file inside the bundle, Contents/MacOS/Atavachron.
+//
+// S: projects saved by the older build and 0.6.0 reopen in the candidate - the same state bytes, the same bits of
+//    sound - and a project saved by the candidate reopens in 0.6.0; a project's own U1 and U7 sound without the bank
+//    and with another one; the view states travel both ways; Patch automation across user slots plays the same bits
+//    with the same bank (and, as documented, not without it).
+// R: 0.6.0 updated to the candidate and rolled back in one profile, the candidate writing the bank by its window
+//    (on Linux, run it on an X server: xvfb-run).
+// A: the candidate plays the bits of 0.6.0 at every sample rate, block size, in place, bypassed and offline, and - on
+//    Windows, where it is measured - takes no more than 110 % of its processor time.
 //
 // The checks' machinery (instances, test sound, rendering, comparison) is vst3_check's own.
 #define main vst3_check_main
@@ -14,44 +21,26 @@
 #undef main
 
 #include <algorithm>
+#include <chrono>
+#include <filesystem>
 
 namespace {
 
-std::wstring WidePath(const std::string& path) { return std::wstring(path.begin(), path.end()); }
-
 struct Build {
-    const char* name;
+    std::string name;
     Module module;
 };
 
-/// A user bank as 0.6.0 writes it (UDUB 2, 90 slots of 500 bytes): U1 = 511, U7 = 431, U15 = 923, each named.
-std::vector<unsigned char> BankBytes() {
-    std::vector<unsigned char> bank(16 + 90 * 500, 0);
-    const auto put = [&](std::size_t at, std::uint32_t number) {
-        for (int byte = 0; byte < 4; ++byte) bank[at + byte] = static_cast<unsigned char>(number >> (8 * byte));
-    };
-    std::memcpy(bank.data(), "UDUB", 4);
-    put(4, 2);
-    put(8, 90);
-    put(12, 500);
-    const struct { int slot; const char* name; const char* patch; } slots[] = {
-        {0, "Bank U1", "511"}, {6, "Bank U7", "431"}, {14, "Bank U15", "923"}};
-    for (const auto& slot : slots) {
-        const std::size_t at = 16 + static_cast<std::size_t>(slot.slot) * 500;
-        put(at, 1);
-        for (std::size_t sign = 0; slot.name[sign] != '\0'; ++sign) bank[at + 4 + 2 * sign] = static_cast<unsigned char>(slot.name[sign]);
-        const auto patch = PatchBytes(ud::kPedalPatches.patch[PlaceOfName(slot.patch)]);
-        std::memcpy(bank.data() + at + 100, patch.data(), patch.size());
-        const float bpm = 120.0f;
-        std::uint32_t bits = 0;
-        std::memcpy(&bits, &bpm, 4);
-        put(at + 472, bits);
-    }
-    return bank;
+bool LoadBuild(Build& build, const std::string& path) {
+#if defined(_WIN32)
+    return build.module.Load(std::wstring(path.begin(), path.end()));
+#else
+    return build.module.Load(path);
+#endif
 }
 
 bool MakeWith(Build& build, HostContext& host, Instance& plugin, const std::string& bank) {
-    SetEnvironmentVariableA("MULTITAP_USER_BANK", bank.c_str());
+    UseBankFile(bank);
     return plugin.Make(build.module, host, nullptr);
 }
 
@@ -117,6 +106,7 @@ bool SameBits(const Stereo& one, const Stereo& other) {
     return one.size() > 0 && one.size() == other.size() && Compare(one, other).samples == 0 && Peak(one) > 0.0001;
 }
 
+#if defined(_WIN32)
 /// Seconds of processor time per second of sound for one build: 60 s of test sound, then 60 s of silence.
 std::pair<double, double> Load(Build& build, HostContext& host, const std::string& bank, const std::vector<unsigned char>& state) {
     Instance plugin;
@@ -127,16 +117,13 @@ std::pair<double, double> Load(Build& build, HostContext& host, const std::strin
         Stereo silence;
         silence.Resize(sound.size());
         std::vector<float> left(kBlock), right(kBlock);
-        LARGE_INTEGER frequency = {};
-        QueryPerformanceFrequency(&frequency);
         const auto play = [&](const Stereo& in) {
-            LARGE_INTEGER start = {}, end = {};
-            QueryPerformanceCounter(&start);
+            const auto start = std::chrono::steady_clock::now();
             for (std::size_t at = 0; at + kBlock <= in.size(); at += kBlock) {
                 plugin.Play(in.left.data() + at, in.right.data() + at, left.data(), right.data(), kBlock);
             }
-            QueryPerformanceCounter(&end);
-            return static_cast<double>(end.QuadPart - start.QuadPart) / static_cast<double>(frequency.QuadPart) / 60.0;
+            const std::chrono::duration<double> spent = std::chrono::steady_clock::now() - start;
+            return spent.count() / 60.0;
         };
         load.first = play(sound);
         load.second = play(silence);
@@ -150,6 +137,7 @@ double Median(std::vector<double> values) {
     std::sort(values.begin(), values.end());
     return values[values.size() / 2];
 }
+#endif
 
 /// A state with the Expression record (0.3.1) after Sync to host: position and the macros it moves.
 std::vector<unsigned char> WithExpression(std::vector<unsigned char> state, float position, std::uint32_t macros) {
@@ -165,16 +153,21 @@ std::vector<unsigned char> WithExpression(std::vector<unsigned char> state, floa
 }  // namespace
 
 int main(int count, char** arguments) {
-    if (count != 5) {
-        std::printf("compat_check <candidate> <0.6.0> <0.4.5> <folder>\n");
+    if (count == 3 && std::string(arguments[1]) == "--write-bank") {
+        return PutFile(arguments[2], BankBytes()) ? 0 : 3;        // the bank of these checks, for au_check --step
+    }
+    if (count < 4 || count > 6) {
+        std::printf("compat_check <candidate> <0.6.0> [<older> [<its name>]] <folder>\n"
+                    "compat_check --write-bank <file>     a user bank as 0.6.0 writes it: U1 511, U7 431, U15 923, named\n");
         return 2;
     }
-    const std::string folder = arguments[4];
-    CreateDirectoryA(folder.c_str(), nullptr);
-    const std::string bank_folder = folder + "\\bank", empty_folder = folder + "\\empty";
-    CreateDirectoryA(bank_folder.c_str(), nullptr);
-    CreateDirectoryA(empty_folder.c_str(), nullptr);
-    const std::string bank = bank_folder + "\\user.bank", empty = empty_folder + "\\user.bank";
+    const bool has_older = count >= 5;
+    const std::string folder = arguments[count - 1];
+    const std::string bank_folder = folder + kSeparator + "bank", empty_folder = folder + kSeparator + "empty";
+    std::error_code made;
+    std::filesystem::create_directories(bank_folder, made);
+    std::filesystem::create_directories(empty_folder, made);
+    const std::string bank = bank_folder + kSeparator + "user.bank", empty = empty_folder + kSeparator + "user.bank";
     std::remove(empty.c_str());
     {
         const auto bytes = BankBytes();
@@ -184,10 +177,12 @@ int main(int count, char** arguments) {
     }
     const auto bank_bytes = FileBytes(bank);
 
-    Build candidate{"candidate", {}}, v060{"0.6.0", {}}, v045{"0.4.5", {}};
-    for (Build* build : {&candidate, &v060, &v045}) {
+    Build candidate{"candidate", {}}, v060{"0.6.0", {}}, older{count == 6 ? arguments[4] : "0.4.5", {}};
+    std::vector<Build*> builds = {&candidate, &v060};
+    if (has_older) builds.push_back(&older);
+    for (Build* build : builds) {
         const std::string path = arguments[build == &candidate ? 1 : build == &v060 ? 2 : 3];
-        Report(build->module.Load(WidePath(path)), "%s is loaded: %s", build->name, path.c_str());
+        Report(LoadBuild(*build, path), "%s is loaded: %s", build->name.c_str(), path.c_str());
     }
     if (checks_failed) return 1;
     HostContext host;
@@ -272,7 +267,9 @@ int main(int count, char** arguments) {
     }
 
     // ---- S01, S02, S05, A01 at 48 kHz: each project as each old build saved it ------------------------------------------
-    for (Build* old : {&v060, &v045}) {
+    std::vector<Build*> old_builds = {&v060};
+    if (has_older) old_builds.push_back(&older);
+    for (Build* old : old_builds) {
         int reopened = 0, same_sound = 0, back = 0;
         std::string differing;
         for (const Project& project : projects) {
@@ -295,11 +292,56 @@ int main(int count, char** arguments) {
                    reopened, all, same_sound, all, back, all, differing.c_str());
         } else {
             Report(reopened == all && same_sound == all,
-                   "S01 projects saved by 0.4.5: %d/%d reopen with the same state bytes, %d/%d play the bits 0.4.5 played%s",
-                   reopened, all, same_sound, all, differing.c_str());
+                   "S01 projects saved by %s: %d/%d reopen with the same state bytes, %d/%d play the bits %s played%s",
+                   old->name.c_str(), reopened, all, same_sound, all, old->name.c_str(), differing.c_str());
         }
     }
-    Report(FileBytes(bank) == bank_bytes && GetFileAttributesA(empty.c_str()) == INVALID_FILE_ATTRIBUTES,
+    // ---- S02: a project with U1 active and U7 edited, both named, U1 at 96 BPM, saved by the candidate - opened without a
+    // bank and with another computer's, whose U1 and U7 are other patches under other names; Patch automated to U7 -------
+    {
+        const auto carried = StateBytes(1001, false, 0, std::vector<ControlBytes>(8), {{1001, u1}, {1007, u7}}, 6, 404,
+                                        {{1001, u"Project U1"}, {1007, u"Project U7"}}, false, {u1_tempo});
+        const auto saved = Resaved(candidate, host, empty, carried);          // saved where no bank names U1 or U7
+        Run to_u7;
+        to_u7.seconds = 2.0;
+        to_u7.events = {{48000, kFactoryPlaces + 6}};
+        // Without a bank: everything as saved. With another computer's: the sound of the project's U1 and U7; the names
+        // those of the bank's used slots, as in 0.6.0 (UserName: a slot the bank uses is named by the bank).
+        const auto labels = [&](Build& build, const std::string& where, bool& same_state) {
+            Instance plugin;
+            std::string seen;
+            same_state = false;
+            if (MakeWith(build, host, plugin, where) && plugin.RecallState(saved)) {
+                same_state = !saved.empty() && plugin.State() == saved;
+                seen = PatchLabel(plugin, kFactoryPlaces) + "\" / \"" + PatchLabel(plugin, kFactoryPlaces + 6) + "\", U"
+                    + std::to_string(ShownPlace(plugin) - kFactoryPlaces + 1) + " shown";
+            }
+            if (plugin.component != nullptr) plugin.Free();
+            return "\"" + seen;
+        };
+        bool kept_alone = false, kept_other = false, kept_060 = false;
+        const std::string alone = labels(candidate, empty, kept_alone);
+        const std::string other = labels(candidate, bank, kept_other);
+        const std::string other_060 = labels(v060, bank, kept_060);
+        const bool restored = kept_alone && alone == "\"U1 Project U1\" / \"U7 Project U7\", U1 shown";
+        const auto without_bank = Render(candidate, host, empty, saved, to_u7);
+        const auto other_bank = Render(candidate, host, bank, saved, to_u7);
+        const auto by_060 = Render(v060, host, bank, saved, to_u7);
+        // what the other computer's own U7 would play: the same project without its U7
+        const auto bank_u7 = Render(candidate, host, bank,
+                                    StateBytes(1001, false, 0, std::vector<ControlBytes>(8), {{1001, u1}}, 6, 404, {{1001, u"Project U1"}},
+                                               false, {u1_tempo}),
+                                    to_u7);
+        const bool from_project = SameBits(without_bank, other_bank) && Compare(other_bank, bank_u7).samples > 0;
+        const bool as_060 = SameBits(other_bank, by_060) && other == other_060 && kept_other == kept_060;
+        Report(restored && from_project && as_060,
+               "S02 a project with U1 active and U7 edited, both named, U1 at 96 BPM, saved by the candidate where no bank names them: "
+               "opened without a bank - the state bytes as saved (%d), %s (%d); Patch automated to U7: the project's U7 plays, the same "
+               "bits without the bank and with another computer's, whose U1 and U7 are other patches (%d); with that bank as in 0.6.0 - "
+               "the bits, the state kept %d, the names %s (%d)",
+               kept_alone, alone.c_str(), restored, from_project, kept_other, other.c_str(), as_060);
+    }
+    Report(FileBytes(bank) == bank_bytes && !std::filesystem::exists(empty, made),
            "S01/S02 opening projects writes no bank: the shared bank is byte for byte as it was, the missing one stays missing");
 
     // ---- S05, U02: the view states, both ways ----------------------------------------------------------------------------
@@ -333,6 +375,86 @@ int main(int count, char** arguments) {
            "S03/S04 Patch automated U1 > U7 > U15 > U1: with a copy of the bank the bits of 0.6.0 (%d); without it the slots "
            "the project does not carry sound otherwise (%zu samples differ) - the documented limit",
            SameBits(by_old, with_bank), apart.samples);
+
+    // ---- R03: 0.6.0 updated to the candidate and back again, in one profile -------------------------------------------
+    // The project 0.6.0 saved is opened by the candidate, which saves its edited 011 to U2 by its window as a user does;
+    // 0.6.0 put back reads that bank and the candidate's project; the candidate, updated again, reads what 0.6.0 left.
+    {
+        const std::string profile = folder + kSeparator + "r03";
+        MakeFolder(profile);
+        const std::string r03_bank = profile + kSeparator + "user.bank", original = profile + kSeparator + "original.bank";
+        for (const char* tail : {"", ".bak", ".new", ".lock", ".favorites"}) std::remove((r03_bank + tail).c_str());
+        PutFile(r03_bank, BankBytes());
+        PutFile(original, BankBytes());
+        const auto project = StateBytes(11, false, -35, controls, {{11, edited}});
+        const auto by_060 = Resaved(v060, host, r03_bank, project);
+        const auto sound_060 = Render(v060, host, r03_bank, by_060, Run{});
+        bool opened = false, shown = false;
+        std::vector<unsigned char> by_candidate;
+        {
+            std::unique_ptr<WindowDriver> driver = MakeWindowDriver();
+            Instance plugin;
+            if (driver != nullptr && driver->Ready() && MakeWith(candidate, host, plugin, r03_bank) && plugin.RecallState(by_060)) {
+                opened = !by_060.empty() && plugin.State() == by_060;
+                Steinberg_IPlugView* view = OpenIn(*driver, plugin, 0);
+                shown = view != nullptr;
+                if (shown) {
+                    SaveByList(*driver, view, 0, 1, "R03 Update");
+                    CloseView(*driver, view);
+                }
+                by_candidate = plugin.State();
+            }
+            if (plugin.component != nullptr) plugin.Free();
+        }
+        const auto updated_bank = FileBytes(r03_bank);
+        const BankSlot u2 = SlotOf(r03_bank, 1);
+        const bool written = u2.read && u2.used && u2.name == u"R03 Update" && u2.patch == PatchBytes(edited);
+        bool others_kept = true;
+        for (int slot = 0; slot < 90; ++slot) {
+            if (slot == 1) continue;
+            const BankSlot now = SlotOf(r03_bank, slot), was = SlotOf(original, slot);
+            others_kept = others_kept && now.read && now.used == was.used && now.name == was.name && now.patch == was.patch
+                && now.tempo == was.tempo;
+        }
+        Report(opened && shown && written && others_kept,
+               "R03 updated from 0.6.0: the candidate opens 0.6.0's project with the same state bytes (%d) and saves its edited 011 "
+               "to U2 by its window (%d): the bank's U2 holds it as \"R03 Update\" (%d), the other 89 slots as 0.6.0's bank had them (%d)",
+               opened, shown, written, others_kept);
+
+        // Rolled back: 0.6.0 again, in the same profile.
+        const int u2_place = kFactoryPlaces + 1;
+        const auto read_u2 = [&](Build& build, bool& named, bool& same_patch) {
+            Instance plugin;
+            named = same_patch = false;
+            if (MakeWith(build, host, plugin, r03_bank) && plugin.Recall(u2_place)) {
+                std::vector<std::pair<int, ud::Patch>> patches;
+                EditedIn(plugin.State(), &patches);
+                named = PatchLabel(plugin, u2_place) == "U2 R03 Update" && PatchLabel(plugin, kFactoryPlaces) == "U1 Bank U1";
+                same_patch = patches.size() == 1 && patches[0].first == 1002 && PatchBytes(patches[0].second) == PatchBytes(edited);
+            }
+            if (plugin.component != nullptr) plugin.Free();
+        };
+        bool old_named = false, old_patch = false;
+        read_u2(v060, old_named, old_patch);
+        const auto u2_project = StateBytes(1002, false, 0);
+        const bool u2_same = SameBits(Render(v060, host, r03_bank, u2_project, Run{}), Render(candidate, host, r03_bank, u2_project, Run{}));
+        const bool project_back = !by_candidate.empty() && Resaved(v060, host, r03_bank, by_candidate) == by_candidate
+            && SameBits(Render(v060, host, r03_bank, by_candidate, Run{}), Render(candidate, host, r03_bank, by_candidate, Run{}));
+        const bool own_again = SameBits(sound_060, Render(v060, host, r03_bank, by_060, Run{}));
+        const bool nothing_written = FileBytes(r03_bank) == updated_bank;
+        Report(old_named && old_patch && u2_same && project_back && own_again && nothing_written,
+               "R03 rolled back to 0.6.0 in the same profile: U2 and U1 read with their names (%d), U2's patch (%d), U2 plays the "
+               "candidate's bits (%d); the candidate's project reopens unchanged and plays the same (%d); 0.6.0's own project plays "
+               "as before (%d); reading wrote nothing to the bank (%d)",
+               old_named, old_patch, u2_same, project_back, own_again, nothing_written);
+
+        // Updated again: the candidate reads the bank as 0.6.0 left it.
+        bool new_named = false, new_patch = false;
+        read_u2(candidate, new_named, new_patch);
+        Report(new_named && new_patch && FileBytes(r03_bank) == updated_bank,
+               "R03 updated again: the candidate reads U2 and U1 with their names (%d) and U2's patch (%d), and writes nothing (%d)",
+               new_named, new_patch, FileBytes(r03_bank) == updated_bank);
+    }
 
     // ---- A01: other sample rates; A02: block sizes, in place, bypass, offline ------------------------------------------
     int rates_same = 0;
@@ -372,7 +494,8 @@ int main(int count, char** arguments) {
            "A02 patch 611 in blocks of 1, 64, 127, 512 and 2048, in place, bypassed on and off while playing, offline: "
            "the bits of 0.6.0 in %d/%zu", ways_same, ways.size());
 
-    // ---- A04: processor time, five alternating passes ------------------------------------------------------------------
+    // ---- A04: processor time, five alternating passes - on Windows: shared Linux and macOS runners are not quiet enough -
+#if defined(_WIN32)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     std::vector<double> new_sound, old_sound, new_quiet, old_quiet;
     for (int pass = 0; pass < 5; ++pass) {
@@ -389,9 +512,11 @@ int main(int count, char** arguments) {
            "silence %.2f %% (0.6.0 %.2f %%, x%.3f)",
            100.0 * Median(new_sound), 100.0 * Median(old_sound), sound_ratio, 100.0 * Median(new_quiet), 100.0 * Median(old_quiet),
            quiet_ratio);
+#endif
 
-    for (Build* build : {&candidate, &v060, &v045}) {
-        Report(build->module.objects_alive == nullptr || build->module.objects_alive() == 0, "%s holds nothing at the end", build->name);
+    for (Build* build : builds) {
+        Report(build->module.objects_alive == nullptr || build->module.objects_alive() == 0, "%s holds nothing at the end",
+               build->name.c_str());
         build->module.Unload();
     }
     std::printf("%d checks passed, %d failed\n", checks_passed, checks_failed);

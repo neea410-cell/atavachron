@@ -525,3 +525,154 @@ void CheckLinuxWindow(Module& module, HostContext& host, const Paths& paths) {
     plugin.Stop();
     plugin.Free();
 }
+
+/// The window of the checks all systems share (vst3_check_window.h), on Linux: a host's X window, the view embedded in it
+/// as X11EmbedWindowID, the host's run loop (LinuxFrame); clicks are X events sent to the view's window.
+struct X11Driver : WindowDriver {
+    XHost x;
+    x11::Display* display = nullptr;
+    x11::Window root = 0, parent = 0;
+    std::unique_ptr<LinuxFrame> frame;
+    int screen_width = 0, screen_height = 0;
+
+    X11Driver() {
+        display = x.loaded ? x.X.XOpenDisplay(nullptr) : nullptr;
+        if (display == nullptr) {
+            return;
+        }
+        root = x.XRootWindow(display, x.X.XDefaultScreen(display));
+        x11::Window found_root = 0;
+        int left = 0, top = 0;
+        unsigned width = 0, height = 0, border = 0, depth = 0;
+        x.XGetGeometry(display, root, &found_root, &left, &top, &width, &height, &border, &depth);
+        screen_width = static_cast<int>(width);
+        screen_height = static_cast<int>(height);
+        parent = x.X.XCreateSimpleWindow(display, root, 0, 0, 1120, 700, 0, 0, 0x202020);
+        x.X.XMapWindow(display, parent);
+        x.X.XSync(display, 0);
+        frame.reset(new LinuxFrame(x, display, parent));
+    }
+    ~X11Driver() override {
+        if (display != nullptr) {
+            frame.reset();
+            x.X.XDestroyWindow(display, parent);
+            x.X.XCloseDisplay(display);
+        }
+    }
+    const char* System() const override { return "Linux"; }
+    bool Ready() const override { return display != nullptr && x.loaded; }
+
+    /// The plug-in's window: the one child of the host's.
+    x11::Window Child() {
+        x11::Window found_root = 0, found_parent = 0, *children = nullptr;
+        unsigned count = 0;
+        x11::Window found = 0;
+        if (x.XQueryTree(display, parent, &found_root, &found_parent, &children, &count) != 0) {
+            found = count == 1 ? children[0] : 0;
+            if (children != nullptr) x.XFree(children);
+        }
+        return found;
+    }
+    bool Open(Steinberg_IPlugView* view) override {
+        view->lpVtbl->setFrame(view, frame->AsFrame());
+        void* scale_face = nullptr;
+        if (view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &scale_face) == Steinberg_kResultOk) {
+            auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(scale_face);
+            dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
+            dpi->lpVtbl->release(dpi);
+        }
+        Steinberg_ViewRect size = {};
+        view->lpVtbl->getSize(view, &size);
+        x.X.XResizeWindow(display, parent, static_cast<unsigned>(size.right - size.left), static_cast<unsigned>(size.bottom - size.top));
+        x.X.XSync(display, 0);
+        const bool attached =
+            view->lpVtbl->attached(view, reinterpret_cast<void*>(static_cast<std::uintptr_t>(parent)), "X11EmbedWindowID") == Steinberg_kResultOk;
+        frame->Pump(300);
+        return attached && Child() != 0;
+    }
+    bool Close(Steinberg_IPlugView* view) override {
+        const bool removed = view->lpVtbl->removed(view) == Steinberg_kResultOk;
+        frame->Pump(50);
+        const bool gone = Child() == 0 && frame->watches.empty() && frame->ticks.empty();
+        view->lpVtbl->setFrame(view, nullptr);
+        return removed && gone;
+    }
+    void Button(int type, unsigned which, int px, int py, unsigned state) {
+        x11::XEvent event = {};
+        event.xbutton.type = type;
+        event.xbutton.display = display;
+        event.xbutton.window = Child();
+        event.xbutton.root = root;
+        event.xbutton.x = px;
+        event.xbutton.y = py;
+        event.xbutton.x_root = px;
+        event.xbutton.y_root = py;
+        event.xbutton.state = state;
+        event.xbutton.button = which;
+        event.xbutton.same_screen = 1;
+        x.XSendEvent(display, event.xany.window, 0, type == x11::ButtonPress ? x11::ButtonPressMask : x11::ButtonReleaseMask, &event);
+        x.X.XFlush(display);
+    }
+    void Click(int px, int py) override {
+        Button(x11::ButtonPress, x11::Button1, px, py, 0);
+        Button(x11::ButtonRelease, x11::Button1, px, py, x11::Button1Mask);
+        frame->Pump(450);
+    }
+    void DoubleClick(int px, int py) override {
+        for (int time = 0; time < 2; ++time) {
+            Button(x11::ButtonPress, x11::Button1, px, py, 0);
+            Button(x11::ButtonRelease, x11::Button1, px, py, x11::Button1Mask);
+        }
+        frame->Pump(450);
+    }
+    void Pump(int milliseconds) override { frame->Pump(milliseconds); }
+    bool ViewSize(int& width, int& height) override {
+        const x11::Window window = Child();
+        x11::Window found_root = 0;
+        int left = 0, top = 0;
+        unsigned w = 0, h = 0, border = 0, depth = 0;
+        const bool known = window != 0 && x.XGetGeometry(display, window, &found_root, &left, &top, &w, &h, &border, &depth) != 0;
+        width = known ? static_cast<int>(w) : 0;
+        height = known ? static_cast<int>(h) : 0;
+        return known;
+    }
+    /// Read back from the server - only when the whole window is on the screen: X refuses the rest (BadMatch).
+    Shot Picture() override {
+        Shot shot;
+        const x11::Window window = Child();
+        int width = 0, height = 0;
+        if (!ViewSize(width, height) || width > screen_width || height > screen_height) {
+            return shot;
+        }
+        x11::XImage* image = x.XGetImage(display, window, 0, 0, static_cast<unsigned>(width), static_cast<unsigned>(height), ~0ul, x11::ZPixmap);
+        if (image == nullptr) {
+            return shot;
+        }
+        shot.width = width;
+        shot.height = height;
+        shot.rgb.resize(static_cast<std::size_t>(width) * height * 3);
+        for (int y = 0; y < height; ++y) {
+            const std::uint8_t* row = reinterpret_cast<const std::uint8_t*>(image->data) + static_cast<std::size_t>(y) * image->bytes_per_line;
+            for (int column = 0; column < width; ++column) {
+                std::uint8_t* to = shot.rgb.data() + (static_cast<std::size_t>(y) * width + column) * 3;
+                to[0] = row[column * 4 + 2];
+                to[1] = row[column * 4 + 1];
+                to[2] = row[column * 4 + 0];
+            }
+        }
+        image->f.destroy_image(image);
+        return shot;
+    }
+    int TopWindows() override {
+        x11::Window found_root = 0, found_parent = 0, *children = nullptr;
+        unsigned count = 0;
+        if (x.XQueryTree(display, root, &found_root, &found_parent, &children, &count) == 0) {
+            return -1;
+        }
+        if (children != nullptr) x.XFree(children);
+        return static_cast<int>(count);
+    }
+    int FrameHolds() const override { return static_cast<int>(frame->holds); }
+};
+
+std::unique_ptr<WindowDriver> MakeWindowDriver() { return std::unique_ptr<WindowDriver>(new X11Driver()); }

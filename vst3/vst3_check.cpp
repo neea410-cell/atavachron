@@ -59,7 +59,9 @@
 // Linux and macOS: the audio, state and pattern checks; Linux's window has its own checks (vst3_check_x11.h)
 #include <cstdlib>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <sys/file.h>
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -10065,6 +10067,7 @@ void CheckNewView(Module& module, HostContext& host, const Paths& paths) {
            "the project is not marked changed and the patch is untouched (%d)", modern, sized, as_saved_modern, quiet);
 }
 
+#include "vst3_check_window.h"
 #if defined(__linux__)
 #include "vst3_check_x11.h"
 #elif defined(__APPLE__)
@@ -10090,7 +10093,7 @@ int main(int count, char** arguments) {
     }
 #endif
     if (count < 3) {
-        std::printf("vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe> | --check-recall | --check-morph]\n"
+        std::printf("vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe> | --check-recall | --check-morph | --check-shared-window]\n"
                     "vst3_check unseen <file for what it prints> <program> [its arguments ...]\n");
         return 2;
     }
@@ -10176,6 +10179,11 @@ int main(int count, char** arguments) {
             CheckCompare(module, host, paths, true);
             return module.Unload() && !checks_failed ? 0 : 1;
         }
+        if (count == 4 && std::string(arguments[3]) == "--check-shared-window") {
+            CheckSharedWindow(module, host, paths);
+            Report(module.objects_alive != nullptr && module.objects_alive() == 0, "the shared window checks leave no plug-in alive");
+            return module.Unload() && !checks_failed ? 0 : 1;
+        }
         CheckFactory(module);
         CheckGraphSpread();
         CheckFlow(module, host, paths);
@@ -10234,6 +10242,7 @@ int main(int count, char** arguments) {
 #elif defined(__APPLE__)
         CheckMacWindow(module, host, paths);
 #endif
+        CheckSharedWindow(module, host, paths);
 #endif
         Report(host.holds == 1 && module.objects_alive != nullptr && module.objects_alive() == 0,
                "at the end nothing is left: no plug-in, no window, no hold on the host (%d objects alive)",

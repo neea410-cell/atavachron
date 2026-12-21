@@ -171,7 +171,7 @@ work=/root/atavachron-check
 rm -rf `$work && mkdir -p `$work/vst3 `$work/check
 cp -r '$(ConvertTo-WslPath $linux_bundle)' `$work/vst3/
 cp '$(ConvertTo-WslPath $linux_checker)' `$work/vst3_check && chmod +x `$work/vst3_check
-xvfb-run -a -s '-screen 0 1920x1200x24' `$work/vst3_check `$work/vst3/$name.vst3/Contents/x86_64-linux/$name.so `$work/check > '$(ConvertTo-WslPath $report)' 2>&1
+xvfb-run -a -s '-screen 0 2560x1600x24' `$work/vst3_check `$work/vst3/$name.vst3/Contents/x86_64-linux/$name.so `$work/check > '$(ConvertTo-WslPath $report)' 2>&1
 code=`$?
 rm -rf '$(ConvertTo-WslPath (Join-Path $build 'check_linux'))' && cp -r `$work/check '$(ConvertTo-WslPath (Join-Path $build 'check_linux'))'
 exit `$code
