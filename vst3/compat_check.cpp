@@ -408,6 +408,39 @@ int main(int count, char** arguments) {
            "the project does not carry sound otherwise (%zu samples differ) - the documented limit",
            SameBits(by_old, with_bank), apart.samples);
 
+    // ---- U01: a new instance, as a host makes one (no view state): the parameters, the state and the sound of 0.6.0's ------
+    {
+        struct Fresh {
+            std::vector<double> values;
+            std::vector<unsigned char> state;
+            Stereo sound;
+        };
+        const auto fresh_of = [&](Build& build) {
+            Fresh fresh;
+            Instance plugin;
+            UseBankFile(empty);
+            if (plugin.Make(build.module, host, nullptr, true)) {
+                for (Steinberg_Vst_ParamID id = 0; id < 12; ++id) {
+                    fresh.values.push_back(plugin.controller->lpVtbl->getParamNormalized(plugin.controller, id));
+                }
+                fresh.state = plugin.State();
+                if (plugin.Start(48000.0, 512)) {
+                    fresh.sound = Through(plugin, TestSound(48000.0, 3.0), {512}, {}, false);
+                    plugin.Stop();
+                }
+            }
+            if (plugin.component != nullptr) plugin.Free();
+            return fresh;
+        };
+        const Fresh by_candidate = fresh_of(candidate), by_060 = fresh_of(v060);
+        const bool same_values = by_candidate.values.size() == 12 && by_candidate.values == by_060.values;
+        const bool same_state = !by_candidate.state.empty() && by_candidate.state == by_060.state;
+        Report(same_values && same_state && SameBits(by_candidate.sound, by_060.sound),
+               "U01 a new instance as 0.6.0's: the 12 parameters 0.6.0 has - patch, LEVEL, bypass, the controls, Expression - the same (%d), "
+               "the same state bytes (%d), 3 s of the test sound the same bits (%d)",
+               same_values, same_state, SameBits(by_candidate.sound, by_060.sound));
+    }
+
     // ---- S04: the project as the candidate saves it keeps U1, active when saved; U7 and U15, not edited in it, come from
     // the computer's bank - with that bank, without one, and with one whose U7 and U15 are other patches ----------------
     {
