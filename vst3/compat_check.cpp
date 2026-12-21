@@ -344,23 +344,55 @@ int main(int count, char** arguments) {
     Report(FileBytes(bank) == bank_bytes && !std::filesystem::exists(empty, made),
            "S01/S02 opening projects writes no bank: the shared bank is byte for byte as it was, the missing one stays missing");
 
-    // ---- S05, U02: the view states, both ways ----------------------------------------------------------------------------
-    int views_kept = 0, views_back = 0;
-    for (unsigned mode = 0; mode < 5; ++mode) {
-        auto view = ViewStateBytes(mode);
-        const float zoom = 1.25f;
-        const std::size_t zoom_at[] = {8, 16, 32, 36, 52};
-        std::memcpy(view.data() + zoom_at[mode], &zoom, 4);
-        view[20] = 0;                               // tooltips off
-        view[56] = static_cast<unsigned char>(mode % 3);       // the palette
+    // ---- S05, U02: the view states, both ways - each layout at a size of its own, tips and the signal flow's animation
+    // off in some, the motion's speed and brightness moved; Modern in each of its three palettes with the animation off.
+    // The candidate opens its window as the state says: the layout at its size, not the new instance's Modern at 100 %.
+    struct ViewCase {
+        unsigned mode;
+        float zoom;
+        bool tips, flow;
+        unsigned palette;
+    };
+    const ViewCase view_cases[] = {{0, 0.75f, false, true, 1}, {1, 1.25f, true, false, 1}, {2, 1.5f, false, true, 1}, {3, 1.75f, true, false, 1},
+                                   {4, 2.0f, false, false, 1}, {3, 1.0f, true, false, 0}, {3, 1.0f, true, false, 2}, {3, 1.5f, false, false, 1}};
+    const auto view_size = [&](Build& build, const std::vector<unsigned char>& state) {
+        Instance plugin;
+        Steinberg_ViewRect size = {};
+        if (plugin.Make(build.module, host, nullptr, true)) {
+            Stream given;
+            given.bytes = state;
+            plugin.controller->lpVtbl->setState(plugin.controller, given.AsStream());
+            Steinberg_IPlugView* view = plugin.controller->lpVtbl->createView(plugin.controller, "editor");
+            if (view != nullptr) {
+                view->lpVtbl->getSize(view, &size);
+                view->lpVtbl->release(view);
+            }
+        }
+        if (plugin.component != nullptr) plugin.Free();
+        return std::make_pair(static_cast<int>(size.right - size.left), static_cast<int>(size.bottom - size.top));
+    };
+    int views_kept = 0, views_back = 0, views_sized = 0;
+    const int view_count = static_cast<int>(sizeof(view_cases) / sizeof(view_cases[0]));
+    for (const ViewCase& one : view_cases) {
+        auto view = ViewStateAt(one.mode, one.zoom);
+        view[20] = one.tips ? 1 : 0;
+        view[40] = one.flow ? 1 : 0;
+        view[44] = 60;                              // motion speed and brightness, off their defaults
+        view[48] = 140;
+        view[56] = static_cast<unsigned char>(one.palette);
         const auto by_old = ResavedView(v060, host, view);
         const auto by_new = ResavedView(candidate, host, by_old);
         views_kept += !by_old.empty() && by_new == by_old ? 1 : 0;
         views_back += ResavedView(v060, host, by_new) == by_new ? 1 : 0;
+        const auto size = view_size(candidate, by_old);
+        views_sized += size.first == static_cast<int>(std::lround(LayoutWidth(one.mode) * one.zoom))
+            && size.second == static_cast<int>(std::lround(LayoutHeight(one.mode) * one.zoom)) ? 1 : 0;
     }
-    Report(views_kept == 5 && views_back == 5,
-           "S05/U02 the view state of each layout (size 125 %%, tips off, three palettes): from 0.6.0 kept %d/5, back to 0.6.0 %d/5",
-           views_kept, views_back);
+    Report(views_kept == view_count && views_back == view_count && views_sized == view_count,
+           "S05/U02 view states saved by 0.6.0 - the five layouts at 75, 125, 150, 175 and 200 %%, tips and the flow's animation off in "
+           "some, motion moved; Modern in its three palettes with the animation off: kept by the candidate %d/%d, back to 0.6.0 unchanged "
+           "%d/%d; the candidate's window opens in the layout and at the size saved %d/%d",
+           views_kept, view_count, views_back, view_count, views_sized, view_count);
 
     // ---- S03, S04: Patch automation across user slots -----------------------------------------------------------------
     Run automation;
