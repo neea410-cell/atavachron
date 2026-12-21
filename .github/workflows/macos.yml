@@ -241,9 +241,11 @@ jobs:
             zig c++ "${flags[@]}" -shared -fPIC -fvisibility=hidden vst3/multitap_vst3.cpp -o "$module"
             zig c++ "${flags[@]}" vst3/vst3_check.cpp -o "$out/vst3_check" -ldl
             zig c++ "${flags[@]}" vst3/bank_check.cpp -o "$out/bank_check" -ldl -pthread
+            zig c++ "${flags[@]}" vst3/sync_check.cpp -o "$out/sync_check" -ldl -pthread
           ) 2>&1 | tee ci-logs/linux-build.txt
           code=0
           python3 vst3/bank_check_processes.py "$out/bank_check" "$out" 2>&1 | tee ci-logs/linux-bank.txt || code=1
+          "$out/sync_check" "$out/sync" 2>&1 | tee ci-logs/linux-sync.txt || code=1
           xvfb-run -a -s '-screen 0 2560x1600x24' "$out/vst3_check" "$module" "$out/check" 2>&1 | tee ci-logs/linux-vst3.txt || code=1
           exit "$code"
 

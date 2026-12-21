@@ -8,6 +8,12 @@
 //      two of its loops 2 and 1 ms shorter (375 and 875 ms); it plays the bits of 0.7 given those two loops.
 // G02: Allan Holdsworth's 27 patches (011 - 233) have no tempo of their own in factory_tempo.h and play the bits of 0.7
 //      with Host sync off, and on at 60, 90, 120, 150 and 180 BPM of the host.
+// G03: the rhythmic factory patches with Host sync at 60 ... 180 BPM play their notes at the host's tempo - the bits 0.7
+//      plays given the same notes, a note too long for the memory halved until it fits (3.5) - and each echo, measured
+//      on an impulse, is where the note puts it, within a sample.
+// G04: 722, 723, 832 and 433 with Host sync: the echoes measured keep the ratios of the factory's times within 0.1 %.
+// G07: the factory's notes too long for their memory at 30 ... 80 BPM: the echoes where the halved note puts them, nothing
+//      past the memory, not 0.7's note cut at the memory's end.
 // G08: what is kept is read as it was kept. Projects saved by 0.7, 0.6.0 and the older build - user patches on notes,
 //      in milliseconds and mixed, edited factory patches (a rhythmic one among them, in milliseconds and on notes), and
 //      user patches the bank holds - reopen with the same state bytes and play the bits of the build that saved them,
@@ -58,12 +64,12 @@ std::vector<unsigned char> Resaved(Build& build, HostContext& host, const std::s
 /// `seconds` of the test sound through a build given `state`, in blocks of 512 at 48 kHz. `bpm` > 0: every block's
 /// context gives the host's tempo, its transport rolling from the song's start in 4/4; 0: no context at all.
 Stereo PlayAt(Build& build, HostContext& host, const std::string& bank, const std::vector<unsigned char>& state, double bpm, double seconds,
-              bool offline, double rate = 48000.0) {
+              bool offline, double rate = 48000.0, const Stereo* given = nullptr) {
     Instance plugin;
     Stereo out;
     constexpr int kBlock = 512;
     if (MakeWith(build, host, plugin, bank) && plugin.RecallState(state) && plugin.Start(rate, kBlock)) {
-        const Stereo in = TestSound(rate, seconds);
+        const Stereo in = given != nullptr ? *given : TestSound(rate, seconds);
         out.Resize(in.size());
         for (std::size_t at = 0; at < in.size(); at += kBlock) {
             const int count = static_cast<int>(std::min<std::size_t>(kBlock, in.size() - at));
@@ -121,6 +127,131 @@ unsigned char Note(int numerator, int denominator) {
         if (list[at].numerator * denominator == numerator * list[at].denominator) return static_cast<unsigned char>(at + 1);
     }
     return 0;
+}
+
+/// The longest loop of the group `head` heads, as the engine has it (ud_engine.h): 743 ms a band, less what it keeps
+/// free at the end - 4412 ms for six bands.
+double LongestMs(const ud::Patch& patch, int head) {
+    return static_cast<double>(static_cast<float>(ud::GroupEnd(patch, head) - head + 1) * ud::kSegmentMs - ud::kMarginMs);
+}
+
+/// A loop's note - numerator/denominator of a whole note - at `bpm`, halved as often as it takes to fit `longest`: the
+/// rule of memory (3.5), by this check's own reading.
+double FittedMs(int numerator, int denominator, double bpm, double longest, int* halvings = nullptr) {
+    double ms = 240000.0 * numerator / denominator / bpm;
+    int count = 0;
+    while (ms > longest && count < 16) {
+        ms *= 0.5;
+        ++count;
+    }
+    if (halvings != nullptr) *halvings = count;
+    return ms;
+}
+
+/// A patch made to show its echoes: no feedback, no modulation, no filters, no dry sound, every line at full level in
+/// the middle and taking the input - each sounding line one echo of an impulse, at its TAP of its group's loop.
+ud::Patch Probe(ud::Patch patch) {
+    for (ud::BandParams& band : patch.band) {
+        band.input_on = true;
+        band.phase_reverse = false;
+        band.feedback = 0.0f;
+        band.depth = 0.0f;
+        band.low_cut = 0.0f;
+        band.high_cut = 0.0f;
+        band.pan = 0.0f;
+        band.level = 10.0f;
+    }
+    patch.effect_level = 10.0f;
+    patch.direct_level = 0.0f;
+    patch.direct_pan = 0.0f;
+    return patch;
+}
+
+/// Where the impulse goes in: 2 s in at 48 kHz. The patch is loaded at its own tempo and goes to the host's with the
+/// first block: its loops glide there (40 ms a step of e, ud_engine.h) and are still long before the impulse.
+constexpr int kImpulseAt = 96000;
+
+Stereo Impulse(double rate, double seconds) {
+    Stereo in;
+    in.Resize(static_cast<std::size_t>(rate * seconds));
+    in.left[kImpulseAt] = 0.5f;
+    in.right[kImpulseAt] = 0.5f;
+    return in;
+}
+
+/// The echoes heard: the samples where |left| + |right| peaks above 1 % of its loudest, counted from the impulse.
+std::vector<int> Echoes(const Stereo& out) {
+    std::vector<double> sum(out.size());
+    double loudest = 0.0;
+    for (std::size_t at = 0; at < out.size(); ++at) {
+        sum[at] = std::fabs(out.left[at]) + std::fabs(out.right[at]);
+        loudest = std::max(loudest, sum[at]);
+    }
+    std::vector<int> echoes;
+    for (std::size_t at = 1; at + 1 < sum.size(); ++at) {
+        if (sum[at] > 0.01 * loudest && sum[at] >= sum[at - 1] && sum[at] > sum[at + 1]) {
+            echoes.push_back(static_cast<int>(at) - kImpulseAt);
+        }
+    }
+    return echoes;
+}
+
+/// The echoes a factory patch's lines should give at `bpm` with Host sync, in samples at `rate`: each sounding line's
+/// TAP of its group's loop - the note of the loop at that tempo, halved to fit (3.5) - and the halvings of each loop.
+std::vector<double> ExpectedEchoes(const factory_tempo::Record& record, const ud::Patch& patch, double bpm, double rate, int* halved = nullptr) {
+    std::vector<double> echoes;
+    int halvings_all = 0;
+    for (int loop = 0; loop < record.loops; ++loop) {
+        const int head = record.loop[loop].band;
+        int halvings = 0;
+        const double ms = FittedMs(record.loop[loop].numerator, record.loop[loop].denominator, bpm, LongestMs(patch, head), &halvings);
+        halvings_all += halvings;
+        for (int band = head; band <= ud::GroupEnd(patch, head) && band < ud::kBands; ++band) {
+            if (patch.band[band].on) echoes.push_back(static_cast<double>(patch.band[band].tap) / 100.0 * ms * rate / 1000.0);
+        }
+    }
+    if (halved != nullptr) *halved = halvings_all;
+    return echoes;
+}
+
+/// Each echo expected heard within a sample of where it should be, and nothing heard elsewhere: what is out of place.
+std::string EchoesApart(const std::vector<int>& heard, const std::vector<double>& expected) {
+    std::string apart;
+    for (const double want : expected) {
+        bool found = false;
+        for (const int echo : heard) found = found || std::fabs(echo - want) <= 1.0;
+        if (!found) apart += " missing " + std::to_string(static_cast<long long>(std::lround(want)));
+    }
+    for (const int echo : heard) {
+        bool wanted = false;
+        for (const double want : expected) wanted = wanted || std::fabs(echo - want) <= 1.5;
+        if (!wanted) apart += " stray " + std::to_string(echo);
+    }
+    return apart;
+}
+
+/// The heard echo nearest `want`, in samples.
+int NearestEcho(const std::vector<int>& heard, double want) {
+    int best = -1;
+    for (const int echo : heard) {
+        if (best < 0 || std::fabs(echo - want) < std::fabs(best - want)) best = echo;
+    }
+    return best;
+}
+
+/// A factory patch's notes as the state keeps them - the note of each loop's head -, each halved as often as it takes
+/// to fit its group's memory at `bpm` (0: not halved); 0 in `missing` when a halved note is not in the list.
+std::array<unsigned char, 8> FactoryNotes(const factory_tempo::Record& record, const ud::Patch& patch, double bpm = 0.0, bool* missing = nullptr) {
+    std::array<unsigned char, 8> time = {};
+    for (int loop = 0; loop < record.loops; ++loop) {
+        const int head = record.loop[loop].band;
+        int halvings = 0;
+        if (bpm > 0.0) FittedMs(record.loop[loop].numerator, record.loop[loop].denominator, bpm, LongestMs(patch, head), &halvings);
+        const unsigned char note = Note(record.loop[loop].numerator, record.loop[loop].denominator << halvings);
+        if (note == 0 && missing != nullptr) *missing = true;
+        time[static_cast<std::size_t>(head)] = note;
+    }
+    return time;
 }
 
 /// The settings at the end of a state of version 6 whose settings are only Sync to host (length 4): switched.
@@ -270,32 +401,124 @@ int main(int count, char** arguments) {
                without_tempo, same, all, apart.c_str());
     }
 
-    // ---- G03, before the rule of memory (3.5): the rhythmic factory patches on their notes with Host sync - to the bit as
-    // 0.7 plays the same patch kept with the same tempo and notes (an edit of a project, Host sync on), the host at 60 ...
-    // 180 BPM: each loop its note at the host's tempo, the TAPs their percentages ----------------------------------------
+    // ---- G03: the rhythmic factory patches on their notes with Host sync, the host at 60 ... 180 BPM - to the bit as 0.7
+    // plays the same patch kept with the same tempo and notes (an edit of a project, Host sync on), a note too long for
+    // its group's memory halved until it fits (3.5); and each echo, measured, where the note at the host's tempo puts it
+    // (on a patch made to show its echoes: no feedback, no modulation), within a sample ---------------------------------
     {
-        int same = 0, all = 0;
-        std::string apart;
+        int same = 0, all = 0, halved = 0, measured = 0, measured_all = 0;
+        std::string apart, out_of_place;
         for (int at = 0; at < factory_tempo::kRecordCount; ++at) {
             const factory_tempo::Record& record = factory_tempo::kRecords[at];
             const int place = PlaceOfName(std::to_string(record.number));
-            std::array<unsigned char, 8> time = {};
-            for (int loop = 0; loop < record.loops; ++loop) {
-                time[static_cast<std::size_t>(record.loop[loop].band)] = Note(record.loop[loop].numerator, record.loop[loop].denominator);
-            }
+            const ud::Patch& patch = ud::kPedalPatches.patch[place];
             const auto factory = StateBytes(record.number, false, 0, std::vector<ControlBytes>(8), {}, 6, 404, {}, true);
-            const auto kept = StateBytes(record.number, false, 0, std::vector<ControlBytes>(8), {{record.number, ud::kPedalPatches.patch[place]}}, 6,
-                                         404, {}, true, {NotesBytes(static_cast<float>(record.bpm), time)});
+            const ud::Patch probe = Probe(patch);
+            const auto probe_state = StateBytes(record.number, false, 0, std::vector<ControlBytes>(8), {{record.number, probe}}, 6, 404, {}, true,
+                                                {NotesBytes(static_cast<float>(record.bpm), FactoryNotes(record, patch))});
             for (const double bpm : {60.0, 90.0, 120.0, 150.0, 180.0}) {
+                bool missing = false;
+                const auto kept = StateBytes(record.number, false, 0, std::vector<ControlBytes>(8), {{record.number, patch}}, 6, 404, {}, true,
+                                             {NotesBytes(static_cast<float>(record.bpm), FactoryNotes(record, patch, bpm, &missing))});
                 ++all;
-                const bool bits = SameBits(PlayAt(candidate, host, bank, factory, bpm, 6.0, false), PlayAt(v070, host, bank, kept, bpm, 6.0, false));
+                const bool bits = !missing && SameBits(PlayAt(candidate, host, bank, factory, bpm, 6.0, false), PlayAt(v070, host, bank, kept, bpm, 6.0, false));
                 same += bits ? 1 : 0;
                 if (!bits) apart += " " + std::to_string(record.number) + "@" + std::to_string(static_cast<int>(bpm));
+
+                int halvings = 0;
+                const std::vector<double> expected = ExpectedEchoes(record, patch, bpm, 48000.0, &halvings);
+                halved += halvings > 0 ? 1 : 0;
+                const Stereo impulse = Impulse(48000.0, 8.5);
+                const std::string echoes_apart = EchoesApart(Echoes(PlayAt(candidate, host, bank, probe_state, bpm, 8.5, true, 48000.0, &impulse)), expected);
+                ++measured_all;
+                measured += echoes_apart.empty() ? 1 : 0;
+                if (!echoes_apart.empty()) out_of_place += " [" + std::to_string(record.number) + "@" + std::to_string(static_cast<int>(bpm)) + ":" + echoes_apart + "]";
             }
         }
-        Report(same == all, "G03 (before the rule of memory) the %d rhythmic factory patches with Host sync, the host at 60, 90, 120, 150, "
-               "180 BPM: on their notes, as 0.7 plays the same patch kept with the same tempo and notes - %d/%d%s",
-               factory_tempo::kRecordCount, same, all, apart.c_str());
+        Report(same == all && measured == measured_all,
+               "G03 the %d rhythmic factory patches with Host sync, the host at 60, 90, 120, 150, 180 BPM: on their notes, as 0.7 plays the same "
+               "patch kept with the same tempo and notes, those too long for the memory halved (%d of them) - %d/%d%s; each echo measured where "
+               "the note at the host's tempo puts it, within a sample, nothing elsewhere %d/%d%s",
+               factory_tempo::kRecordCount, halved, same, all, apart.c_str(), measured, measured_all, out_of_place.c_str());
+    }
+
+    // ---- G04: 722, 723, 832 and 433 - patterns of shape, not of a grid - with Host sync: the echoes, measured, keep the
+    // ratios of their times as the factory's milliseconds have them, within 0.1 % ---------------------------------------
+    {
+        int kept = 0, all = 0;
+        double worst = 0.0;
+        std::string apart;
+        for (const int number : {722, 723, 832, 433}) {
+            const factory_tempo::Record* record = factory_tempo::RecordOf(number);
+            if (record == nullptr) {
+                apart += " " + std::to_string(number) + ": no notes";
+                continue;
+            }
+            const ud::Patch& patch = ud::kPedalPatches.patch[PlaceOfName(std::to_string(number))];
+            const auto probe_state = StateBytes(number, false, 0, std::vector<ControlBytes>(8), {{number, Probe(patch)}}, 6, 404, {}, true,
+                                                {NotesBytes(static_cast<float>(record->bpm), FactoryNotes(*record, patch))});
+            for (const double bpm : {60.0, 90.0, 120.0, 150.0, 180.0}) {
+                const Stereo impulse = Impulse(48000.0, 6.5);
+                const std::vector<int> heard = Echoes(PlayAt(candidate, host, bank, probe_state, bpm, 6.5, true, 48000.0, &impulse));
+                // The lines' times in the factory's milliseconds, and as heard: each against the longest.
+                std::vector<double> factory_ms, heard_ms;
+                const std::vector<double> expected = ExpectedEchoes(*record, patch, bpm, 48000.0);
+                for (int loop = 0, line = 0; loop < record->loops; ++loop) {
+                    const int head = record->loop[loop].band;
+                    for (int band = head; band <= ud::GroupEnd(patch, head) && band < ud::kBands; ++band) {
+                        if (!patch.band[band].on) continue;
+                        const double want = expected[static_cast<std::size_t>(line++)];
+                        if (patch.band[band].tap <= 0.0f) continue;
+                        factory_ms.push_back(static_cast<double>(patch.band[band].tap) / 100.0 * static_cast<double>(patch.band[head].time_ms));
+                        heard_ms.push_back(NearestEcho(heard, want) / 48.0);
+                    }
+                }
+                const std::size_t longest = static_cast<std::size_t>(std::max_element(factory_ms.begin(), factory_ms.end()) - factory_ms.begin());
+                bool good = factory_ms.size() >= 2 && EchoesApart(heard, expected).empty();
+                for (std::size_t line = 0; line < factory_ms.size(); ++line) {
+                    const double off = std::fabs(heard_ms[line] / heard_ms[longest] / (factory_ms[line] / factory_ms[longest]) - 1.0);
+                    worst = std::max(worst, off);
+                    good = good && off <= 0.001;
+                }
+                ++all;
+                kept += good ? 1 : 0;
+                if (!good) apart += " " + std::to_string(number) + "@" + std::to_string(static_cast<int>(bpm));
+            }
+        }
+        Report(kept == all && all == 20, "G04 722, 723, 832, 433 with Host sync at 60 ... 180 BPM: the echoes measured keep the ratios of the "
+               "factory's times within 0.1 %% - %d/%d, at most %.4f %%%s", kept, all, worst * 100.0, apart.c_str());
+    }
+
+    // ---- G07: the rule of memory heard - the factory's loops whose notes do not fit below their limit (3.1: 713, 721, 711,
+    // 632, 513 ...), at 30, 40, 60 and 80 BPM of the host: every echo where the note halved until it fits puts it, within a
+    // sample, nothing past the memory; 0.7 played the note cut at the end of the memory instead -------------------------
+    {
+        int on_grid = 0, all = 0, unlike_cut = 0;
+        std::string seen, apart;
+        for (int at = 0; at < factory_tempo::kRecordCount; ++at) {
+            const factory_tempo::Record& record = factory_tempo::kRecords[at];
+            const ud::Patch& patch = ud::kPedalPatches.patch[PlaceOfName(std::to_string(record.number))];
+            const ud::Patch probe = Probe(patch);
+            const auto probe_state = StateBytes(record.number, false, 0, std::vector<ControlBytes>(8), {{record.number, probe}}, 6, 404, {}, true,
+                                                {NotesBytes(static_cast<float>(record.bpm), FactoryNotes(record, patch))});
+            for (const double bpm : {30.0, 40.0, 60.0, 80.0}) {
+                int halvings = 0;
+                const std::vector<double> expected = ExpectedEchoes(record, patch, bpm, 48000.0, &halvings);
+                if (halvings == 0) continue;
+                const Stereo impulse = Impulse(48000.0, 8.5);
+                const Stereo now = PlayAt(candidate, host, bank, probe_state, bpm, 8.5, true, 48000.0, &impulse);
+                const std::string echoes_apart = EchoesApart(Echoes(now), expected);
+                ++all;
+                on_grid += echoes_apart.empty() ? 1 : 0;
+                unlike_cut += Compare(now, PlayAt(v070, host, bank, probe_state, bpm, 8.5, true, 48000.0, &impulse)).samples > 0 ? 1 : 0;
+                if (seen.find(std::to_string(record.number)) == std::string::npos) seen += " " + std::to_string(record.number);
+                if (!echoes_apart.empty()) apart += " [" + std::to_string(record.number) + "@" + std::to_string(static_cast<int>(bpm)) + ":" + echoes_apart + "]";
+            }
+        }
+        Report(all > 0 && on_grid == all && unlike_cut == all,
+               "G07 the factory's notes too long for their memory (%s) at 30, 40, 60, 80 BPM of the host: every echo, measured, where the note "
+               "halved until it fits puts it, within a sample, nothing past the memory %d/%d; not 0.7's note cut at the memory's end %d/%d%s",
+               seen.c_str(), on_grid, all, unlike_cut, all, apart.c_str());
     }
 
     // ---- G08: what is kept is read as it was kept ----------------------------------------------------------------------------

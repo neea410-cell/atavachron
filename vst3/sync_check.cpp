@@ -1,0 +1,429 @@
+// sync_check: 0.8's actions of time on the plug-in's own code, without its window - In time (3.2, G05), Snap to grid
+// (3.3, G06), the rule of memory (3.5, G07), Revert of a factory patch (3.9, G15) and Host sync switched on in the
+// window (3.4, G17). What the plug-in should choose is worked out here again, by this check's own means.
+//
+//   sync_check <folder>        (its own user bank in <folder>; the user's real one is never touched)
+#define ATAVACHRON_BANK_CHECK
+#include "multitap_vst3.cpp"
+
+#include <cstdio>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+int passed = 0, failed = 0;
+void Report(bool good, const char* format, ...) {
+    char line[1024];
+    va_list arguments;
+    va_start(arguments, format);
+    std::vsnprintf(line, sizeof(line), format, arguments);
+    va_end(arguments);
+    std::printf("%s  %s\n", good ? "ok  " : "FAIL", line);
+    std::fflush(stdout);
+    (good ? passed : failed) += 1;
+}
+
+struct Fraction {
+    int numerator, denominator;
+    double Wholes() const { return static_cast<double>(numerator) / denominator; }
+};
+
+/// The notes In time may choose, by this check's reading of 3.2: straight, dotted and triplet from 1 to 1/64, 2, 3, 4,
+/// and the multiples of the grid's step up to a whole note.
+std::vector<Fraction> MusicalNotes(Fraction step) {
+    std::vector<Fraction> notes = {{2, 1}, {3, 1}, {4, 1}};
+    for (int denominator = 1; denominator <= 64; denominator *= 2) {
+        notes.push_back({1, denominator});
+        notes.push_back({3, 2 * denominator});
+        notes.push_back({2, 3 * denominator});
+    }
+    for (int k = 1; static_cast<double>(k) * step.Wholes() <= 1.0 + 1e-12; ++k) {
+        notes.push_back({k * step.numerator, step.denominator});
+    }
+    return notes;
+}
+
+/// The nearest of them to `ms` at `bpm` by ratio, no longer than `longest`.
+Fraction Nearest(double ms, double bpm, Fraction step, double longest) {
+    Fraction best{0, 1};
+    double distance = 1e9;
+    for (const Fraction& note : MusicalNotes(step)) {
+        const double length = note.Wholes() * 240000.0 / bpm;
+        const double apart = std::fabs(std::log(length / ms));
+        if (length <= longest && apart < distance - 1e-12) {
+            best = note;
+            distance = apart;
+        }
+    }
+    return best;
+}
+
+int IndexOf(Fraction note) { return NoteOfFraction(note.numerator, note.denominator); }
+
+bool SameDraft(Plugin& plugin, int place, const ud::Patch& patch, const Tempo& tempo) {
+    return SamePatch(plugin.patch_view(place), patch) && SameTempo(plugin.tempo_view(place), tempo);
+}
+
+ud::Patch PatchOf(const char* number) { return FactoryPatch(PlaceOfNumber(std::atoi(number))); }
+
+}  // namespace
+
+int main(int count, char** arguments) {
+    if (count != 2) {
+        std::printf("sync_check <folder>\n");
+        return 2;
+    }
+    const fs::path folder = fs::absolute(arguments[1]);
+    fs::create_directories(folder);
+    const fs::path bank = folder / "user.bank";
+    fs::remove(bank);
+    fs::remove(fs::path(bank.string() + ".bak"));
+#if defined(_WIN32)
+    SetEnvironmentVariableW(L"MULTITAP_USER_BANK", bank.wstring().c_str());
+#else
+    setenv("MULTITAP_USER_BANK", bank.string().c_str(), 1);
+#endif
+
+    // The bank: U1 eight single lines in milliseconds at 120 (422's), one of them 50 ms - shorter than 1/32; U2 712's
+    // loop of 2400 ms at 100 BPM (a whole note there) and its five TAPs; U3 one line of 333.3 ms at 120 (a quarter
+    // triplet); U4 mixed - a loop on a note, another in milliseconds.
+    ud::Patch u1 = PatchOf("422");
+    u1.band[7].time_ms = 50.0f;
+    ud::Patch u3 = PatchOf("422");
+    for (int band = 1; band < ud::kBands; ++band) u3.band[band].on = false;
+    u3.band[0].time_ms = 333.33334f;
+    ud::Patch u4 = PatchOf("721");
+    Tempo tempo_120;
+    Tempo tempo_100;
+    tempo_100.bpm = 100.0f;
+    Tempo mixed;
+    mixed.bpm = 140.0f;
+    mixed.time[0] = static_cast<std::uint8_t>(NoteOfFraction(1, 2));
+    u4.band[2].time_ms = 432.0f;
+    {
+        UserBank written;
+        bool known = false;
+        std::uint64_t stamp = 0;
+        const struct { int index; const wchar_t* name; const ud::Patch& patch; const Tempo& tempo; } slots[] = {
+            {0, L"Eight lines", u1, tempo_120}, {1, L"Whole loop", PatchOf("712"), tempo_100}, {2, L"Triplet", u3, tempo_120}, {3, L"Mixed", u4, mixed}};
+        bool all = true;
+        for (const auto& slot : slots) {
+            UserSlot request{true, slot.name, slot.patch, slot.tempo};
+            all = all && ChangeBank(bank.wstring(), known, slot.index, UserSlot{}, BankAction::Save, request, written, stamp) == BankResult::Ok;
+        }
+        Report(all, "the check's own bank written: U1 eight lines in ms, U2 712's loop at 100 BPM, U3 a quarter triplet, U4 mixed");
+    }
+    auto plugin = std::make_unique<Plugin>();
+    const int user1 = kFactoryPlaces, user2 = kFactoryPlaces + 1, user3 = kFactoryPlaces + 2, user4 = kFactoryPlaces + 3;
+    const auto load = [&](int place) {
+        plugin->LoadPresetInWindow(place);
+        plugin->EndStep();
+        return plugin->shown_place() == place;
+    };
+
+    // ---- G05: In time on a user patch ----------------------------------------------------------------------------------
+    {
+        load(user1);
+        const ud::Patch before = plugin->patch_view(user1);
+        const Tempo tempo_before = plugin->tempo_view(user1);
+        const bool clean = !plugin->edited(user1);
+        const auto change = plugin->InTimeInWindow();
+        plugin->EndStep();
+        const Tempo& tempo = plugin->tempo_view(user1);
+        int right = 0, short_kept = 0;
+        std::string notes;
+        for (int band = 0; band < ud::kBands; ++band) {
+            const double ms = before.band[band].time_ms;
+            if (ms < 62.5) {
+                short_kept += tempo.time[band] == 0 && plugin->patch_view(user1).band[band].time_ms == before.band[band].time_ms ? 1 : 0;
+                continue;
+            }
+            const Fraction want = Nearest(ms, 120.0, {1, 16}, LongestTimeMs(before, band));
+            right += tempo.time[band] == IndexOf(want) ? 1 : 0;
+            char one[48];
+            std::snprintf(one, sizeof(one), " %.0f>%d/%d", ms, want.numerator, want.denominator);
+            notes += one;
+        }
+        const bool edited = plugin->edited(user1);
+        const bool undone = plugin->Traverse(false) && SameDraft(*plugin, user1, before, tempo_before) && !plugin->edited(user1);
+        const bool redone = plugin->Traverse(true) && SameTempo(plugin->tempo_view(user1), tempo);
+        plugin->Traverse(false);
+        Report(clean && right == 7 && short_kept == 1 && edited && change.lines == 7 && undone && redone,
+               "G05 In time on U1 (eight lines in ms at 120 BPM): the seven loops of 1/32 or longer on the nearest musical notes at the "
+               "patch's tempo (%d/7:%s), the one of 50 ms kept (%d); the preset edited (%d); %d lines moved, at most %.1f ms; one Undo "
+               "gives it back as it was, to the bit (%d); Redo again (%d)",
+               right, notes.c_str(), short_kept, edited, change.lines, static_cast<double>(change.largest_ms), undone, redone);
+    }
+
+    // ---- G06: Snap to grid ---------------------------------------------------------------------------------------------
+    {
+        load(user2);
+        const ud::Patch before = plugin->patch_view(user2);
+        const Tempo tempo_before = plugin->tempo_view(user2);
+        plugin->GridInWindow(16, false);
+        const auto change = plugin->SnapInWindow();
+        plugin->EndStep();
+        const ud::Patch& after = plugin->patch_view(user2);
+        const Tempo& tempo = plugin->tempo_view(user2);
+        int exact = 0, kept = 0, sounding = 0;
+        std::string taps;
+        for (int band = 0; band < ud::kBands; ++band) {
+            if (!before.band[band].on) continue;
+            const float tap = before.band[band].tap;
+            if (tap <= 0.0f || tap >= 100.0f) {
+                kept += after.band[band].tap == tap ? 1 : 0;
+                continue;
+            }
+            ++sounding;
+            const int k = static_cast<int>(std::lround(tap / 100.0 * 16.0));
+            exact += after.band[band].tap == static_cast<float>(100.0 * k / 16.0) && tempo.tap[band] == 0 ? 1 : 0;
+            char one[40];
+            std::snprintf(one, sizeof(one), " %.1f>%d/16", static_cast<double>(tap), k);
+            taps += one;
+        }
+        const bool loop_note = tempo.time[0] == IndexOf({1, 1}) && tempo.bpm == 100.0f;
+        const bool undone = plugin->Traverse(false) && SameDraft(*plugin, user2, before, tempo_before);
+        plugin->GridInWindow(8, true);              // a grid of 1/8 triplets: 1/12 - a whole holds 12
+        plugin->SnapInWindow();
+        plugin->EndStep();
+        int triplets = 0;
+        for (int band = 0; band < ud::kBands; ++band) {
+            const float tap = before.band[band].tap;
+            if (!before.band[band].on || tap <= 0.0f || tap >= 100.0f) continue;
+            triplets += plugin->patch_view(user2).band[band].tap == static_cast<float>(100.0 * std::lround(tap / 100.0 * 12.0) / 12.0) ? 1 : 0;
+        }
+        plugin->Traverse(false);
+        // A loop of a quarter triplet on a grid of 1/16: no whole number of steps - refused, nothing changed, no step.
+        load(user3);
+        const ud::Patch triplet_before = plugin->patch_view(user3);
+        const Tempo triplet_tempo = plugin->tempo_view(user3);
+        plugin->GridInWindow(16, false);
+        const bool could_undo = plugin->CanUndo();
+        const int steps_before = plugin->HistoryCount(false);
+        const auto refused = plugin->SnapInWindow();
+        plugin->EndStep();
+        const bool refused_well = refused.refused != nullptr && SameDraft(*plugin, user3, triplet_before, triplet_tempo)
+            && plugin->HistoryCount(false) == steps_before && could_undo == plugin->CanUndo();
+        Report(loop_note && exact == sounding && sounding == 4 && kept == 1 && change.lines >= 4 && undone && triplets == 4 && refused_well,
+               "G06 Snap to grid on U2 (712's loop, 2400 ms at 100 BPM): the loop onto a whole note first (%d), the TAPs on k/16 of it "
+               "exactly %d/%d (%s), 0 %% kept (%d); one Undo gives it back (%d); on 1/8 triplets k/12 %d/4; a loop of a quarter triplet "
+               "on 1/16: refused - \"%ls\" - nothing changed, no step (%d)",
+               loop_note, exact, sounding, taps.c_str(), kept, undone, triplets, refused.refused != nullptr ? refused.refused : L"-", refused_well);
+    }
+
+    // ---- G07: the rule of memory, on the factory's notes -----------------------------------------------------------------
+    {
+        int halved = 0, all = 0, fits = 0, fits_all = 0;
+        std::string seen;
+        for (int at = 0; at < factory_tempo::kRecordCount; ++at) {
+            const factory_tempo::Record& record = factory_tempo::kRecords[at];
+            const int place = PlaceOfNumber(record.number);
+            const ud::Patch& patch = FactoryPatch(place);
+            const Tempo tempo = FactoryTempo(place);
+            for (const double bpm : {30.0, 40.0, 60.0, 80.0, 100.0, 140.0, 180.0}) {
+                const ud::Patch played = Resolve(patch, tempo, bpm, place);
+                for (int loop = 0; loop < record.loops; ++loop) {
+                    const int band = record.loop[loop].band;
+                    const double note = 240000.0 * record.loop[loop].numerator / record.loop[loop].denominator / bpm;
+                    const double longest = LongestTimeMs(patch, band);
+                    if (note <= longest) {
+                        ++fits_all;
+                        fits += played.band[band].time_ms == static_cast<float>(note) ? 1 : 0;
+                        continue;
+                    }
+                    ++all;
+                    double want = note;
+                    int halvings = 0;
+                    while (want > longest) {
+                        want *= 0.5;
+                        ++halvings;
+                    }
+                    const bool good = played.band[band].time_ms == static_cast<float>(want);
+                    halved += good ? 1 : 0;
+                    if (!good || seen.size() < 140) {
+                        char one[64];
+                        std::snprintf(one, sizeof(one), " %d@%.0f:%.0f/%d", record.number, bpm, note, 1 << halvings);
+                        if (!good || record.number == 713 || record.number == 632) seen += one;
+                    }
+                }
+            }
+        }
+        // A TAP on a note keeps its place in the loop halved: 713 at 60 BPM, its loop of a dotted whole (6000 ms) halved to
+        // 3000, a TAP of a quarter (1000 ms) halved with it to 500 - a sixth of the loop, as a quarter is of a dotted whole.
+        const int rhythm3 = PlaceOfNumber(713);
+        Tempo tap_note = FactoryTempo(rhythm3);
+        tap_note.tap[1] = static_cast<std::uint8_t>(NoteOfFraction(1, 4));
+        const ud::Patch with_tap = Resolve(FactoryPatch(rhythm3), tap_note, 60.0, rhythm3);
+        const bool tap_halved = with_tap.band[0].time_ms == 3000.0f && with_tap.band[1].tap == static_cast<float>(100.0 * 500.0 / 3000.0);
+        // A user's note too long is cut as before (the author decides: G08): U4's loop of 1/2 at 30 BPM.
+        const ud::Patch u4_played = Resolve(u4, mixed, 30.0, user4);
+        const bool user_cut = u4_played.band[0].time_ms == LongestTimeMs(u4, 0);
+        Report(halved == all && all > 0 && fits == fits_all && tap_halved && user_cut,
+               "G07 the factory's loops on notes at 30 ... 180 BPM: a note too long for its group's memory halved until it fits %d/%d "
+               "(%s ...), the others the note itself %d/%d; a TAP on a note halved with its loop (713 at 60: loop %.1f ms, TAP %.4f %%) (%d); "
+               "a user's note too long still cut at the memory's end (%d) - the author decides",
+               halved, all, seen.c_str(), fits, fits_all, static_cast<double>(with_tap.band[0].time_ms), static_cast<double>(with_tap.band[1].tap),
+               tap_halved, user_cut);
+    }
+
+    // ---- 3.2: In time on an edit of a rhythmic factory patch kept by an old project (120, no notes), and on one of
+    // Allan Holdsworth's patches - saved to a user slot, the factory's data untouched (G02) --------------------------------
+    {
+        const int rhythm5 = PlaceOfNumber(732);
+        load(rhythm5);
+        plugin->NoteInWindow(0, Field::Time, 0);    // what a project of 0.6 or 0.7 keeps of it: no notes - its loop at
+        plugin->EndStep();                          // 1150 ms, as a number ...
+        plugin->TempoInWindow(120.0f);              // ... and 120
+        plugin->EndStep();
+        const bool as_old = plugin->edited(rhythm5) && plugin->tempo_view(rhythm5).time[0] == 0 && plugin->patch_view(rhythm5).band[0].time_ms == 1150.0f;
+        plugin->InTimeInWindow();
+        plugin->EndStep();
+        const Tempo factory_tempo = FactoryTempo(rhythm5);
+        const bool factory_again = SameDraft(*plugin, rhythm5, FactoryPatch(rhythm5), factory_tempo) && !plugin->edited(rhythm5)
+            && Resolve(plugin->patch_view(rhythm5), plugin->tempo_view(rhythm5), factory_tempo.bpm, rhythm5).band[0].time_ms == 1150.0f;
+        // 732 with a note of the user's (1/4 instead of its 1/2): in time already - In time changes nothing, no step.
+        plugin->NoteInWindow(0, Field::Time, NoteOfFraction(1, 4));
+        plugin->EndStep();
+        const ud::Patch own_note = plugin->patch_view(rhythm5);
+        const Tempo own_tempo = plugin->tempo_view(rhythm5);
+        const int steps_before = plugin->HistoryCount(false);
+        plugin->InTimeInWindow();
+        plugin->EndStep();
+        const bool own_note_kept = own_tempo.time[0] == NoteOfFraction(1, 4) && SameDraft(*plugin, rhythm5, own_note, own_tempo)
+            && plugin->HistoryCount(false) == steps_before;
+        plugin->RevertInWindow(rhythm5);
+        plugin->EndStep();
+
+        int holdsworth = -1;
+        for (int place = 0; place < 27 && holdsworth < 0; ++place) {
+            const ud::Patch& patch = FactoryPatch(place);
+            for (int band = 0; band < ud::kBands; ++band) {
+                if (ud::GroupHead(patch, band) == band && GroupSounds(patch, band) && patch.band[band].time_ms >= 62.5f) holdsworth = place;
+            }
+        }
+        bool applied = false, saved = false, untouched = false;
+        if (holdsworth >= 0) {
+            const ud::Patch factory = FactoryPatch(holdsworth);
+            load(holdsworth);
+            const auto change = plugin->InTimeInWindow();
+            plugin->EndStep();
+            applied = change.lines > 0 && plugin->edited(holdsworth) && AnyNote(plugin->tempo_view(holdsworth));
+            const Tempo with_notes = plugin->tempo_view(holdsworth);
+            const ud::Patch with_patch = plugin->patch_view(holdsworth);
+            const int slot = kFactoryPlaces + 9;
+            saved = plugin->SaveInWindow(holdsworth, slot, L"In time") && plugin->user_used(slot)
+                && SameTempo(plugin->StoredTempo(slot), with_notes) && SamePatch(plugin->Stored(slot), with_patch);
+            load(holdsworth);
+            untouched = SamePatch(FactoryPatch(holdsworth), factory) && SameDraft(*plugin, holdsworth, factory, Tempo{}) && !plugin->edited(holdsworth);
+        }
+        Report(as_old && factory_again && own_note_kept && holdsworth >= 0 && applied && saved && untouched,
+               "3.2 In time on 732 kept by an old project (120 BPM, its loop 1150 ms as a number) (%d): the factory's note and tempo again, "
+               "1150 ms at that tempo, not edited (%d); on 732 with the user's note 1/4: nothing changes, no step (%d); on Holdsworth's %d: "
+               "its loops onto notes, edited (%d), saved to U10 with them (%d), the factory's patch as it was - no tempo, no notes (%d)",
+               as_old, factory_again, own_note_kept, holdsworth >= 0 ? NumberOf(holdsworth) : 0, applied, saved, untouched);
+    }
+
+    // ---- G15: Revert of a factory patch ------------------------------------------------------------------------------------
+    {
+        const int rhythm5 = PlaceOfNumber(732);
+        load(rhythm5);
+        const ud::Patch factory = FactoryPatch(rhythm5);
+        const Tempo factory_tempo = FactoryTempo(rhythm5);
+        const bool loaded_as_factory = SameDraft(*plugin, rhythm5, factory, factory_tempo) && !plugin->edited(rhythm5);
+        plugin->EditInWindow(3, Field::Tap, 40.0f, true, true);       // snapped back to 37.5 % below ...
+        plugin->EndStep();
+        plugin->EditInWindow(0, Field::Feedback, 7.0f, true, true);   // ... this edit stays
+        plugin->EndStep();
+        plugin->GridInWindow(32, false);
+        plugin->SnapInWindow();
+        plugin->EndStep();
+        const ud::Patch edited = plugin->patch_view(rhythm5);
+        const Tempo edited_tempo = plugin->tempo_view(rhythm5);
+        const bool was_edited = plugin->edited(rhythm5);
+        plugin->RevertInWindow(rhythm5);
+        plugin->EndStep();
+        const bool reverted = SameDraft(*plugin, rhythm5, factory, factory_tempo) && !plugin->edited(rhythm5);
+        const bool one_step = plugin->Traverse(false) && SameDraft(*plugin, rhythm5, edited, edited_tempo);
+        plugin->Traverse(true);
+        Report(loaded_as_factory && was_edited && reverted && one_step,
+               "G15 732 loaded: the factory's patch, its tempo %.2f and note (%d); a TAP and FEEDBACK edited, snapped to 1/32 (%d); Revert: the "
+               "factory's values, tempo and notes, not edited (%d); one Undo back to the edit (%d)",
+               static_cast<double>(factory_tempo.bpm), loaded_as_factory, was_edited, reverted, one_step);
+    }
+
+    // ---- G17: Host sync switched on in the window ------------------------------------------------------------------------
+    {
+        plugin->GridInWindow(16, false);
+        load(user1);
+        const ud::Patch before = plugin->patch_view(user1);
+        const Tempo tempo_before = plugin->tempo_view(user1);
+        const bool sync_before = plugin->sync_host();
+        plugin->SyncInWindow(true);
+        plugin->EndStep();
+        int on_notes = 0;
+        for (int band = 0; band < ud::kBands; ++band) {
+            if (before.band[band].time_ms >= 62.5f) on_notes += plugin->tempo_view(user1).time[band] != 0 ? 1 : 0;
+        }
+        const bool short_kept = plugin->tempo_view(user1).time[7] == 0;
+        const bool synced = plugin->sync_host();
+        const bool undone = plugin->Traverse(false) && SameDraft(*plugin, user1, before, tempo_before) && plugin->sync_host() == sync_before;
+        // Nothing moves: loaded with Host sync on, another preset chosen, Host sync off.
+        plugin->SyncInWindow(true);
+        plugin->EndStep();
+        load(user4);
+        const bool mixed_kept = SameTempo(plugin->tempo_view(user4), mixed) && plugin->patch_view(user4).band[2].time_ms == 432.0f;
+        const Tempo user1_now = plugin->tempo_view(user1);
+        plugin->SyncInWindow(false);
+        plugin->EndStep();
+        const bool off_keeps = SameTempo(plugin->tempo_view(user1), user1_now) && SameTempo(plugin->tempo_view(user4), mixed);
+        // An edit of 732 on its notes at a tempo of the user's (110): in time already - Host sync on moves nothing, the
+        // tempo stays the user's.
+        const int rhythm5 = PlaceOfNumber(732);
+        load(rhythm5);
+        plugin->TempoInWindow(110.0f);
+        plugin->EndStep();
+        const ud::Patch at_110 = plugin->patch_view(rhythm5);
+        const Tempo tempo_110 = plugin->tempo_view(rhythm5);
+        plugin->SyncInWindow(true);
+        plugin->EndStep();
+        const bool user_tempo_kept = tempo_110.bpm == 110.0f && SameDraft(*plugin, rhythm5, at_110, tempo_110);
+        plugin->SyncInWindow(false);
+        plugin->EndStep();
+        plugin->RevertInWindow(rhythm5);
+        plugin->EndStep();
+        // The factory's others stay: 011 (Holdsworth) and 732 (already on its notes).
+        bool factory_kept = true;
+        std::string moved;
+        for (const int number : {11, 233, 732, 711, 431}) {
+            const int place = PlaceOfNumber(number);
+            load(place);
+            const ud::Patch patch = plugin->patch_view(place);
+            const Tempo tempo = plugin->tempo_view(place);
+            plugin->SyncInWindow(true);
+            plugin->EndStep();
+            const bool kept = SameDraft(*plugin, place, patch, tempo) && !plugin->edited(place);
+            if (!kept) {
+                moved += " " + std::to_string(number) + (SamePatch(plugin->patch_view(place), patch) ? "" : ": patch")
+                    + (SameTempo(plugin->tempo_view(place), tempo) ? "" : ": tempo") + (plugin->edited(place) ? ": edited" : "");
+            }
+            factory_kept = factory_kept && kept;
+            plugin->SyncInWindow(false);
+            plugin->EndStep();
+        }
+        Report(!sync_before && synced && on_notes == 7 && short_kept && undone && mixed_kept && off_keeps && user_tempo_kept && factory_kept,
+               "G17 Host sync switched on in the window on U1 (ms): its seven loops of 1/32 or longer onto notes, the short one kept "
+               "(%d/7, %d); one Undo gives back Host sync off and the milliseconds (%d); loading U4 with Host sync on moves nothing (%d); "
+               "Host sync off moves nothing (%d); 732 on its notes at the user's 110 BPM: nothing moves, the tempo stays (%d); 011, 233, "
+               "732, 711 and 431 stay as they are (%d%s)",
+               on_notes, short_kept, undone, mixed_kept, off_keeps, user_tempo_kept, factory_kept, moved.c_str());
+    }
+
+    plugin.reset();
+    std::printf("%d checks passed, %d failed\n", passed, failed);
+    return failed == 0 ? 0 : 1;
+}
