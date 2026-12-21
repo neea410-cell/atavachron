@@ -379,12 +379,16 @@ class Unit {
         return shown.steps > 0 ? static_cast<float>(std::lround(normalized * shown.steps)) : static_cast<float>(normalized);
     }
 
-    /// A parameter set: kept for GetParameter, handed to process() at the next block, shown in the window.
+    /// A parameter set: kept for GetParameter, handed to process() at the next block, shown in the window. The slot's
+    /// count of writes is odd while it is written and moves on with each write: RefreshValues sees a value the host sets
+    /// meanwhile, whatever the order its stores are seen in.
     void Set(const Shown& shown, float value, bool tell_listeners) {
         const int slot = shown.index;
-        values_[slot].store(value, std::memory_order_relaxed);
+        writes_[slot].fetch_add(1, std::memory_order_acq_rel);
+        values_[slot].store(value, std::memory_order_release);     // seen with it: the count already moved
         pending_[slot].store(true, std::memory_order_release);
         to_show_[slot].store(true, std::memory_order_release);
+        writes_[slot].fetch_add(1, std::memory_order_release);
         if (tell_listeners) {
             Notify(shown.id);
         }
@@ -428,24 +432,38 @@ class Unit {
         }
         bypass_ = controller_->lpVtbl->getParamNormalized(controller_, kBypassParameter) >= 0.5;
     }
-    /// The plug-in has changed Morph of its own (restartComponent with kParamValuesChanged: Capture, Use A/B, a demo or
-    /// Undo, 0.7): the host's value follows the controller's and its listeners are told - Logic then shows and records
-    /// where Morph is. The processor has it already. Morph alone: the plug-in moves no other parameter without telling
-    /// the host by an edit, and LEVEL's value in the controller is its step's, not the host's. A value the host has
-    /// just set and the window not yet shown is newer and stays - also one set while this looks (compare and swap).
+    /// The plug-in has changed Morph of its own (restartComponent with kParamValuesChanged: Capture, Use A/B, a demo,
+    /// 0.7): the host's value follows the controller's and its listeners are told - Logic then shows and records where
+    /// Morph is. The processor has it already. Morph alone: the plug-in moves no other parameter without telling the host
+    /// by an edit, and LEVEL's value in the controller is its step's, not the host's. A value the host has just set and
+    /// the window not yet shown is newer and stays - also one the host sets while this looks: the slot's count of writes
+    /// (Set) is read before and after; if it moved, what the host wrote is put back and handed to the processor again.
     void RefreshValues() {
         const Shown* morph = Find(kMorphParameter);
         if (morph == nullptr) {
             return;
         }
-        float before = values_[morph->index].load(std::memory_order_acquire);
-        if (pending_[morph->index].load(std::memory_order_acquire) || to_show_[morph->index].load(std::memory_order_acquire)) {
+        const int slot = morph->index;
+        const std::uint32_t writes = writes_[slot].load(std::memory_order_acquire);
+        if ((writes & 1u) != 0) {
+            return;                                 // the host is setting it just now: its value is the newer
+        }
+        const float before = values_[slot].load(std::memory_order_acquire);
+        if (pending_[slot].load(std::memory_order_acquire) || to_show_[slot].load(std::memory_order_acquire)) {
             return;
         }
         const float value = FromNormalized(*morph, controller_->lpVtbl->getParamNormalized(controller_, morph->id));
-        if (value != before && values_[morph->index].compare_exchange_strong(before, value, std::memory_order_acq_rel)) {
-            Notify(morph->id);
+        float seen = before;
+        if (value == before || !values_[slot].compare_exchange_strong(seen, value, std::memory_order_acq_rel)) {
+            return;
         }
+        if (writes_[slot].load(std::memory_order_acquire) != writes) {
+            float mine = value;
+            values_[slot].compare_exchange_strong(mine, before, std::memory_order_acq_rel);
+            pending_[slot].store(true, std::memory_order_release);
+            return;
+        }
+        Notify(morph->id);
     }
 
     // ---- what the window's edits tell the host (the VST3 component handler) -----------------------------------------
@@ -1344,6 +1362,7 @@ class Unit {
     std::atomic<float> values_[kParameterCount];
     std::atomic<bool> pending_[kParameterCount];
     std::atomic<bool> to_show_[kParameterCount] = {};
+    std::atomic<std::uint32_t> writes_[kParameterCount] = {};     // Set's writes, a slot each (RefreshValues)
     std::atomic<bool> pending_bypass_{false}, bypass_to_show_{false};
     bool bypass_ = false;
     bool initialized_ = false, offline_ = false;
