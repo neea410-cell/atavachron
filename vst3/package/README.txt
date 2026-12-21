@@ -19,6 +19,8 @@ WHAT'S NEW IN 0.7.0
   toe B) instead of macros.
 - Different from 0.6: Morph no longer moves the macro controls; they keep their own lanes.
   Host sync stays the plug-in's setting while Morph moves (0.6 took it from the end).
+  Dragging the Morph bar or a sweep is no longer a step of undo, as with a knob in the host,
+  and undo / redo never move Morph: they bring back edits, the ends and the switches.
 - While Morph moves, the instance needs more processor time (plan for up to twice; about a
   third more measured with every line changing); standing still it costs nothing.
 - Projects of earlier versions open with the same sound. A 0.7 project opens in 0.6 with all that
