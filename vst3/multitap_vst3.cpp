@@ -1928,6 +1928,13 @@ ExpressionPlan PlanOf(int place, int scene, unsigned tagged) {
     return plan;
 }
 
+/// The prototype of 3.6 (the author's decision 5.3; G16): with Host sync, a factory preset whose Expression is the sheet's
+/// "Tempo" (631, 711 .. 732) and whose loops are notes plays them at the host's tempo times 2^(2e-1) - x1/2 at the heel, the
+/// host's own at the middle, x2 at the toe - and its Delay Time macro stands still meanwhile. Without Host sync, or with
+/// loops in milliseconds (631 as the factory has it), Expression moves Delay Time as before.
+bool IsTempoRecipe(const ExpressionPlan& plan) { return plan.recipe != nullptr && std::wcscmp(plan.recipe->name, L"Tempo") == 0; }
+float TempoFactorOf(float position) { return std::exp2(2.0f * WithinF(position, 0.0f, 1.0f) - 1.0f); }
+
 /// Expression on top of whatever else has shaped the sound; at 0.5 nothing changes.
 void ShapeExpression(ud::Patch& patch, const Tempo& tempo, int place, const ExpressionPlan& plan, float position) {
     const float e = 2.f * position - 1.f;
@@ -3616,7 +3623,14 @@ class Plugin {
     /// patch's own.
     float ShownBpm(int place) const {
         const float host = host_bpm();
-        return sync_host() && host > 0.0f ? host : (Locks() & MixHold::Bpm) ? compare_.hold.bpm : tempo_view_[place].bpm;
+        if (sync_host() && host > 0.0f) {
+            return TempoByExpressionShown(place) ? host * TempoFactorOf(shown_expression()) : host;
+        }
+        return (Locks() & MixHold::Bpm) ? compare_.hold.bpm : tempo_view_[place].bpm;
+    }
+    /// The window's TempoByExpression (3.6): Expression the shown preset's tempo.
+    bool TempoByExpressionShown(int place) const {
+        return sync_host() && host_bpm() > 0.0f && IsTempoRecipe(expression_plan(place)) && AnyNote(tempo_view_[place]);
     }
 
     /// A band's TIME, TAP or SPEED becomes a note - or a number again (`note` 0). TIME and TAP keep, as numbers, what the
@@ -4348,7 +4362,8 @@ class Plugin {
         compare_.hold.Apply(now.patch);
         if (!now.playing) {
             PreviewMacros(now.patch, now.tempo, now.place);
-            ShapeExpression(now.patch, now.tempo, now.place, expression_plan(now.place), shown_expression());
+            ShapeExpression(now.patch, now.tempo, now.place, expression_plan(now.place),
+                            TempoByExpressionShown(now.place) ? 0.5f : shown_expression());
         }
         now.edited |= OffsetActive();
         bool same = now.place == seen.place && now.edited == seen.edited && now.playing == seen.playing && SamePatch(now.patch, seen.patch)
@@ -5272,6 +5287,11 @@ class Plugin {
             wchar_t wide[96];
             if (plugin.ExpressionMorphShown()) {
                 WideFormat(wide, 96, L"Morph %d%%", static_cast<int>(std::floor(100.0 * PositionOfNormalized(normalized) + 0.5)));
+                PutWide(text, 128, wide);
+                return Steinberg_kResultOk;
+            }
+            if (plugin.TempoByExpressionShown(plugin.shown_place())) {      // 3.6: the factor on the host's tempo
+                WideFormat(wide, 96, L"Tempo \u00d7%.2f", static_cast<double>(TempoFactorOf(PositionOfNormalized(normalized))));
                 PutWide(text, 128, wide);
                 return Steinberg_kResultOk;
             }
@@ -6209,10 +6229,19 @@ class Plugin {
         next_beat_ = beat + static_cast<double>(frames) * (host > 0.0f ? host : kTempoAtFirst) / 60.0 / (rate > 0.0 ? rate : 48000.0);
     }
 
-    /// The tempo the notes of a place play at: the host's when synced and it gives one, else the patch's own.
+    /// The tempo the notes of a place play at: the host's when synced and it gives one (times Expression's factor where it
+    /// is the preset's "Tempo", 3.6), else the patch's own.
     float PlayBpm(int place) const {
-        if (sync_host_.load(std::memory_order_relaxed) && host_bpm_now_ > 0.0f) return host_bpm_now_;
+        if (sync_host_.load(std::memory_order_relaxed) && host_bpm_now_ > 0.0f) {
+            return place == asked_place_ && TempoByExpression() ? host_bpm_now_ * TempoFactorOf(expression_) : host_bpm_now_;
+        }
         return (mix_audio_.mask & MixHold::Bpm) ? mix_audio_.bpm : tempo_[place].bpm;
+    }
+    /// Expression is the playing preset's tempo (3.6): Host sync with a host's tempo, the sheet's "Tempo", loops on notes,
+    /// Morph not holding the sound.
+    bool TempoByExpression() const {
+        return sync_host_.load(std::memory_order_relaxed) && host_bpm_now_ > 0.0f && !morph_engaged_ && IsTempoRecipe(PlayingPlan())
+            && AnyNote(tempo_[asked_place_]);
     }
 
     /// The tempo and notes of what plays: Morph's blend while it holds the sound, else the preset's.
@@ -6307,7 +6336,7 @@ class Plugin {
         playing_ = morph_engaged_ ? morph_bank_ : bank_[asked_place_];
         const Tempo& tempo = PlayingTempo();
         ShapeVoices(playing_, tempo, asked_place_, control_, position_);
-        ShapeExpression(playing_, tempo, asked_place_, PlayingPlan(), expression_);
+        ShapeExpression(playing_, tempo, asked_place_, PlayingPlan(), TempoByExpression() ? 0.5f : expression_);
         for (int band = 0; band < ud::kBands; ++band) {
             scale_[band] = 1.0f;
         }
@@ -15049,6 +15078,11 @@ class TapView final : public EditorSurface {
                 return {SyncButton(), plugin_.sync_host() ? L"Switch back to the preset's own tempo. Right-click for In time and Snap to grid."
                                                           : L"Follow the DAW tempo and transport. Right-click for In time and Snap to grid."};
             case Spot::Tempo:
+                if (plugin_.TempoByExpressionShown(plugin_.shown_place())) {     // 3.6: the factor on the host's tempo
+                    WideFormat(tempo_tip_, 160, L"The host's tempo %.1f \u00d7 %.2f by Expression (Tempo). Expression at the middle: the host's tempo.",
+                               static_cast<double>(plugin_.host_bpm()), static_cast<double>(TempoFactorOf(plugin_.shown_expression())));
+                    return {TempoCell(), tempo_tip_};
+                }
                 return {TempoCell(), plugin_.sync_host() ? L"Turn off Host sync to edit the preset tempo."
                                                          : L"Drag to set BPM. Hold Shift for fine adjustment."};
             case Spot::Wire:
@@ -16896,6 +16930,7 @@ class TapView final : public EditorSurface {
     // The patch: the grid, the graph, the controls.
     int under_node_ = -1;                           // the band whose circle the mouse is over
     std::uint64_t tip_at_ = 0;
+    mutable wchar_t tempo_tip_[160] = {};          // the tip over TEMPO while Expression is its factor (3.6)
     bool tip_visible_ = false;
     Hit hover_;                                     // what else it is over
     Drag drag_ = Drag::None;                        // what the held mouse does ...
