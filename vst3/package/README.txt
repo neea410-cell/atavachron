@@ -1,4 +1,4 @@
-Atavachron 0.7.0 - eight-line modulation delay
+Atavachron 0.8.0 - eight-line modulation delay
 VST3 plug-in for Windows (64-bit), and VST3 and Audio Unit for macOS and VST3 for Linux (alpha) -
 by Arcane Harmonics
 
@@ -6,7 +6,20 @@ Atavachron is a free delay with eight independent delay lines. Each line has its
 feedback, level, pan, filters and modulation, and can listen to the input or to another
 line: from a simple stereo echo to dense chorus clouds and long ambient trails.
 
-WHAT'S NEW IN 0.7.0
+WHAT'S NEW IN 0.8.0 (since 0.6.0; 0.7 was not released)
+- Lines in time with the host. With Host sync on, the 16 rhythmic factory presets (Rhythm
+  Delay 1 - 5, 16-Beat, the multi-head tape echoes and others) play at the host's tempo,
+  pattern and all; without Host sync they sound as before. Pressing Host sync in the window
+  puts the delay times of the preset you hear on the nearest notes - one step of undo.
+  Right-click Host sync for In time (delay times to notes) and Snap to grid (tap points to
+  a 1/4 ... 1/64 grid, straight or triplet). A note too long for the delay memory at a slow
+  tempo is halved until it fits, so the repeats stay in time.
+- MIDI pedal (VST3). An expression pedal on CC11 or CC4 moves Expression, CC1 moves Morph,
+  CC20 - 27 move Control 1 - 8, and a button sending CC70 or CC71 with value n calls factory
+  preset n+1 or user preset U(n+1). Nothing to set up: send MIDI to the plug-in. The Audio
+  Unit has no MIDI input - in Logic assign the pedal with Learn.
+- Revert to factory: Revert on a factory preset brings back its values, tempo and notes.
+  Double-click Tempo for the tempo the preset keeps.
 - Morph is a host parameter. Draw a line on its automation lane and the blend from end A to
   end B follows it exactly - the same in playback and in an offline export, with the window
   open or closed, at any buffer size (in an Audio Unit host such as Logic the plug-in gets one
@@ -17,18 +30,23 @@ WHAT'S NEW IN 0.7.0
   well as in 0.5, 2 or 8 seconds.
 - Expression -> Morph: a switch in the Expression strip lets the pedal move Morph (heel A,
   toe B) instead of macros.
-- Different from 0.6: Morph no longer moves the macro controls; they keep their own lanes.
-  Host sync stays the plug-in's setting while Morph moves (0.6 took it from the end).
-  Dragging the Morph bar or a sweep is no longer a step of undo, as with a knob in the host,
-  and undo / redo never move Morph: they bring back edits, the ends and the switches.
+- A project keeps the names of the user presets it carries: opened on another computer, it
+  shows and saves its own names, not those of that computer's bank.
+- Different from 0.6: an unedited rhythmic factory preset follows the host's tempo when Host
+  sync is on, also in an old project; a note longer than the memory is halved instead of cut.
+  Morph no longer moves the macro controls - they keep their own lanes. Host sync stays the
+  plug-in's setting while Morph moves (0.6 took it from the end). Dragging the Morph bar or a
+  sweep is no longer a step of undo, as with a knob in the host, and undo / redo never move
+  Morph: they bring back edits, the ends and the switches.
 - While Morph moves, the instance needs more processor time (plan for up to twice; about a
   third more measured with every line changing); standing still it costs nothing.
-- Projects of earlier versions open with the same sound. A 0.7 project opens in 0.6 with all that
-  0.6 knows: no Morph lane, a sweep in bars becomes the nearest seconds, Expression gets its
-  recipe back.
+- Projects of earlier versions open with the same sound. A 0.8 project opens in 0.6 with all
+  that 0.6 knows: no Morph lane, a sweep in bars becomes the nearest seconds, Expression gets
+  its recipe back.
 - Also: the user bank is safer when several instances or hosts write it (a lock, a .bak
   copy, conflicts are reported, see USER BANK BACKUP AND RECOVERY); the name, search and value
-  fields have a caret, selection, Home / End; a new instance opens in Modern.
+  fields have a caret, selection, Home / End; a new instance opens in Modern; an Audio Unit
+  project keeps the window's view.
 
 INSPIRATION
 The multi-voice delay textures Allan Holdsworth used in his live sound - many short,
@@ -71,10 +89,20 @@ INSTALLATION ON LINUX (archive ...-linux-x86_64-alpha.tar.gz)
 The user bank is ~/.config/Arcane Harmonics/Atavachron/user.bank - the same file as on
 Windows and macOS, so presets move freely between them.
 
+FIRST STEPS
+1. Insert Atavachron and pick a sound: click the preset name at the top, or step with < >.
+2. Shape it: drag any value in any direction; Ctrl+Z undoes any step.
+3. Save it: right-click the preset name and choose Save as.
+4. Play in time: press Host sync to follow your project's tempo. The rhythmic presets follow
+   it, and in a preset of your own the delay times move to the nearest notes.
+The user guide tells the rest; tempo and notes, the MIDI pedal, automation and Morph have
+chapters of their own.
+
 WHAT'S INSIDE
 - Eight delay lines: time, tap, feedback, level, pan, low cut, high cut, modulation
   (speed, depth, wave, phase); each listens to the input or to another line; lines can
-  share one delay memory as a group; times and speeds as note values, synced to the host.
+  share one delay memory as a group; times and speeds as note values, synced to the host;
+  In time and Snap to grid put any preset on notes and on a grid.
 - Arrival map: every line is a circle at its true pan and arrival time. Drag to move,
   Shift-drag to connect, double-click to switch a line on or off. Lines on the same point
   form a stack; rest the mouse on circles that touch and they open, each with its own
@@ -89,6 +117,8 @@ WHAT'S INSIDE
 - Expression: one host parameter that plays like an expression pedal. The 25 Legacy presets
   the original marked with an assignable controller have their own (Tape Speed, Reverb Time,
   Tempo ...); in any other preset you tag the macros it moves. At 50 % a preset sounds as saved.
+- MIDI input (VST3): a pedal on CC11 or CC4 plays Expression, CC1 Morph, CC20 - 27 the
+  macros; CC70 / CC71 call presets from a foot controller.
 - Patterns (Ping Pong, Stereo Spread, Rhythmic, Golden Ratio, Cluster, Reverse Spread),
   Randomize with per-parameter locks, and Morph between two sounds - a host parameter, with
   sweeps in seconds or bars.
@@ -104,10 +134,13 @@ GOOD TO KNOW
 - On Linux the window is an X11 window (on Wayland desktops hosts show it through
   XWayland); Noto fonts give the intended look.
 - No installer and no code signature: the archive holds the plug-in folder itself.
+- A/B keeps the other side's sound in the project, but not the name of a user preset there:
+  after reopening, side B shows the bank's name for that slot.
 
 USER GUIDE
 Atavachron-User-Guide-EN.pdf (Russian: Atavachron-User-Guide-RU.pdf) explains every view,
-control and feature with screenshots.
+control and feature with screenshots: first how to play, then chapters on tempo and notes,
+the MIDI pedal, automation and Morph.
 
 SUPPORT
 Atavachron is free. If it is useful to you, you can support its development:
@@ -115,6 +148,18 @@ https://boosty.to/a_nee/donate (also the button and QR code in the About window)
 
 LICENSE
 Free to use - see LICENSE.txt. Third-party notices: THIRD-PARTY-NOTICES.txt.
+
+YOUR PRESETS
+The user presets U1 - U90 live in one bank, shared by all your projects and by every
+instance of Atavachron on the computer:
+- Windows: %APPDATA%\Arcane Harmonics\Atavachron\user.bank
+- macOS:   ~/Library/Application Support/Arcane Harmonics/Atavachron/user.bank
+- Linux:   $XDG_CONFIG_HOME/Arcane Harmonics/Atavachron/user.bank
+           (without that variable ~/.config/Arcane Harmonics/Atavachron/user.bank)
+Beside it lie user.bank.favorites (your favourites) and user.bank.bak (the bank as it was
+before the last write). To back up your presets or move them to another computer, copy
+the whole Atavachron folder - the bank is the same file on every system. Replace a bank
+only while all your hosts are closed.
 
 USER BANK BACKUP AND RECOVERY
 When changing an existing bank, Atavachron saves its preceding version next to

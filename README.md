@@ -14,12 +14,15 @@ written from the owner's manual and from measurements of a related unit.
 
 - Eight lines with time, tap position, feedback, level, pan, low and high cut, modulation (speed, depth, wave, sync)
   and polarity. Each is fed from the input or from another line; neighbouring lines can share one long delay memory.
-- Times, tap positions and modulation rates as note values, at the preset's tempo or the host's.
+- Times, tap positions and modulation rates as note values, at the preset's tempo or the host's. With Host sync the
+  rhythmic factory presets follow the host's tempo; In time and Snap to grid put any preset on notes and on a grid.
 - Five layouts: Modern with an interactive arrival map, Expert Wide and Expert Compact with every parameter in sight,
   the light Matrix and the pedal-style Vintage.
 - 90 factory presets, 12 demo performances and 90 user slots; a preset browser with search, types and favourites.
 - A/B compare, undo and redo with history, Mix Lock, solo, input and output meters.
 - Eight macro controls and an Expression parameter for the host, a pattern generator, a randomizer with locks, morph.
+- A MIDI input (VST3): an expression pedal on CC11 or CC4 plays Expression, CC1 Morph, CC20-27 the macros, and
+  CC70 / CC71 call presets from a foot controller - nothing to set up.
 - Stereo in and out, zero latency, any sample rate.
 
 ## Download
@@ -42,6 +45,14 @@ Get the latest build from [Releases](https://github.com/neea410-cell/atavachron/
   not been used much on real desktops yet - reports of what works and what does not are welcome.
 
 Each release also carries the user guide in English and Russian.
+
+Your user presets U1-U90 live in one bank, shared by all projects and every instance on the computer:
+`%APPDATA%\Arcane Harmonics\Atavachron\user.bank` on Windows,
+`~/Library/Application Support/Arcane Harmonics/Atavachron/user.bank` on macOS and
+`$XDG_CONFIG_HOME/Arcane Harmonics/Atavachron/user.bank` (or `~/.config/...`) on Linux, with your favourites
+(`user.bank.favorites`) and the bank before its last write (`user.bank.bak`) beside it. To back up or move your
+presets, copy the whole `Atavachron` folder - the bank is the same file on every system - and replace a bank only
+while your hosts are closed.
 
 ## Documentation
 

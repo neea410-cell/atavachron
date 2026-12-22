@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Atavachron 0.7.0 - User Guide</title>
+<title>Atavachron 0.8.0 - User Guide</title>
 <link rel="stylesheet" href="guide.css">
 </head>
 <body>
@@ -18,7 +18,7 @@
   <div class="title">User Guide</div>
   <div class="subtitle">Eight-line modulation delay · VST3 and AU · Windows · macOS and Linux (alpha)</div>
   <img src="images/cover.png" alt="Atavachron in the Modern layout with the Atavachron palette">
-  <div class="meta"><span>Version 0.7.0</span><span>© 2026 Arcane Harmonics · free software</span></div>
+  <div class="meta"><span>Version 0.8.0</span><span>© 2026 Arcane Harmonics · free software</span></div>
 </section>
 
 <section class="contents">
@@ -34,12 +34,15 @@
     <li><a href="#layouts"><span class="num">8</span>The other layouts</a><span class="sub">Expert Wide, Expert Compact, Matrix, Vintage</span></li>
     <li><a href="#presets"><span class="num">9</span>Presets</a></li>
     <li><a href="#compare"><span class="num">10</span>Compare, history and Mix Lock</a></li>
-    <li><a href="#panel"><span class="num">11</span>The Macros panel</a><span class="sub">macros, Expression, routing, patterns, randomize, morph, demos</span></li>
-    <li><a href="#host"><span class="num">12</span>Automation in the host</a></li>
-    <li><a href="#reference"><span class="num">13</span>Parameter reference</a></li>
-    <li><a href="#keys"><span class="num">14</span>Keyboard and mouse</a></li>
-    <li><a href="#faq"><span class="num">15</span>Questions and answers</a></li>
-    <li><a href="#support"><span class="num">16</span>Support and license</a></li>
+    <li><a href="#panel"><span class="num">11</span>The Macros panel</a><span class="sub">macros, Expression, routing, patterns, randomize, demos</span></li>
+    <li><a href="#tempo"><span class="num">12</span>Tempo and notes</a><span class="sub">Host sync, In time, Snap to grid, rhythmic presets</span></li>
+    <li><a href="#midi"><span class="num">13</span>MIDI pedal</a><span class="sub">the CC table, presets by CC, Cubase, REAPER, Logic</span></li>
+    <li><a href="#host"><span class="num">14</span>Automation in the host</a></li>
+    <li><a href="#morph"><span class="num">15</span>Morph</a></li>
+    <li><a href="#reference"><span class="num">16</span>Parameter reference</a></li>
+    <li><a href="#keys"><span class="num">17</span>Keyboard and mouse</a></li>
+    <li><a href="#faq"><span class="num">18</span>Questions and answers</a></li>
+    <li><a href="#support"><span class="num">19</span>Support and license</a></li>
   </ol>
 </section>
 
@@ -55,12 +58,15 @@ endorsed by Allan Holdsworth or his estate.</p>
   <li>Eight taps with time, tap position, feedback, level, pan, low and high cut, modulation (speed, depth, wave, sync)
       and polarity; each takes its signal from the input or from another tap; neighbouring taps can share one long
       delay memory as a group.</li>
-  <li>Times, tap positions and modulation speeds as note values at the preset's tempo or the host's.</li>
+  <li>Times, tap positions and modulation speeds as note values at the preset's tempo or the host's. With
+      <b>Host sync</b> the rhythmic factory presets follow the host's tempo; <b>In time</b> and <b>Snap to grid</b>
+      put any preset on notes and on a grid.</li>
   <li>Five layouts: <b>Modern</b> with the interactive arrival map, <b>Expert Wide</b> and <b>Expert Compact</b> with every
       parameter in sight, the light <b>Matrix</b> and the pedal-style <b>Vintage</b>.</li>
   <li>90 Legacy factory presets, 12 demo performances, 90 user slots and a browser with search, types and favourites.</li>
   <li>A/B compare, undo and redo with history, Mix Lock, Solo, input and output meters.</li>
-  <li>Eight macro controls and an Expression pedal for the host, pattern generator, randomizer with locks, and Morph.</li>
+  <li>Eight macro controls and an Expression pedal for the host or over MIDI, pattern generator, randomizer with locks,
+      and Morph.</li>
   <li>Stereo in and out, zero latency, any sample rate.</li>
 </ul>
 
@@ -138,6 +144,9 @@ host, the macOS version, the Mac and what happened.</p>
       Time, Tap, Feedback, Level and Pan; drag any value in any direction – right or up increases.</li>
   <li><b>Balance it.</b> Set <span class="ui">Effect</span> and <span class="ui">Direct</span> at the bottom, and the
       overall <span class="ui">Output</span> at the top.</li>
+  <li><b>Play in time.</b> Press <span class="ui">Host sync</span> at the bottom to follow the project's tempo. The
+      rhythmic factory presets then play at the host's tempo, and in a preset of your own the delay times move to the
+      nearest notes (chapter 12).</li>
   <li><b>Compare.</b> Press <span class="ui">B</span> to try a variation and <span class="ui">A</span> to go back.
       <kbd>Ctrl</kbd>+<kbd>Z</kbd> undoes any step.</li>
   <li><b>Save.</b> Right-click the preset name and choose <span class="ui">Save as ...</span>; pick a user slot and type a name.</li>
@@ -240,7 +249,7 @@ host, the macOS version, the Mac and what happened.</p>
   <li><b>Time</b> is the length of its delay. <b>Tap</b> chooses where the sound is picked up: 100 % is the full time,
       50 % half of it.</li>
   <li><b>Feedback</b> sends the tap's output back into its own delay: 0 is one repeat, 10 repeats for ever.</li>
-  <li><b>Low cut</b> and <b>High cut</b> filter the tap inside its feedback loop: the first repeat is filtered, and every further repeat a little more. Both are gentle one-pole filters, 6 dB per octave; <b>Off</b> leaves the tap unfiltered. Chapter 13 shows where they cut.</li>
+  <li><b>Low cut</b> and <b>High cut</b> filter the tap inside its feedback loop: the first repeat is filtered, and every further repeat a little more. Both are gentle one-pole filters, 6 dB per octave; <b>Off</b> leaves the tap unfiltered. Chapter 16 shows where they cut.</li>
   <li><b>Modulation</b> moves the delay time: <b>Speed</b>, <b>Depth</b> and <b>Wave</b> (sine, triangle, saw up,
       saw down) turn a repeat into chorus or vibrato. With <b>Sync</b> a tap follows another tap's modulation, and its
       Speed then sets the phase offset (0–10 is 0–360°).</li>
@@ -258,7 +267,7 @@ sets the loudness of this preset (−20 to +6 dB), and <b>Output</b> the loudnes
 <h3>Tempo and note values</h3>
 <p>Every preset has a <b>Tempo</b> (30–300 BPM). Time, Tap and Speed can be set as note values – 1/4, 1/8 dotted,
 1/16 triplet and 75 others – and then follow the tempo. Switch on <span class="ui">Host sync</span> to follow the
-host's tempo and transport instead; it is a setting of the plug-in, not of a preset.</p>
+host's tempo and transport instead; it is a setting of the plug-in, not of a preset. More in chapter 12.</p>
 
 <h2 id="window"><span class="num">5</span>The window</h2>
 <p>The top row and the mix strip at the bottom are the same in every 1120-wide layout; the middle changes with the
@@ -268,7 +277,7 @@ layout. Here is Modern with the sunset palette:</p>
 </figure>
 <div class="legend">
   <p><span class="badge">1</span> <b>Wordmark</b> – opens About: version, a quick guide to the controls and the Support button.</p>
-  <p><span class="badge">2</span> <b>Preset</b> – <span class="ui">‹ ›</span> load the previous and next preset; the name opens the browser; <b>*</b> marks unsaved edits; right-click for Save, Save as, Rename, Revert and Empty.</p>
+  <p><span class="badge">2</span> <b>Preset</b> – <span class="ui">‹ ›</span> load the previous and next preset; the name opens the browser; <b>*</b> marks unsaved edits; right-click for Save, Save as, Rename, Revert (Revert to factory in a factory preset) and Empty.</p>
   <p><span class="badge">3</span> <b>A / B / A→B</b> – two sounds to compare, and a copy from the side you hear to the other. Right-click for copy and swap.</p>
   <p><span class="badge">4</span> <b>Undo / Redo</b> – one step back or forward. Right-click for the history.</p>
   <p><span class="badge">5</span> <b>Mix Lock</b> – keep the mix, tempo or sync when you change presets; Send mode for FX channels.</p>
@@ -277,8 +286,8 @@ layout. Here is Modern with the sunset palette:</p>
   <p><span class="badge">8</span> <b>View</b> – layouts, tooltips, Modern's palette and animation, About. Double-click the button to return to the layout used before.</p>
   <p><span class="badge">9</span> <b>Arrival map</b> – every tap at its pan and arrival time (chapter 7).</p>
   <p><span class="badge">10</span> <b>Tap inspector</b> – the selected tap: number buttons 1–8, Solo, On, Time, Tap, Feedback, Level, Pan and the Filters, Modulation and Routing pages.</p>
-  <p><span class="badge">11</span> <b>Mix strip</b> – Effect, Direct, Direct Pan, Patch Level and Tempo of the preset.</p>
-  <p><span class="badge">12</span> <b>Host sync</b> – follow the host's tempo and transport.</p>
+  <p><span class="badge">11</span> <b>Mix strip</b> – Effect, Direct, Direct Pan, Patch Level and Tempo of the preset; double-click Tempo for the preset's own.</p>
+  <p><span class="badge">12</span> <b>Host sync</b> – follow the host's tempo and transport. Right-click for In time, Snap to grid and the grid (chapter 12).</p>
   <p><span class="badge">13</span> <b>Meters</b> – input and output, left and right, in dBFS.</p>
 </div>
 <p>The small grip in the bottom right corner resizes the window.</p>
@@ -290,10 +299,10 @@ layout. Here is Modern with the sunset palette:</p>
       Hold <kbd>Shift</kbd> for fine steps. Each drag is one undo step.</li>
   <li><b>Turn the wheel</b> over a value for steps; <kbd>Shift</kbd> makes them fine.</li>
   <li><b>Click</b> a value to type it (below).</li>
-  <li><b>Double-click</b> a value to restore the saved one. On Time, Tap and Speed in the grid layouts a double-click
-      opens the note list instead.</li>
+  <li><b>Double-click</b> a value to restore the saved one – the factory's in a factory preset. On Time, Tap and Speed
+      in the grid layouts a double-click opens the note list instead.</li>
   <li><b>Right-click</b> a parameter to assign it to one of the eight host controls, release it, see the saved value
-      or choose <span class="ui">Enter value...</span>.</li>
+      (the factory's in a factory preset, as a note where it is one) or choose <span class="ui">Enter value...</span>.</li>
   <li>Switches such as Input and Phase change with a single click.</li>
 </ul>
 <h3>Typing a value</h3>
@@ -319,7 +328,8 @@ layout. Here is Modern with the sunset palette:</p>
 <h3>Note values</h3>
 <p>Double-click Time, Tap or Speed in Expert Wide, Expert Compact or Matrix to open the note list. It shows every
 note value with its length at the current tempo; click one to use it, or <span class="ui">time ms</span> at the top to
-return to a plain number. A value set as a note is dragged and wheeled from note to note.</p>
+return to a plain number. A value set as a note is dragged and wheeled from note to note. A note too long for the
+delay memory at the current tempo is played halved and marked <b>½</b> (chapter 12).</p>
 <figure class="w80"><img src="images/notes.png" alt="The note list"><figcaption>The note list for tap 5's time, at 120 BPM.</figcaption></figure>
 <h3>Solo</h3>
 <p>Every tap has a Solo button (<span class="ui">S</span> in the grids, <span class="ui">Solo</span> in Modern's inspector
@@ -444,12 +454,27 @@ move such a project together with a copy of the bank.</p>
       reloads it.</li>
   <li><b>Save</b> writes a user preset back to its slot. Factory presets are never overwritten: saving one asks for a
       user slot, as <b>Save as</b> always does.</li>
-  <li><b>Revert</b> discards the edits; <b>Empty</b> deletes a user preset from its slot (after asking).</li>
+  <li><b>Revert</b> discards the edits. In a factory preset it reads <b>Revert to factory</b> and also brings back the
+      factory's tempo and notes. <b>Empty</b> deletes a user preset from its slot (after asking).</li>
 </ul>
-<p>The bank lives in <code>%APPDATA%\Arcane Harmonics\Atavachron\user.bank</code> (on Linux
-<code>~/.config/Arcane Harmonics/Atavachron/user.bank</code>, on a Mac
-<code>~/Library/Application Support/Arcane Harmonics/Atavachron/user.bank</code>), the favourites beside it. Copy these
-files to back up your presets or move them to another computer - the bank is the same on every system.</p>
+<div class="keep-together">
+<h3>Where the bank is</h3>
+<p>The user presets U1–U90 live in one bank, shared by all your projects and by every instance of Atavachron on the
+computer:</p>
+<table>
+  <thead><tr><th>System</th><th>The bank</th></tr></thead>
+  <tbody>
+    <tr><td>Windows</td><td><code>%APPDATA%\Arcane Harmonics\Atavachron\user.bank</code></td></tr>
+    <tr><td>macOS</td><td><code>~/Library/Application Support/Arcane Harmonics/Atavachron/user.bank</code></td></tr>
+    <tr><td>Linux</td><td><code>$XDG_CONFIG_HOME/Arcane Harmonics/Atavachron/user.bank</code>; without that variable
+        <code>~/.config/Arcane Harmonics/Atavachron/user.bank</code></td></tr>
+  </tbody>
+</table>
+<p>Beside it lie <code>user.bank.favorites</code>, your favourites, and <code>user.bank.bak</code>, a copy of the bank
+as it was before the last write. To back up your presets or move them to another computer, copy the whole
+<code>Atavachron</code> folder – the bank is the same on every system. Replace a bank only while all your hosts are
+closed.</p>
+</div>
 
 <h2 id="compare"><span class="num">10</span>Compare, history and Mix Lock</h2>
 <h3>A/B compare</h3>
@@ -460,7 +485,7 @@ Output stays as it is when you switch sides.</p>
 <h3>Undo and redo</h3>
 <p><kbd>Ctrl</kbd>+<kbd>Z</kbd> undoes, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> redoes; the two arrow buttons do the
 same. Right-click either button for the list of recent steps and jump several at once. Edits, preset changes, compare,
-Mix Lock, patterns, randomize and morph are all steps.</p>
+Mix Lock, Host sync, In time, Snap to grid, patterns, randomize and morph are all steps.</p>
 <div class="pair">
   <figure><img src="images/history.png" alt="The undo history"><figcaption>Right-click Undo: the recent steps.</figcaption></figure>
   <figure><img src="images/mix-lock.png" alt="The Mix Lock menu"><figcaption>The Mix Lock menu with Effect and Direct held.</figcaption></figure>
@@ -482,7 +507,8 @@ Mix Lock, patterns, randomize and morph are all steps.</p>
 <h2 id="panel"><span class="num">11</span>The Macros panel</h2>
 <p><span class="ui">Macros</span> opens a panel with five pages: <span class="ui">Macros</span>, <span class="ui">Patterns</span>,
 <span class="ui">Randomize</span>, <span class="ui">Morph</span> and <span class="ui">Demos</span>. <span class="ui">Routing</span>
-switches the Macros page to the host controls' assignments. <span class="ui">×</span> or <kbd>Esc</kbd> closes the panel.</p>
+switches the Macros page to the host controls' assignments. <span class="ui">×</span> or <kbd>Esc</kbd> closes the panel.
+Morph has a chapter of its own, 15.</p>
 <h3>Macros</h3>
 <figure class="panel"><img src="images/panel-macros.png" alt="The Macros page"><figcaption>Eight macros with musical names; C2 is moved by Expression (EXP).</figcaption></figure>
 <p>Eight musical controls, <b>C1-C8</b>: Space, Delay Time (Reverb Time or Offbeats in some presets), Modulation,
@@ -499,7 +525,7 @@ as saved.</p>
 <p>The strip at the top of the Macros page is the host's <b>Expression</b> parameter – a pedal you can play or automate.
 25 Legacy presets have their own Expression recipe (Tape Speed, Reverb Time, Tempo and others); in any other preset,
 click the <span class="ui">EXP</span> tag of the macros Expression should move. At 50 % – double-click the strip – every
-preset sounds as saved.</p>
+preset sounds as saved. A MIDI pedal plays it directly: chapter 13.</p>
 <p><span class="ui">→ Morph</span> in the strip lets Expression move Morph instead: heel at A, toe at B. Its recipe and tags
 rest meanwhile, and Morph's own lane is not heard – one source moves Morph. Without both Morph ends the switch changes nothing.
 The project keeps the switch; 0.6 opens such a project with Expression's recipe.</p>
@@ -521,36 +547,137 @@ paths with parallel taps fed from the input; the mix and the controls stay as th
 <span class="ui">Randomize</span>. Click a value to lock it, a row's name to lock the row, a tap's number to lock the
 column; <span class="ui">Lock all</span> and <span class="ui">Unlock all</span> do everything at once. Dim values stay
 fixed by design. The mix and the routing never change.</p>
-<h3>Morph</h3>
-<figure class="panel"><img src="images/panel-morph.png" alt="The Morph page"><figcaption>Morph halfway between two captured sounds, sweeps set to 2 bars.</figcaption></figure>
-<p>A smooth move between two sounds. <span class="ui">Capture A</span> and <span class="ui">Capture B</span> take the sound you
-hear for each end, or <span class="ui">Use A/B</span> takes both compare snapshots. Drag the bar to blend, or press
-<span class="ui">‹ To A</span> / <span class="ui">To B ›</span> to sweep in 0.5, 2 or 8 seconds or in 1, 2, 4 or 8 bars – of
-the host's tempo with Host sync, else of the preset's; <span class="ui">Stop</span> halts a sweep. Switches and routing cannot
-blend, so they change <b>at start</b>, at the <b>midpoint</b> or <b>at end</b> - you choose. Morph edits the current preset
-only. Moving it – the bar, a sweep or the lane – is no step of undo, as with a knob in the host: undo and redo bring back
-edits, the ends and the switches, and leave Morph where it is. <span class="ui">Clear</span> forgets both ends.</p>
-<p>The bar is the host's <b>Morph</b> parameter. Draw a line on its automation lane and the blend follows it exactly – the
-same in playback and in an offline export, with the window open or closed, at any buffer size. That holds for the VST3; an
-Audio Unit host such as Logic gives the plug-in one value per buffer, so there the blend follows the lane buffer by buffer –
-in finer steps the smaller the buffer. While the host records
-automation, dragging the bar or a sweep is written to the lane. Morph moves the sound of the preset, not the macros or
-Expression: they keep their own lanes, and Host sync stays the plug-in's setting (in 0.6 Morph took it from the end it
-moved to). An edit of the sound, another preset or A/B lets the preset's draft play again
-until Morph moves next. After undo or redo Morph stays where it is; if it has moved since that step, you hear the blend of
-the restored ends there. Capture moves your edit into that end: with both ends already set, undoing a Capture brings the
-former end back – Morph stays on that end, so that is what you hear – and redo brings your edit back.</p>
-<p><b>Morph and the processor.</b> While Morph moves – the bar, a sweep, a sloping lane or Expression – this instance works
-out the blend every 5 ms and needs more processor time: plan for up to about twice as much – with every tap changing at
-once we measured about a third more. Standing still, Morph costs nothing: without both ends, at rest or on a flat stretch of the
-lane the plug-in works exactly as without Morph. Several instances morphing at the same moment add up.</p>
 <h3>Demos</h3>
 <figure class="panel"><img src="images/panel-demos.png" alt="The Demos page"><figcaption>Afterhours: twelve performances with two morph scenes each.</figcaption></figure>
 <p><b>Afterhours</b> is a set of 12 performances with 24 morph scenes. Click a card to load the sound with both Morph
 ends ready, read the playing hint below the cards, then press <span class="ui">Open Morph</span> and sweep to B while you
 play. Undo returns to the previous sound; your saved presets are never overwritten.</p>
 
-<h2 id="host"><span class="num">12</span>Automation in the host</h2>
+<h2 id="tempo"><span class="num">12</span>Tempo and notes</h2>
+<p>Every preset keeps a <b>Tempo</b>, 30–300 BPM. Time, Tap and Speed are either numbers or <b>note values</b>; a note is
+played at the tempo, so the preset keeps its rhythm at any tempo. <span class="ui">Host sync</span> plays the notes at
+the host's tempo instead and follows its transport. It is a setting of the plug-in, not of a preset; Mix Lock can hold it
+and the tempo while you change presets (chapter 10).</p>
+<ul>
+  <li><b>Drag Tempo</b> in the mix strip to change it; <b>double-click</b> it for the tempo the preset keeps – the
+      factory's in a factory preset, the saved one in yours. With Host sync on, Tempo shows the host's tempo.</li>
+</ul>
+<h3>Rhythmic factory presets</h3>
+<p>Sixteen factory presets are rhythmic: their loops – the Time of each group's first tap – are notes at the tempo they
+were made for. Without Host sync they play at that tempo exactly as the hardware did – Rhythm Delay 1 within 2 ms. With Host sync they follow the
+host's tempo, pattern and all, since the Tap positions are shares of the loop. The other factory presets – Legacy
+presets 1–27, choruses, flangers, reverbs and effects – keep their milliseconds, as the hardware had them, and Host sync
+does not change them.</p>
+<table>
+  <thead><tr><th>Preset</th><th>Tempo</th><th>Loop</th><th>Fits from</th></tr></thead>
+  <tbody>
+    <tr><td>44 Multi Tap Ping-Pong Delay</td><td>90.2</td><td>1/2</td><td>21</td></tr>
+    <tr><td>45 Volume Style Delay</td><td>121.8</td><td>1</td><td>41</td></tr>
+    <tr><td>47 4-Head Monaural Tape Echo</td><td>107.1</td><td>1/2</td><td>42</td></tr>
+    <tr><td>48 5-Head Monaural Tape Echo</td><td>171.4</td><td>1</td><td>66</td></tr>
+    <tr><td>62 Long Stereo Delay</td><td>81.5</td><td>2</td><td>82</td></tr>
+    <tr><td>63 Tremolo Delay</td><td>133.3</td><td>1</td><td>41</td></tr>
+    <tr><td>64 Rhythm Delay 1</td><td>120.0</td><td>1/4 Dot · 1/2 · 1/8 Dot · 1/8 · 7/16</td><td>84</td></tr>
+    <tr><td>65 Rhythm Delay 2</td><td>100.0</td><td>1</td><td>41</td></tr>
+    <tr><td>66 Rhythm Delay 3</td><td>98.1</td><td>1 Dot</td><td>82</td></tr>
+    <tr><td>67 Rhythm Delay 4</td><td>150.0</td><td>1/2 · 1/2</td><td>84</td></tr>
+    <tr><td>68 Ritardando</td><td>133.3</td><td>1</td><td>41</td></tr>
+    <tr><td>69 Accelerando</td><td>150.0</td><td>1</td><td>41</td></tr>
+    <tr><td>71 Rhythm Delay 5</td><td>104.3</td><td>1/2</td><td>21</td></tr>
+    <tr><td>72 Dotted 8th Sequence Phrase - w/Tap Tempo</td><td>123.5</td><td>1/4</td><td>42</td></tr>
+    <tr><td>80 Doppler Effect</td><td>121.8</td><td>1</td><td>41</td></tr>
+    <tr><td>85 16-Beat</td><td>130.7</td><td>1/4</td><td>21</td></tr>
+  </tbody>
+</table>
+<p>Tempo: the tempo the preset was made for. Fits from: the slowest tempo at which every loop fits the delay memory;
+below it a note is halved (see below).</p>
+<h3>Switching Host sync on</h3>
+<p>Pressing <span class="ui">Host sync</span> in the window puts the preset you hear in time: every loop still set in
+milliseconds becomes the nearest note at the preset's tempo – as <b>In time</b> does – and from then on follows the host.
+It is one undo step: <kbd>Ctrl</kbd>+<kbd>Z</kbd> brings back the milliseconds and switches Host sync off again.</p>
+<ul>
+  <li>Loops already on notes, and loops shorter than 1/32 – chorus, doubling, slapback – stay as they are.</li>
+  <li>Factory presets kept in milliseconds (above) are not moved. In time still works on them.</li>
+  <li>Nothing moves when a project or a preset loads with Host sync already on, when you change presets, when you switch
+      Host sync off, or when the host changes it – automation or a restored project. Only your click moves the loops.</li>
+</ul>
+<h3>In time and Snap to grid</h3>
+<p>Right-click <span class="ui">Host sync</span> – in every layout; in Vintage the <span class="ui">HOST SYNC</span>
+button – for the menu.</p>
+<div class="pair menu-pair">
+  <figure><img src="images/host-sync-menu.png" alt="The Host sync menu"><figcaption>Right-click Host sync: In time, Snap to grid and the grid.</figcaption></figure>
+  <div>
+    <ul>
+      <li><b>In time</b> turns every loop in milliseconds into the nearest musical note at the preset's tempo: straight,
+          dotted or triplet from 1 to 1/64, 2, 3 or 4 whole notes, or a multiple of the grid's step. At 120 BPM, 876 ms
+          becomes 7/16 (875 ms). In a rhythmic factory preset, loops that still have the factory's milliseconds get its
+          notes and tempo back; a loop you set yourself gets the nearest note, and your tempo stays.</li>
+      <li><b>Snap to grid</b> moves every Tap of a loop to the nearest step of the grid; loops still in milliseconds are
+          put in time first. A Tap never lands on the start of its loop, where it would sound with the direct sound: one
+          nearer than the first step goes to the first step – 3 % of a 1/2 loop becomes 12.5 % on the 1/16 grid. Taps at
+          0 % or 100 % stay.</li>
+      <li><b>Grid</b>: 1/4, 1/8, 1/16 (at first), 1/32 or 1/64, and <b>Triplet</b>. The grid is a setting of the plug-in;
+          the project keeps it with the window's size.</li>
+    </ul>
+  </div>
+</div>
+<p>The message line at the top says what changed – for example <i>Snap to grid: 1 line moved by 109.2 ms.</i> When a loop is
+no whole number of grid steps – a 1/4 triplet on the 1/16 grid – Snap to grid changes nothing and says so. Each action is
+one undo step and marks the preset as edited (<b>*</b>). Factory presets are never overwritten: save the result to a user
+slot. <span class="ui">Revert to factory</span> brings a factory preset back, its tempo and notes included.</p>
+<h3>When a note does not fit</h3>
+<p>The delay memory is limited: 696 ms for a tap on its own, up to 5890 ms for a group of eight. At a slow tempo a long
+note may not fit. It is then played <b>halved</b> – and halved again, as often as it takes – so the repeats stay in time
+and simply come twice as often. Tap notes of the group are halved with it; Tap percentages stay. The note list and the
+tip over Time mark such a note <b>½</b> (<b>¼</b> when halved twice); nothing else in the window changes.</p>
+
+<h2 id="midi"><span class="num">13</span>MIDI pedal</h2>
+<p>The VST3 version of Atavachron has a MIDI input. Send it MIDI from a controller or a MIDI track, and an expression
+pedal moves Expression – there is nothing to set up in the plug-in. The assignments are fixed and work on all 16
+channels:</p>
+<table>
+  <thead><tr><th>MIDI</th><th>Moves</th></tr></thead>
+  <tbody>
+    <tr><td>CC11 (Expression), CC4 (Foot controller)</td><td>Expression</td></tr>
+    <tr><td>CC1 (Modulation wheel)</td><td>Morph; not heard while Expression moves Morph (chapter 11)</td></tr>
+    <tr><td>CC20–CC27</td><td>Control 1–8</td></tr>
+    <tr><td>CC70, value 0–89</td><td>factory preset 1–90</td></tr>
+    <tr><td>CC71, value 0–89</td><td>user preset U1–U90</td></tr>
+  </tbody>
+</table>
+<p>Notes and all other messages are ignored, also the volume (CC7) and pan (CC10) a host sends from a MIDI track, so they
+never move Atavachron's Level. A controller moves its parameter as automation does: it makes no undo steps, does not mark
+the preset as edited and writes nothing to the bank. A pedal recorded on a MIDI track plays back with the project.</p>
+<h3>Presets from a foot controller</h3>
+<p>Most MIDI foot controllers can send a fixed CC value from a button. Set a button to <b>CC70</b> with value <i>n</i> to
+call factory preset <i>n</i>+1 – value 0 is preset 1, value 64 is <i>65 Rhythm Delay 2</i> – or to <b>CC71</b> with value
+<i>n</i> to call user preset U<i>n</i>+1. Values 90–127 do nothing, and the value of the preset already playing does not
+reload it. The host is told of the change as a change of <b>Patch</b>, so the window and Patch's lane show the new
+preset.</p>
+<h3>Cubase</h3>
+<ol>
+  <li>Insert Atavachron on an audio track.</li>
+  <li>Add a MIDI track. Set its input to your MIDI controller and its output to Atavachron – effects with a MIDI input
+      are listed at the end of the output menu.</li>
+  <li>Record-enable or monitor the MIDI track, so that the pedal passes through live. Record the pedal on this track to
+      play it back with the project.</li>
+</ol>
+<h3>REAPER</h3>
+<p>REAPER gives MIDI to every plug-in of a track. Record-arm the track with Atavachron, set its input to your MIDI
+controller and switch monitoring on. Or keep the pedal on a MIDI track of its own and send it to Atavachron's track:
+in the send, audio <b>None</b>, MIDI <b>All → All</b>.</p>
+<h3>Logic Pro, Ableton Live and other hosts</h3>
+<p>Some hosts send MIDI only to instruments, and the Audio Unit has no MIDI input. Assign the pedal to the parameter in
+the host instead:</p>
+<ul>
+  <li><b>Logic Pro:</b> touch the Expression strip in the plug-in window, choose <span class="ui">Logic Pro → Control
+      Surfaces → Learn Assignment for "Expression"</span> (<kbd>Cmd</kbd>+<kbd>L</kbd>), move the pedal, then press
+      <kbd>Cmd</kbd>+<kbd>L</kbd> again.</li>
+  <li><b>Ableton Live:</b> in Atavachron's device press <span class="ui">Configure</span> and move the Expression strip to
+      add it, then switch on MIDI Map mode (<kbd>Ctrl</kbd>+<kbd>M</kbd>), click Expression and move the pedal.</li>
+</ul>
+
+<h2 id="host" class="keep"><span class="num">14</span>Automation in the host</h2>
 <table>
   <thead><tr><th>Parameter</th><th>What it is</th></tr></thead>
   <tbody>
@@ -564,8 +691,38 @@ play. Undo returns to the previous sound; your saved presets are never overwritt
 </table>
 <p>The names of Control 1–8 follow their assignments, so the host's automation lanes read "Control 1: Space" or
 "Control 3: B2 Feedback". Values typed into the host's own fields for these controls are understood as well.</p>
+<p>Expression, Morph and Control 1–8 also answer MIDI controllers (chapter 13). Two further parameters of the plug-in
+carry CC70 and CC71; they cannot be automated – automate <b>Patch</b> to change presets.</p>
 
-<h2 id="reference" class="keep"><span class="num">13</span>Parameter reference</h2>
+<h2 id="morph"><span class="num">15</span>Morph</h2>
+<figure class="panel"><img src="images/panel-morph.png" alt="The Morph page"><figcaption>Morph halfway between two captured sounds, sweeps set to 2 bars.</figcaption></figure>
+<p>A smooth move between two sounds, on the <span class="ui">Morph</span> page of the Macros panel.
+<span class="ui">Capture A</span> and <span class="ui">Capture B</span> take the sound you
+hear for each end, or <span class="ui">Use A/B</span> takes both compare snapshots. Drag the bar to blend, or press
+<span class="ui">‹ To A</span> / <span class="ui">To B ›</span> to sweep in 0.5, 2 or 8 seconds or in 1, 2, 4 or 8 bars – of
+the host's tempo with Host sync, else of the preset's; <span class="ui">Stop</span> halts a sweep. Switches and routing cannot
+blend, so they change <b>at start</b>, at the <b>midpoint</b> or <b>at end</b> - you choose. Morph edits the current preset
+only. Moving it – the bar, a sweep or the lane – is no step of undo, as with a knob in the host: undo and redo bring back
+edits, the ends and the switches, and leave Morph where it is. <span class="ui">Clear</span> forgets both ends.</p>
+<h3>Morph in the host</h3>
+<p>The bar is the host's <b>Morph</b> parameter; a modulation wheel on CC1 moves it as well (chapter 13). Draw a line on its automation lane and the blend follows it exactly – the
+same in playback and in an offline export, with the window open or closed, at any buffer size. That holds for the VST3; an
+Audio Unit host such as Logic gives the plug-in one value per buffer, so there the blend follows the lane buffer by buffer –
+in finer steps the smaller the buffer. While the host records
+automation, dragging the bar or a sweep is written to the lane. Morph moves the sound of the preset, not the macros or
+Expression: they keep their own lanes, and Host sync stays the plug-in's setting (in 0.6 Morph took it from the end it
+moved to).</p>
+<h3>Morph, edits and undo</h3>
+<p>An edit of the sound, another preset or A/B lets the preset's draft play again
+until Morph moves next. After undo or redo Morph stays where it is; if it has moved since that step, you hear the blend of
+the restored ends there. Capture moves your edit into that end: with both ends already set, undoing a Capture brings the
+former end back – Morph stays on that end, so that is what you hear – and redo brings your edit back.</p>
+<p><b>Morph and the processor.</b> While Morph moves – the bar, a sweep, a sloping lane or Expression – this instance works
+out the blend every 5 ms and needs more processor time: plan for up to about twice as much – with every tap changing at
+once we measured about a third more. Standing still, Morph costs nothing: without both ends, at rest or on a flat stretch of the
+lane the plug-in works exactly as without Morph. Several instances morphing at the same moment add up.</p>
+
+<h2 id="reference" class="keep"><span class="num">16</span>Parameter reference</h2>
 <h3>Each tap</h3>
 <table>
   <thead><tr><th>Parameter</th><th>Range</th><th>Notes</th></tr></thead>
@@ -606,13 +763,13 @@ about 1 kHz at 10. Low cut follows its scale. Both filters stand at these freque
     <tr><td>Direct</td><td>0–10</td><td>the dry sound</td></tr>
     <tr><td>Direct Pan</td><td>L10 – C – R10</td><td></td></tr>
     <tr><td>Patch Level</td><td>−20 to +6 dB</td><td>this preset's loudness, steps of 0.5 dB</td></tr>
-    <tr><td>Tempo</td><td>30–300 BPM</td><td>for note values; tap it in Vintage</td></tr>
+    <tr><td>Tempo</td><td>30–300 BPM</td><td>for note values; double-click: the preset's own; tap it in Vintage</td></tr>
     <tr><td>Output</td><td>−20 to +6 dB</td><td>all presets; the host's Level parameter</td></tr>
-    <tr><td>Host sync</td><td>on / off</td><td>the plug-in's setting, not the preset's</td></tr>
+    <tr><td>Host sync</td><td>on / off</td><td>the plug-in's setting; right-click: In time, Snap to grid</td></tr>
   </tbody>
 </table>
 
-<h2 id="keys"><span class="num">14</span>Keyboard and mouse</h2>
+<h2 id="keys"><span class="num">17</span>Keyboard and mouse</h2>
 <p>The host passes keys to the plug-in when its window has focus. Some hosts keep certain keys for themselves. On a
 Mac, read <kbd>Cmd</kbd> for <kbd>Ctrl</kbd>; <kbd>Ctrl</kbd>+click is a right-click.</p>
 <table>
@@ -632,14 +789,14 @@ Mac, read <kbd>Cmd</kbd> for <kbd>Ctrl</kbd>; <kbd>Ctrl</kbd>+click is a right-c
     <tr><td>Wheel</td><td>step a value; <kbd>Shift</kbd> for fine steps; scroll the preset list</td></tr>
     <tr><td>Click a value</td><td>type it</td></tr>
     <tr><td><kbd>Ctrl</kbd>+click</td><td>type a value</td></tr>
-    <tr><td>Double-click</td><td>the saved value; on a tap's number or circle: on / off; on Time, Tap, Speed in the grids: note list</td></tr>
-    <tr><td>Right-click</td><td>host control assignment, routing, copy and swap, history, preset actions, window sizes</td></tr>
+    <tr><td>Double-click</td><td>the saved value; on Tempo: the preset's own; on a tap's number or circle: on / off; on Time, Tap, Speed in the grids: note list</td></tr>
+    <tr><td>Right-click</td><td>host control assignment, routing, copy and swap, history, preset actions, window sizes; on Host sync: In time, Snap to grid, grid</td></tr>
     <tr><td><kbd>Shift</kbd>+drag a circle</td><td>connect it to a new source</td></tr>
     <tr><td><kbd>Shift</kbd>+click Solo</td><td>add or remove a tap from Solo</td></tr>
   </tbody>
 </table>
 
-<h2 id="faq"><span class="num">15</span>Questions and answers</h2>
+<h2 id="faq"><span class="num">18</span>Questions and answers</h2>
 <h4>Atavachron does not appear in my host.</h4>
 <p>Check that the folder is <code>C:\Program Files\Common Files\VST3\Atavachron.vst3</code> and contains
 <code>Contents\x86_64-win\Atavachron.vst3</code>; rescan plug-ins in the host. Atavachron is 64-bit only. On Linux
@@ -654,6 +811,14 @@ with <span class="ui">Save as ...</span>.</p>
 <p>Atavachron is a stereo effect, and a mono channel runs its inserts in mono (Cubase does). Put it on a stereo track, switch
 the channel to stereo (Studio One: the channel mode button), or send the mono track to a stereo FX channel with
 Atavachron in <span class="ui">Send mode</span>.</p>
+<h4>Switching on Host sync changed my delay times.</h4>
+<p>Pressing Host sync in the window puts the preset's delay times on the nearest notes, so that they follow the host
+(chapter 12). <kbd>Ctrl</kbd>+<kbd>Z</kbd> brings the milliseconds back and switches Host sync off. To keep a tap in
+milliseconds with Host sync on, choose <span class="ui">time ms</span> in its note list.</p>
+<h4>My MIDI pedal does nothing.</h4>
+<p>MIDI has to reach the plug-in, and the pedal has to send CC11 or CC4 (chapter 13). In Cubase, set the MIDI track's
+output to Atavachron and record-enable or monitor the track; in REAPER, arm the track with a MIDI input and monitoring,
+or send MIDI to it. Logic and Ableton Live send no MIDI to effects: assign the pedal to Expression with Learn or MIDI Map.</p>
 <h4>Why does a tap not move when I change its time?</h4>
 <p>Taps in a group share the first tap's time, filters, feedback, source and input. Edit the first tap of the group,
 or take the tap out of the group in Routing.</p>
@@ -664,7 +829,7 @@ or take the tap out of the group in Routing.</p>
 <h4>The window does not fit my screen.</h4>
 <p>Right-click the grip in the bottom right corner and choose a smaller size, or try Expert Compact.</p>
 
-<h2 id="support" class="keep"><span class="num">16</span>Support and license</h2>
+<h2 id="support" class="keep"><span class="num">19</span>Support and license</h2>
 <div class="pair support">
   <div>
 <p>Atavachron is free. If it is useful to you, you can support its development at
