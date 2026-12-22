@@ -521,17 +521,15 @@ as saved.</p>
   <li><span class="ui">Center</span> returns every macro to 50 % – the saved sound. Manual assignments are not touched.</li>
   <li>A control that is free shows <span class="ui">+ Map</span>: click the card to make it a macro, or press
       <span class="ui">Auto map</span> to fill all free controls at once. Right-click a card to unmap it.</li>
-  <li>Delay Time stretches or shortens each loop and keeps its pattern – a loop on a note as well as one in milliseconds.
-      <span class="ui">Save as</span> keeps what you hear: a loop on a note that Delay Time has moved is saved in
-      milliseconds.</li>
+  <li>Delay Time stretches each loop, on a note or in milliseconds; <span class="ui">Save as</span> keeps what you hear.</li>
   <li>The macros are the host parameters Control 1–8, named after what they do.</li>
 </ul>
 <h3>Expression</h3>
 <p>The strip at the top of the Macros page is the host's <b>Expression</b> parameter – a pedal you can play or automate.
 25 Legacy presets have their own Expression recipe (Tape Speed, Reverb Time, Tempo and others); in any other preset,
 click the <span class="ui">EXP</span> tag of the macros Expression should move. At 50 % – double-click the strip – every
-preset sounds as saved. Where the recipe is <b>Tempo</b> the strip shows the factor on the tempo instead of a percentage
-(chapter 12). A MIDI pedal plays Expression directly: chapter 13.</p>
+preset sounds as saved. With the recipe <b>Tempo</b> the strip shows the factor on the tempo (chapter 12). A MIDI pedal
+plays Expression directly: chapter 13.</p>
 <p><span class="ui">→ Morph</span> in the strip lets Expression move Morph instead: heel at A, toe at B. Its recipe and tags
 rest meanwhile, and Morph's own lane is not heard – one source moves Morph. Without both Morph ends the switch changes nothing.
 The project keeps the switch; 0.6 opens such a project with Expression's recipe.</p>
@@ -563,11 +561,8 @@ play. Undo returns to the previous sound; your saved presets are never overwritt
 <p>Every preset keeps a <b>Tempo</b>, 30–300 BPM. Time, Tap and Speed are either numbers or <b>note values</b>; a note is
 played at the tempo, so the preset keeps its rhythm at any tempo. <span class="ui">Host sync</span> plays the notes at
 the host's tempo instead and follows its transport. It is a setting of the plug-in, not of a preset; Mix Lock can hold it
-and the tempo while you change presets (chapter 10).</p>
-<ul>
-  <li><b>Drag Tempo</b> in the mix strip to change it; <b>double-click</b> it for the tempo the preset keeps – the
-      factory's in a factory preset, the saved one in yours. With Host sync on, Tempo shows the host's tempo.</li>
-</ul>
+and the tempo while you change presets (chapter 10). Drag Tempo to change it, double-click it for the tempo the preset
+keeps; with Host sync on it shows the host's tempo.</p>
 <h3>Rhythmic factory presets</h3>
 <p>Sixteen factory presets are rhythmic: their loops – the Time of each group's first tap – are notes at the tempo they
 were made for. Without Host sync they play at that tempo exactly as the hardware did – Rhythm Delay 1 within 2 ms. With Host sync they follow the
@@ -598,19 +593,17 @@ does not change them.</p>
 <p>Tempo: the tempo the preset was made for. Fits from: the slowest tempo at which every loop fits the delay memory;
 below it a note is halved (see below).</p>
 <h3>The pedal on Tempo</h3>
-<p>In 61 6-Tap Multi Tap Delay and Rhythm Delay 1–5 Expression's recipe is <b>Tempo</b>: the pedal changes the tempo the
-loops play at, as the hardware's controller did – ×0.59 at the heel, ×1 at the middle, ×1.68 at the toe. With Host sync it
-multiplies the host's tempo, without it the preset's own; loops on notes follow it, loops in milliseconds are stretched by
-the same factor. TEMPO keeps showing the host's or the preset's tempo, the Expression strip shows the factor, and the tip
-over TEMPO the tempo the echoes play at. The other pedals that move time – Tape Speed and Delay Time – and the
-<b>Delay Time</b> macro stretch the loop itself, on a note or in milliseconds.</p>
+<p>In 61 6-Tap Multi Tap Delay and Rhythm Delay 1–5 Expression's recipe is <b>Tempo</b>: the pedal changes the tempo, ×0.59
+at the heel to ×1.68 at the toe, as the hardware's controller did – the host's tempo with Host sync, the preset's without.
+TEMPO keeps showing that tempo; the Expression strip shows the factor, the tip over TEMPO the tempo the echoes play at. Tape
+Speed, the Delay Time pedal and the Delay Time macro stretch the loop itself, on a note or in milliseconds.</p>
 <h3>Switching Host sync on</h3>
 <p>Pressing <span class="ui">Host sync</span> in the window puts the preset you hear in time: every loop still set in
 milliseconds becomes the nearest note at the preset's tempo – as <b>In time</b> does – and from then on follows the host.
 It is one undo step: <kbd>Ctrl</kbd>+<kbd>Z</kbd> brings back the milliseconds and switches Host sync off again.</p>
 <ul>
-  <li>Loops already on notes, and loops shorter than 1/32 – chorus, doubling, slapback – stay as they are.</li>
-  <li>Factory presets kept in milliseconds (above) are not moved. In time still works on them.</li>
+  <li>Loops already on notes, loops shorter than 1/32 – chorus, doubling, slapback – and the factory presets kept in
+      milliseconds stay as they are; In time still works on those.</li>
   <li>Nothing moves when a project or a preset loads with Host sync already on, when you change presets, when you switch
       Host sync off, or when the host changes it – automation or a restored project. Only your click moves the loops.</li>
 </ul>
