@@ -3583,10 +3583,16 @@ class Plugin {
     };
 
     /// The step of Snap to grid (3.3): 1/4, 1/8, 1/16, 1/32 or 1/64 of a whole note, straight or triplet - a setting of
-    /// the plug-in's, not of a patch; 1/16 at first.
+    /// the plug-in's, not of a patch; 1/16 at first. The project keeps it with the window's view (R-24).
     void GridInWindow(int denominator, bool triplet) {
-        grid_denominator_ = denominator == 4 || denominator == 8 || denominator == 32 || denominator == 64 ? denominator : 16;
+        const int was = grid_denominator_;
+        const bool was_triplet = grid_triplet_;
+        grid_denominator_ = KnownGrid(denominator) ? denominator : 16;
         grid_triplet_ = triplet;
+        if (grid_denominator_ != was || grid_triplet_ != was_triplet) Dirty();    // kept in the project (R-24)
+    }
+    static bool KnownGrid(std::uint32_t denominator) {
+        return denominator == 4 || denominator == 8 || denominator == 16 || denominator == 32 || denominator == 64;
     }
     int grid_denominator() const { return grid_denominator_; }
     bool grid_triplet() const { return grid_triplet_; }
@@ -3595,21 +3601,26 @@ class Plugin {
     /// In time on a patch (3.2): its loops that are numbers - the TIME of the head of each sounding group - become the
     /// nearest musical notes at the patch's own tempo (not the host's: its milliseconds were made for it); loops
     /// shorter than 1/32 stay, and so do loops on notes already. A factory patch with notes of its own (3.1) gets
-    /// those back for its loops that are numbers - and, kept with no notes at all (as 0.6 and 0.7 keep an edit of it),
-    /// the tempo it was made at too: at that tempo it sounds as it did. A tempo the user gave it beside notes stays.
-    /// The TAPs keep their percentages; those on notes follow their loop.
+    /// those back for its loops whose milliseconds are the factory's - and, kept with no notes at all (as 0.6 and 0.7
+    /// keep an edit of it) and no loop of the user's own, the tempo it was made at too: at that tempo it sounds as it
+    /// did. A loop the user has set to milliseconds of his own is as any: its nearest note, his tempo kept (R-22). The
+    /// TAPs keep their percentages; those on notes follow their loop.
     void InTime(int place, ud::Patch& patch, Tempo& tempo, TimeChange& change) const {
         const ud::Patch before = Resolve(patch, tempo, tempo.bpm, place);
         const Tempo factory = FactoryTempo(place);
         if (AnyNote(factory)) {
             const bool numbers_only = !AnyNote(tempo);
+            bool own_loop = false;
             for (int band = 0; band < ud::kBands; ++band) {
                 if (factory.time[band] != 0 && tempo.time[band] == 0 && ud::GroupHead(patch, band) == band) {
-                    tempo.time[band] = factory.time[band];
-                    patch.band[band].time_ms = FactoryPatch(place).band[band].time_ms;
+                    if (patch.band[band].time_ms == FactoryPatch(place).band[band].time_ms) {
+                        tempo.time[band] = factory.time[band];
+                    } else {
+                        own_loop = true;
+                    }
                 }
             }
-            if (numbers_only) {
+            if (numbers_only && !own_loop) {
                 tempo.bpm = factory.bpm;
             }
         }
@@ -3696,7 +3707,9 @@ class Plugin {
                 if (!patch.band[band].on || tap <= 0.0f || tap >= 100.0f) {
                     continue;
                 }
-                const float snapped = static_cast<float>(100.0 * std::floor(static_cast<double>(tap) / 100.0 * n + 0.5) / n);
+                // The nearest k/n, k >= 1: an echo is not the direct sound - a TAP nearer than the first step takes it (R-23).
+                const double k = std::max(1.0, std::floor(static_cast<double>(tap) / 100.0 * n + 0.5));
+                const float snapped = static_cast<float>(100.0 * k / n);
                 if (snapped != tap) {
                     const float moved = std::fabs(snapped - tap) * loop / 100.0f;
                     ++change.lines;
@@ -3719,7 +3732,8 @@ class Plugin {
     /// The user's bank holds a patch at this place.
     bool user_used(int place) const { return IsUser(place) && user_.slot[UserIndex(place)].used; }
     /// A user patch's name as the window has it: the one a project brought with its version of the patch, while that
-    /// version is the window's (3.10, LM-02) - else the bank's; for an empty slot the project's, if any.
+    /// version is the window's and differs from the bank's in its patch or tempo (3.10, LM-02; SettleName lets it go
+    /// when it does not - R-19) - else the bank's; for an empty slot the project's, if any.
     std::wstring UserName(int place) const {
         const int index = UserIndex(place);
         return !kept_name_[index].empty() || !user_.slot[index].used ? kept_name_[index] : user_.slot[index].name;
@@ -3731,12 +3745,14 @@ class Plugin {
         const int index = UserIndex(place);
         return user_.slot[index].used && kept_name_[index] == user_.slot[index].name ? std::wstring() : kept_name_[index];
     }
-    /// The window's patch at `place` is not what is kept: its patch, its tempo - or, of a user patch in the bank, its name.
+    /// The window's patch at `place` is not what is kept: its patch or its tempo. A name alone is no edit (R-19).
     bool Differs(int place) const {
-        if (!SamePatch(bank_view_[place], Stored(place)) || !SameTempo(tempo_view_[place], StoredTempo(place))) return true;
-        if (!IsUser(place)) return false;
-        const int index = UserIndex(place);
-        return user_.slot[index].used && !kept_name_[index].empty() && kept_name_[index] != user_.slot[index].name;
+        return !SamePatch(bank_view_[place], Stored(place)) || !SameTempo(tempo_view_[place], StoredTempo(place));
+    }
+    /// A user patch the window has as the bank has it is the bank's - its name too: a project's name goes (R-19), and
+    /// an edit later on shows the bank's name.
+    void SettleName(int place) {
+        if (IsUser(place) && user_used(place) && !Differs(place)) kept_name_[UserIndex(place)].clear();
     }
     /// The patch's name alone. An empty user slot has none.
     std::wstring Name(int place) const {
@@ -3831,6 +3847,7 @@ class Plugin {
         kept_name_[UserIndex(place)].clear();       // the patch shown has the new name (3.10)
         edited_[place] = Differs(place);
         if (!edited_[place]) base.reset();
+        else Dirty();                               // the project keeps this version, now under the new name (R-20)
         TitlesChanged();
         return true;
     }
@@ -4498,7 +4515,7 @@ class Plugin {
         if (a.output == b.output && a.bypass == b.bypass && a.expression_morph == b.expression_morph && a.compare.side_b == b.compare.side_b
             && a.compare.hold.Same(b.compare.hold) && SameSound(a.compare.other, b.compare.other)
             && SameMorph(a.compare.morph, b.compare.morph)
-            && SameSound(a.current, b.current) && a.name == b.name && a.compare.other_name == b.compare.other_name) return;
+            && SameSound(a.current, b.current)) return;
         history_.resize(cursor_);
         if (history_.size() == 100) history_.erase(history_.begin());
         history_.push_back(step_);
@@ -4885,6 +4902,9 @@ class Plugin {
     // UDMV v9 appends the Modern Dusk preference to v8 (Vintage zoom).
     // A legacy project reopens in its original mint palette; new instances start in Dusk.
     // Read and validate all layout indices before using them in the independent per-view zoom array.
+    // 0.8 (R-24): after v9's bytes, a record "GS01" - Snap to grid's step, its denominator and 1 for triplets -, written
+    // only when the step is not 1/16 straight: a view as 0.7 keeps it is byte for byte the same, and a reader that does
+    // not know the record (0.6, 0.7) never reads that far. Without it, or with a step not known, the step is 1/16.
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE SetControllerState(void* face, Steinberg_IBStream* state) {
         unsigned char bytes[60] = {};
         if (!state || !ReadBytes(state, bytes, 12) || std::memcmp(bytes, "UDMV", 4) != 0) {
@@ -4921,8 +4941,14 @@ class Plugin {
         plugin.set_view_zoom(UiMode::Modern, version >= 5 ? TakeFloat(bytes + 36) : 1.0f);
         plugin.set_view_zoom(UiMode::Vintage, version >= 8 ? TakeFloat(bytes + 52) : 1.0f);
         plugin.RememberView(mode, previous);
+        unsigned char grid[kGridBytes] = {};
+        const bool has_grid = version >= 9 && ReadBytes(state, grid, kGridBytes) && std::memcmp(grid, "GS01", 4) == 0
+            && KnownGrid(TakeNumber(grid + 4)) && TakeNumber(grid + 8) <= 1;
+        plugin.grid_denominator_ = has_grid ? static_cast<int>(TakeNumber(grid + 4)) : 16;
+        plugin.grid_triplet_ = has_grid && TakeNumber(grid + 8) == 1;
         return Steinberg_kResultOk;
     }
+    static constexpr int kGridBytes = 12;
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetControllerState(void* face, Steinberg_IBStream* state) {
         if (!state) {
             return Steinberg_kInvalidArgument;
@@ -4944,7 +4970,16 @@ class Plugin {
         PutFloat(bytes + 52, plugin.view_zoom(UiMode::Vintage));
         PutNumber(bytes + 56, plugin.theme());
         Steinberg_int32 written = 0;
-        return state->lpVtbl->write(state, bytes, sizeof(bytes), &written) == Steinberg_kResultOk && written == sizeof(bytes)
+        if (state->lpVtbl->write(state, bytes, sizeof(bytes), &written) != Steinberg_kResultOk || written != sizeof(bytes)) {
+            return Steinberg_kResultFalse;
+        }
+        if (plugin.grid_denominator_ == 16 && !plugin.grid_triplet_) {
+            return Steinberg_kResultOk;             // the step at first: nothing more, as 0.7 writes it
+        }
+        unsigned char grid[kGridBytes] = {'G', 'S', '0', '1'};
+        PutNumber(grid + 4, static_cast<std::uint32_t>(plugin.grid_denominator_));
+        PutNumber(grid + 8, plugin.grid_triplet_ ? 1u : 0u);
+        return state->lpVtbl->write(state, grid, kGridBytes, &written) == Steinberg_kResultOk && written == kGridBytes
                    ? Steinberg_kResultOk : Steinberg_kResultFalse;
     }
     static Steinberg_int32 SMTG_STDMETHODCALLTYPE GetParameterCount(void*) { return kParameterCount; }
@@ -5335,6 +5370,7 @@ class Plugin {
         }
         if (place >= 0) {
             edited_[place] = Differs(place);
+            SettleName(place);
             if (IsUser(place)) {
                 auto& base = draft_base_[UserIndex(place)];
                 if (!edited_[place]) base.reset();
@@ -5431,6 +5467,7 @@ class Plugin {
         }
         for (int place = 0; place < kPlaces; ++place) {
             edited_[place] = Differs(place);
+            SettleName(place);
         }
         TitlesChanged();
     }
@@ -5482,7 +5519,6 @@ class Plugin {
         user_ = bank;
         for (int index = 0; index < kUserPlaces; ++index) {
             const int place = kFactoryPlaces + index;
-            if (was_kept[index] && user_.slot[index].used) kept_name_[index].clear();   // it follows the bank, its name too
             if (was_kept[index] && (!SamePatch(bank_view_[place], Stored(place)) || !SameTempo(tempo_view_[place], StoredTempo(place)))) {
                 bank_view_[place] = Stored(place);
                 tempo_view_[place] = StoredTempo(place);
@@ -5490,6 +5526,7 @@ class Plugin {
             } else {
                 edited_[place] = Differs(place);
             }
+            SettleName(place);                      // as the bank has it: it follows the bank, its name too
             if (!edited_[place]) draft_base_[index].reset();
         }
         if (handler_ != nullptr) {
