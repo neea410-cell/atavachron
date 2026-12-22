@@ -9511,15 +9511,15 @@ void CheckMidiSteps(Module& module, HostContext& host) {
             const bool moved = Compare(quiet, by_cc).samples > 0 && Compare(quiet, by_automation).samples > 0;
             const bool ok = moved && AllNumbers(by_cc) && cc_clicks <= quantized_clicks && SharpestOf(by_cc, from) <= quantized_sharpest * 1.05 + 1e-6;
             all_ok = all_ok && ok;
-            char line_seen[220];
-            std::snprintf(line_seen, sizeof(line_seen), " [%s %.0f s: CC %zu, on 128 steps %zu, smooth %zu; sharpest %.4f / %.4f / %.4f, still %.4f%s%s]",
-                          one.name, seconds, cc_clicks, quantized_clicks, automation_clicks, SharpestOf(by_cc, from), quantized_sharpest,
-                          SharpestOf(by_automation, from), SharpestOf(quiet, from), moved ? "" : ", did not move", ok ? "" : " - MORE");
-            seen += line_seen;
+            Note("M05 %s %.0f s: clicks CC %zu, on 128 steps %zu, smooth %zu; sharpest %.4f / %.4f / %.4f, still %.4f%s%s", one.name, seconds,
+                 cc_clicks, quantized_clicks, automation_clicks, SharpestOf(by_cc, from), quantized_sharpest, SharpestOf(by_automation, from),
+                 SharpestOf(quiet, from), moved ? "" : ", did not move", ok ? "" : " - MORE");
+            seen += ok ? "" : std::string(" ") + one.name;
         }
     }
-    Report(all_ok, "M05 a pedal on MIDI (128 steps of CC) sweeping Expression in 1 s and 5 s clicks no more than automation of the same "
-           "line on 128 steps (clicks: CC, automation on 128 steps, smooth automation):%s", seen.c_str());
+    Report(all_ok, "M05 a pedal on MIDI (128 steps of CC) sweeping Expression in 1 s and 5 s through 511, 431, 421, 631 and Morph led by "
+           "Expression clicks no more than automation of the same line on 128 steps (each case above)%s%s", seen.empty() ? "" : "; more in:",
+           seen.c_str());
 }
 
 /// Morph (0.7), the host's parameter 12: what it says of itself; a line drawn on its lane plays the same bits in blocks
