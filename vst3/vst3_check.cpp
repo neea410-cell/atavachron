@@ -4821,7 +4821,7 @@ void CheckEditor(Module& module, HostContext& host, const Paths& paths) {
     DoubleClickAt(child, CellX(4), CellY(kTimeRow));
     const bool list_harmless = view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0) == Steinberg_kResultTrue && (edited_now(now), now.band[4].time_ms == 600.0f);
     RightClickAt(child, CellX(4), CellY(kTimeRow));
-    const POINT factory_item = MenuItemOf(CellX(4), CellY(kTimeRow), kControls, kControls + 2);
+    const POINT factory_item = MenuItemOf(CellX(4), CellY(kTimeRow), kControls, kControls + 4);
     ClickAt(child, factory_item.x, factory_item.y);
     edited_now(now);
     const bool factory_time = list_harmless && now.band[4].time_ms == 300.0f;
@@ -8452,7 +8452,7 @@ void CheckSyncMenu(Module& module, HostContext& host, const Paths& paths) {
         bool factory_note = true, factory_undone = true, half_tip = true;
         if (layout.mode == 0) {
             RightClickAt(child, CellX(0), CellY(kTimeRow));
-            const POINT factory_item = MenuItemOf(CellX(0), CellY(kTimeRow), kControls, kControls + 2);
+            const POINT factory_item = MenuItemOf(CellX(0), CellY(kTimeRow), kControls, kControls + 4);
             save("factory_value_menu", PictureOf(child, false));
             ClickAt(child, factory_item.x, factory_item.y);
             const auto restored = TempoIn(plugin.State(), 732);
@@ -8555,6 +8555,146 @@ void CheckMidiWindow(Module& module, HostContext& host) {
     Report(after == LabelOf(44) && before != after && patch == NormalizedOf(44),
            "M13 the window open, CC70 for the factory's 45th, the host telling the controller nothing: the window shows \"%s\" (was \"%s\"), "
            "Patch on the controller %d", after.c_str(), before.c_str(), patch == NormalizedOf(44));
+}
+
+// ---- checks: notes and numbers from a value's menu (0.8, UI-02, the author's decision 22.12.2026) --------------------------
+// TIME, TAP and SPEED can be a note or a number in every layout, and the right click on the value says so: its menu ends
+// with "Notes..." - the notes' list, in Modern and Vintage too - and "Milliseconds" (for TAP "Percent", for SPEED "Free
+// speed"), which lets go of the note and keeps the value as it sounds. On 732, line 1's TIME (the loop of its group of
+// eight, 1/2 at the factory's 104.35): Milliseconds gives 1150 ms, Notes... and 1/4 gives the quarter; one step of Undo each.
+
+struct ValueMenuLayout {
+    unsigned mode;                                  // as the view's state has it
+    const char* name;
+    int width, height;                              // the window at a scale of 1
+    int x, y;                                       // line 1's TIME
+};
+
+constexpr ValueMenuLayout kValueMenuLayouts[] = {
+    {0, "compact", 628, 608, 121, 305},
+    {1, "wide", 1120, 700, 200, 326},
+    {2, "matrix", 1120, 700, 249, 125},
+    {3, "modern", 1120, 700, 836, 199},
+    {4, "vintage", 1120, 700, 115, 405},
+};
+
+/// A point inside item `item` of a value's menu of `count` items opened by a right click at (x, y).
+POINT ValueMenuPoint(const ValueMenuLayout& layout, int item, int count) {
+    const int row = layout.mode == 0 ? 20 : 24;
+    const int height = count * row + 6;
+    const int top = layout.y + height > layout.height ? layout.height - height : layout.y;
+    return POINT{std::min(layout.x + 40, layout.width - 60), top + 3 + item * row + row / 2};
+}
+
+/// The middle of entry `index` of the notes' list: 0 "a number", then the notes, a column after another.
+POINT NoteEntryPoint(const ValueMenuLayout& layout, int index) {
+    if (layout.mode == 0) {
+        return POINT{NoteX(index), NoteY(index)};
+    }
+    return POINT{16 + 4 + (index / 10) * 135 + 60, 62 + 24 + (index % 10) * 18 + 9};
+}
+
+void CheckValueNotes(Module& module, HostContext& host, const Paths& paths) {
+    const int rhythm = PlaceOfName("732");
+    const ud::Patch factory = ud::kPedalPatches.patch[rhythm];
+    constexpr int kTimeMenuItems = kControls + 4;   // Control 1-8, the factory's value, Enter value, Notes..., Milliseconds
+    constexpr int kNotesItem = kControls + 2, kNumberItem = kControls + 3;
+    for (const ValueMenuLayout& layout : kValueMenuLayouts) {
+        Handler handler;
+        Instance plugin;
+        Stream view_state;
+        view_state.bytes = ViewStateBytes(layout.mode);
+        if (!plugin.Make(module, host, &handler) || !plugin.Start(48000.0)
+            || plugin.controller->lpVtbl->setState(plugin.controller, view_state.AsStream()) != Steinberg_kResultOk
+            || !plugin.Recall(rhythm)) {
+            Report(false, "UI-02 %s: the plug-in starts with 732", layout.name);
+            plugin.Free();
+            continue;
+        }
+        auto* controller = plugin.controller;
+        auto* view = controller->lpVtbl->createView(controller, "editor");
+        Frame frame;
+        frame.window = MakeHostWindow(layout.width, layout.height);
+        const auto close = [&]() {
+            if (view) {
+                view->lpVtbl->removed(view);
+                view->lpVtbl->setFrame(view, nullptr);
+                view->lpVtbl->release(view);
+            }
+            DestroyWindow(frame.window);
+            plugin.Stop();
+            return plugin.Free() == 0;
+        };
+        if (!view || !frame.window) {
+            Report(false, "UI-02 %s: a window", layout.name);
+            close();
+            continue;
+        }
+        void* scale_face = nullptr;
+        if (view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &scale_face) == Steinberg_kResultOk) {
+            auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(scale_face);
+            dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
+            dpi->lpVtbl->release(dpi);
+        }
+        view->lpVtbl->setFrame(view, frame.AsFrame());
+        view->lpVtbl->attached(view, frame.window, "HWND");
+        HWND child = GetWindow(frame.window, GW_CHILD);
+        RECT client = {};
+        if (!child || !GetClientRect(child, &client) || client.right != layout.width || client.bottom != layout.height) {
+            Note("the screen is not at a scale of 1: the value's menu is not checked here");
+            close();
+            continue;
+        }
+        const std::string prefix = paths.folder + "\\value_";
+        const auto save = [&](const char* what, const Picture& picture) {
+            png::WriteRgb(prefix + what + "_" + layout.name + ".png", picture.rgb.data(), picture.width, picture.height);
+        };
+        const auto ctrl_z = [&]() { return view->lpVtbl->onKeyDown(view, u'z', 0, 4) == Steinberg_kResultTrue; };
+        const auto time_note = [&]() {
+            const auto tempo = TempoIn(plugin.State(), 732);
+            return tempo.size() == 28 ? static_cast<int>(tempo[4]) : -1;
+        };
+        Pump(100);
+        const auto initial = plugin.State();
+        const Picture closed = PictureOf(child, false);
+
+        // Milliseconds: the note let go of, the loop as it sounds - 1150 ms -, the preset edited; one Ctrl+Z.
+        RightClickAt(child, layout.x, layout.y);
+        save("menu", PictureOf(child, false));
+        const POINT number_item = ValueMenuPoint(layout, kNumberItem, kTimeMenuItems);
+        ClickAt(child, number_item.x, number_item.y);
+        std::vector<std::pair<int, ud::Patch>> edits;
+        EditedIn(plugin.State(), &edits);
+        const bool to_number = time_note() == 0 && edits.size() == 1 && edits[0].first == 732
+            && edits[0].second.band[0].time_ms == factory.band[0].time_ms;
+        const bool number_undone = ctrl_z() && plugin.State() == initial;
+
+        // Notes...: the notes' list over the window, in every layout; 1/4 from it; one Ctrl+Z.
+        RightClickAt(child, layout.x, layout.y);
+        const POINT notes_item = ValueMenuPoint(layout, kNotesItem, kTimeMenuItems);
+        ClickAt(child, notes_item.x, notes_item.y);
+        const Picture listed = PictureOf(child, false);
+        save("notes", listed);
+        const double list_share = ShareApart(closed, listed);
+        const POINT quarter = NoteEntryPoint(layout, kQuarter);
+        ClickAt(child, quarter.x, quarter.y);
+        const bool to_quarter = time_note() == kQuarter;
+        const bool quarter_undone = ctrl_z() && plugin.State() == initial;
+
+        // For the author: does a double click on TIME open the notes' list in this layout?
+        view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0);
+        DoubleClickAt(child, layout.x, layout.y);
+        const double doubled_share = ShareApart(closed, PictureOf(child, false));
+        view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0);
+        view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0);
+        Note("UI-02 %s: a double click on TIME changes %.3f of the window (the notes' list: %.3f)", layout.name, doubled_share, list_share);
+        const bool unchanged = plugin.State() == initial;
+        const bool gone = close();
+        Report(to_number && number_undone && list_share > 0.05 && to_quarter && quarter_undone && unchanged && gone,
+               "UI-02 %s: right click on line 1's TIME of 732 - Milliseconds lets go of the note 1/2 and keeps 1150 ms (%d), one Ctrl+Z (%d); "
+               "Notes... opens the notes' list (%.3f of the window), 1/4 from it (%d), one Ctrl+Z (%d); nothing left (%d)",
+               layout.name, to_number, number_undone, list_share, to_quarter, quarter_undone, unchanged && gone);
+    }
 }
 
 // ---- checks: Expression as a factor on the host's tempo (0.8, 3.6, the prototype of G16) -----------------------------------
@@ -11020,7 +11160,7 @@ int main(int count, char** arguments) {
     }
 #endif
     if (count < 3) {
-        std::printf("vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe> | --check-recall | --check-morph | --check-shared-window | --check-sync-menu | --check-midi | --check-midi-steps | --check-tempo-factor]\n"
+        std::printf("vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe> | --check-recall | --check-morph | --check-shared-window | --check-sync-menu | --check-value-notes | --check-midi | --check-midi-steps | --check-tempo-factor]\n"
                     "vst3_check unseen <file for what it prints> <program> [its arguments ...]\n");
         return 2;
     }
@@ -11121,6 +11261,10 @@ int main(int count, char** arguments) {
             CheckSyncMenu(module, host, paths);
             return module.Unload() && !checks_failed ? 0 : 1;
         }
+        if (count == 4 && std::string(arguments[3]) == "--check-value-notes") {
+            CheckValueNotes(module, host, paths);
+            return module.Unload() && !checks_failed ? 0 : 1;
+        }
         if (count == 4 && std::string(arguments[3]) == "--check-recall") {
             CheckCompare(module, host, paths, true);
             return module.Unload() && !checks_failed ? 0 : 1;
@@ -11161,6 +11305,7 @@ int main(int count, char** arguments) {
         CheckUserPatches(module, host, paths);
         CheckTempo(module, host, paths);
         CheckSyncMenu(module, host, paths);
+        CheckValueNotes(module, host, paths);
         CheckPatchLevel(module, host, paths);
         CheckSpeed(module, host);
         CheckBankMove(module, host, paths);
