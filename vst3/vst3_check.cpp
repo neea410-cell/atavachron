@@ -9401,6 +9401,127 @@ void CheckMidi(Module& module, HostContext& host, const Paths& paths) {
            "blocks: the bits of blocks with no events (%zu apart)", with_events.samples);
 }
 
+// ---- checks: CC's seven bits (0.8, M05) ---------------------------------------------------------------------------------------
+// A pedal on MIDI sweeps Expression 0 -> 1 in 1 s and in 5 s. As a host sends a CC: 128 steps, each a point where the sweep
+// crosses it. As a host sends its automation of the same line: a point at each block's first and last sample. Through 511
+// (Tape Speed), 431 (Delay Time), 421 (Long Delay Feedback), 631 (Tempo) and Morph led by Expression (431 to its own times
+// halved), a steady chord of 220 and 330 Hz (faded in over 0.1 s). A click: a sample from 0.5 s on whose second difference
+// stands over three times the most the chord has there without the pedal moving. As the spec's M05 asks, the CC's clicks
+// are no more than those of automation of the same line on 128 steps, and its sharpest no sharper (5 %) - taking the worse
+// of two such automations, the values rounded and the values the step below (where a host puts the steps is chance, and
+// both are seven bits of the same line). Automation that is not stepped is measured beside them, for what seven bits
+// cost at all.
+std::size_t ClicksOf(const Stereo& sound, double threshold, std::size_t from = 2) {
+    std::size_t clicks = 0;
+    for (std::size_t n = from < 2 ? 2 : from; n < sound.size(); ++n) {
+        const double left = sound.left[n] - 2.0 * sound.left[n - 1] + sound.left[n - 2];
+        const double right = sound.right[n] - 2.0 * sound.right[n - 1] + sound.right[n - 2];
+        clicks += std::fabs(left) > threshold || std::fabs(right) > threshold ? 1 : 0;
+    }
+    return clicks;
+}
+double SharpestOf(const Stereo& sound, std::size_t from = 2) {
+    double most = 0.0;
+    for (std::size_t n = from < 2 ? 2 : from; n < sound.size(); ++n) {
+        most = std::fmax(most, std::fabs(sound.left[n] - 2.0 * sound.left[n - 1] + sound.left[n - 2]));
+        most = std::fmax(most, std::fabs(sound.right[n] - 2.0 * sound.right[n - 1] + sound.right[n - 2]));
+    }
+    return most;
+}
+
+void CheckMidiSteps(Module& module, HostContext& host) {
+    const double rate = 48000.0;
+    const double pi = 3.14159265358979323846;
+    Stereo chord;
+    chord.Resize(static_cast<std::size_t>(7.0 * rate));
+    for (std::size_t n = 0; n < chord.size(); ++n) {
+        const double t = static_cast<double>(n) / rate;
+        const double fade = t < 0.1 ? 0.5 - 0.5 * std::cos(pi * t / 0.1) : 1.0;     // in over 0.1 s: no step of its own
+        chord.left[n] = static_cast<float>(fade * (0.2 * std::sin(2.0 * pi * 220.0 * t) + 0.15 * std::sin(2.0 * pi * 330.0 * t)));
+        chord.right[n] = static_cast<float>(fade * (0.2 * std::sin(2.0 * pi * 220.0 * t + 0.5) + 0.15 * std::sin(2.0 * pi * 330.0 * t + 0.3)));
+    }
+    const ud::Patch long_a = ud::kPedalPatches.patch[PlaceOfName("431")];
+    ud::Patch long_b = long_a;
+    for (ud::BandParams& band : long_b.band) {
+        band.time_ms *= 0.5f;
+    }
+    struct Case {
+        const char* name;
+        std::vector<unsigned char> state;
+    };
+    const std::vector<Case> cases = {
+        {"511", StateBytes(511, false, 0)},
+        {"431", StateBytes(431, false, 0)},
+        {"421", StateBytes(421, false, 0)},
+        {"631", StateBytes(631, false, 0)},
+        {"Morph by Expression", MorphStateBytes(431, long_a, long_b, 0.0f, 1, {0, 0, 0, 0}, 0.5f, 1u << 8)},
+    };
+    LanePlay play;
+    play.id = kExpressionParameter;
+    const double start = 1.0;                       // the sweep starts after a second of the chord
+    bool all_ok = true;
+    std::string seen;
+    for (const Case& one : cases) {
+        for (const double seconds : {1.0, 5.0}) {
+            const auto line = [&](std::size_t frame) {
+                const double t = (static_cast<double>(frame) / rate - start) / seconds;
+                return t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+            };
+            const LanePoints automation = [&](std::size_t at, int count) {
+                std::vector<std::pair<Steinberg_int32, double>> points = {{0, line(at)}};
+                if (count > 1) points.push_back({count - 1, line(at + static_cast<std::size_t>(count) - 1)});
+                return points;
+            };
+            const auto seven_bits = [](double value) { return std::round(value * 127.0) / 127.0; };
+            const LanePoints quantized = [&](std::size_t at, int count) {   // the same line, its values on 128 steps
+                std::vector<std::pair<Steinberg_int32, double>> points = {{0, seven_bits(line(at))}};
+                if (count > 1) points.push_back({count - 1, seven_bits(line(at + static_cast<std::size_t>(count) - 1))});
+                return points;
+            };
+            const auto seven_bits_down = [](double value) { return std::floor(value * 127.0 + 1e-9) / 127.0; };
+            const LanePoints quantized_down = [&](std::size_t at, int count) {   // the same, each value the step below it
+                std::vector<std::pair<Steinberg_int32, double>> points = {{0, seven_bits_down(line(at))}};
+                if (count > 1) points.push_back({count - 1, seven_bits_down(line(at + static_cast<std::size_t>(count) - 1))});
+                return points;
+            };
+            const LanePoints cc = [&](std::size_t at, int count) {
+                std::vector<std::pair<Steinberg_int32, double>> points;
+                if (at == 0) points.push_back({0, 0.0});
+                for (int step = 1; step <= 127; ++step) {
+                    const std::size_t frame = static_cast<std::size_t>(std::llround((start + seconds * step / 127.0) * rate));
+                    if (frame >= at && frame < at + static_cast<std::size_t>(count)) {
+                        points.push_back({static_cast<Steinberg_int32>(frame - at), step / 127.0});
+                    }
+                }
+                return points;
+            };
+            const LanePoints still = [&](std::size_t at, int) {
+                return at == 0 ? std::vector<std::pair<Steinberg_int32, double>>{{0, 0.0}} : std::vector<std::pair<Steinberg_int32, double>>{};
+            };
+            const Stereo quiet = RenderLane(module, host, one.state, chord, rate, play, still);
+            const Stereo by_automation = RenderLane(module, host, one.state, chord, rate, play, automation);
+            const Stereo by_cc = RenderLane(module, host, one.state, chord, rate, play, cc);
+            const Stereo by_quantized = RenderLane(module, host, one.state, chord, rate, play, quantized);
+            const Stereo by_quantized_down = RenderLane(module, host, one.state, chord, rate, play, quantized_down);
+            const std::size_t from = static_cast<std::size_t>(0.5 * rate);
+            const double threshold = 3.0 * SharpestOf(quiet, from) + 1e-6;
+            const std::size_t automation_clicks = ClicksOf(by_automation, threshold, from), cc_clicks = ClicksOf(by_cc, threshold, from);
+            const std::size_t quantized_clicks = std::max(ClicksOf(by_quantized, threshold, from), ClicksOf(by_quantized_down, threshold, from));
+            const double quantized_sharpest = std::fmax(SharpestOf(by_quantized, from), SharpestOf(by_quantized_down, from));
+            const bool moved = Compare(quiet, by_cc).samples > 0 && Compare(quiet, by_automation).samples > 0;
+            const bool ok = moved && AllNumbers(by_cc) && cc_clicks <= quantized_clicks && SharpestOf(by_cc, from) <= quantized_sharpest * 1.05 + 1e-6;
+            all_ok = all_ok && ok;
+            char line_seen[220];
+            std::snprintf(line_seen, sizeof(line_seen), " [%s %.0f s: CC %zu, on 128 steps %zu, smooth %zu; sharpest %.4f / %.4f / %.4f, still %.4f%s%s]",
+                          one.name, seconds, cc_clicks, quantized_clicks, automation_clicks, SharpestOf(by_cc, from), quantized_sharpest,
+                          SharpestOf(by_automation, from), SharpestOf(quiet, from), moved ? "" : ", did not move", ok ? "" : " - MORE");
+            seen += line_seen;
+        }
+    }
+    Report(all_ok, "M05 a pedal on MIDI (128 steps of CC) sweeping Expression in 1 s and 5 s clicks no more than automation of the same "
+           "line on 128 steps (clicks: CC, automation on 128 steps, smooth automation):%s", seen.c_str());
+}
+
 /// Morph (0.7), the host's parameter 12: what it says of itself; a line drawn on its lane plays the same bits in blocks
 /// of any size and offline (the plug-in blends on a grid of its own, not the host's block); a lane that stands still,
 /// and one with no ends to blend, leave the sound exactly as without them.
@@ -10813,7 +10934,7 @@ int main(int count, char** arguments) {
     }
 #endif
     if (count < 3) {
-        std::printf("vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe> | --check-recall | --check-morph | --check-shared-window | --check-sync-menu | --check-midi]\n"
+        std::printf("vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe> | --check-recall | --check-morph | --check-shared-window | --check-sync-menu | --check-midi | --check-midi-steps]\n"
                     "vst3_check unseen <file for what it prints> <program> [its arguments ...]\n");
         return 2;
     }
@@ -10895,6 +11016,10 @@ int main(int count, char** arguments) {
             CheckMorphWindow(module, host);
             return module.Unload() && !checks_failed ? 0 : 1;
         }
+        if (count == 4 && std::string(arguments[3]) == "--check-midi-steps") {
+            CheckMidiSteps(module, host);
+            return module.Unload() && !checks_failed ? 0 : 1;
+        }
         if (count == 4 && std::string(arguments[3]) == "--check-midi") {
             CheckMidi(module, host, paths);
 #if defined(_WIN32)
@@ -10953,6 +11078,7 @@ int main(int count, char** arguments) {
         CheckMorph(module, host);
         CheckMorphWindow(module, host);
         CheckMidi(module, host, paths);
+        CheckMidiSteps(module, host);
         CheckMidiWindow(module, host);
 #else
         // Linux and macOS: everything that does not drive the Win32 window
@@ -10972,6 +11098,7 @@ int main(int count, char** arguments) {
         CheckNewView(module, host, paths);
         CheckMorph(module, host);
         CheckMidi(module, host, paths);
+        CheckMidiSteps(module, host);
 #if defined(__linux__)
         CheckLinuxWindow(module, host, paths);
 #elif defined(__APPLE__)
