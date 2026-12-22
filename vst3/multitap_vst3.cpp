@@ -3580,6 +3580,27 @@ class Plugin {
         int lines = 0;
         float largest_ms = 0.0f;
         const wchar_t* refused = nullptr;           // Snap to grid cannot: why - nothing has changed
+        bool changed = false;                       // the patch or its tempo has: one step of Undo
+
+        /// What the window says of it over the graph (3.8, G12): `action` its name, `now` what the loops or TAPs are on
+        /// when nothing moved but they were set anew.
+        std::wstring Words(const wchar_t* action, const wchar_t* now) const {
+            if (refused != nullptr) {
+                return refused;
+            }
+            wchar_t line[160];
+            if (!changed) {
+                WideFormat(line, 160, L"%ls: nothing to change.", action);
+            } else if (lines == 0) {
+                WideFormat(line, 160, L"%ls: %ls now, nothing moved.", action, now);
+            } else if (largest_ms < 0.05f) {
+                WideFormat(line, 160, L"%ls: %d line%ls moved by less than 0.1 ms.", action, lines, lines == 1 ? L"" : L"s");
+            } else {
+                WideFormat(line, 160, lines == 1 ? L"%ls: %d line%ls moved by %.1f ms." : L"%ls: %d line%ls moved by up to %.1f ms.",
+                           action, lines, lines == 1 ? L"" : L"s", static_cast<double>(largest_ms));
+            }
+            return line;
+        }
     };
 
     /// The step of Snap to grid (3.3): 1/4, 1/8, 1/16, 1/32 or 1/64 of a whole note, straight or triplet - a setting of
@@ -3669,6 +3690,7 @@ class Plugin {
         bank_view_[place] = patch;
         tempo_view_[place] = tempo;
         Post(place, false);
+        change.changed = true;
         return change;
     }
 
@@ -3726,6 +3748,7 @@ class Plugin {
         bank_view_[place] = patch;
         tempo_view_[place] = tempo;
         Post(place, false);
+        change.changed = true;
         return change;
     }
 
@@ -9106,7 +9129,8 @@ class TapView final : public EditorSurface {
     /// What the mouse is doing while its button is down.
     enum class Drag : std::uint8_t { None, Level, ListBar, Value, Choice, Node, Connect, ControlBar, Range, Grip, Note, Tempo, Motion, Morph, Expression };
     /// What an item of a menu does.
-    enum class Action : std::uint8_t { None, Choose, Assign, Release, Factory, Revert, SwitchOn, Listen, WholeRange, Zoom, SwitchView, ToggleTooltips, ToggleFlow, Palette, Save, SaveAs, Rename, Clear, Tools, Lock, History, Number, About };
+    enum class Action : std::uint8_t { None, Choose, Assign, Release, Factory, Revert, SwitchOn, Listen, WholeRange, Zoom, SwitchView, ToggleTooltips, ToggleFlow, Palette, Save, SaveAs, Rename, Clear, Tools, Lock, History, Number, About,
+                                       InTime, Snap, Grid, Triplet };
     struct Item {
         wchar_t text[64] = {};
         Action action = Action::None;
@@ -12378,6 +12402,32 @@ class TapView final : public EditorSurface {
         ShowMenu(x, y);
     }
 
+    /// Host sync's own menu, by a right click in every layout (3.8; the author's decision 17, UI-01): In time and Snap
+    /// to grid for the shown preset, and the grid's step - a setting of the plug-in's, kept with the view.
+    void OpenSyncMenu(int x, int y) {
+        menu_ = Menu{};
+        Add(L"In time", Action::InTime, 0);
+        wchar_t snap[64];
+        WideFormat(snap, 64, L"Snap to grid (1/%d%ls)", plugin_.grid_denominator(), plugin_.grid_triplet() ? L" triplet" : L"");
+        Add(snap, Action::Snap, 0);
+        Rule();
+        Caption(L"Grid");
+        for (const int denominator : {4, 8, 16, 32, 64}) {
+            wchar_t step[16];
+            WideFormat(step, 16, L"1/%d", denominator);
+            Add(step, Action::Grid, denominator, true, plugin_.grid_denominator() == denominator);
+        }
+        Add(L"Triplet", Action::Triplet, 0, true, plugin_.grid_triplet());
+        ShowMenu(x, y);
+    }
+    /// A word for the user over the graph, for a few seconds.
+    void Say(const std::wstring& words) {
+        notice_ = words;
+        notice_ticks_ = 100;
+        notice_from_bank_ = false;
+        Redraw();
+    }
+
     /// The right button on a band: on or off, and where it listens.
     void OpenBandMenu(int band, int x, int y) {
         menu_ = Menu{};
@@ -12519,6 +12569,9 @@ class TapView final : public EditorSurface {
                 state_.selected_band = hit.band;
                 OpenBandMenu(hit.band, x, y);
                 return;
+            case Spot::Sync:
+                OpenSyncMenu(x, y);
+                return;
             case Spot::Grip: {                      // the window's sizes
                 menu_ = Menu{};
                 for (const int percent : {75, 100, 125, 150, 175, 200}) {
@@ -12646,6 +12699,18 @@ class TapView final : public EditorSurface {
                 return;
             case Action::About:
                 OpenAbout();
+                return;
+            case Action::InTime:
+                Say(plugin_.InTimeInWindow().Words(L"In time", L"on notes"));
+                break;
+            case Action::Snap:
+                Say(plugin_.SnapInWindow().Words(L"Snap to grid", L"on the grid"));
+                break;
+            case Action::Grid:
+                plugin_.GridInWindow(item.value, plugin_.grid_triplet());
+                return;
+            case Action::Triplet:
+                plugin_.GridInWindow(plugin_.grid_denominator(), !plugin_.grid_triplet());
                 return;
             case Action::ToggleTooltips:
                 plugin_.ToggleTooltips();
@@ -14707,7 +14772,8 @@ class TapView final : public EditorSurface {
             case Spot::PanelClose: return {PanelClose(), L"Close the automation controls.", L"Esc"};
             case Spot::Grip: return {GripBox(), L"Drag to resize. Double-click for 100%. Right-click for sizes."};
             case Spot::Sync:
-                return {SyncButton(), plugin_.sync_host() ? L"Switch back to the preset's own tempo." : L"Follow the DAW tempo and transport."};
+                return {SyncButton(), plugin_.sync_host() ? L"Switch back to the preset's own tempo. Right-click for In time and Snap to grid."
+                                                          : L"Follow the DAW tempo and transport. Right-click for In time and Snap to grid."};
             case Spot::Tempo:
                 return {TempoCell(), plugin_.sync_host() ? L"Turn off Host sync to edit the preset tempo."
                                                          : L"Drag to set BPM. Hold Shift for fine adjustment."};
@@ -16371,7 +16437,7 @@ class TapView final : public EditorSurface {
                 continue;
             }
             const bool flow = item.action == Action::ToggleFlow;
-            const bool check = item.action == Action::ToggleTooltips || flow ||
+            const bool check = item.action == Action::ToggleTooltips || flow || item.action == Action::Triplet ||
                                (item.action == Action::Lock && item.value != 0 && item.value != MixHold::Pair);
             const bool marked = flow ? plugin_.flow().Enabled() : item.checked;
             const float row_radius = Wide ? 4.0f : 0.0f;
