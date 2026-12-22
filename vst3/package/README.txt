@@ -18,8 +18,9 @@ WHAT'S NEW IN 0.8.0 (since 0.6.0; 0.7 was not released)
   the tempo, x0.59 ... x1.68, as the hardware's did - the host's tempo with Host sync.
 - MIDI pedal (VST3). An expression pedal on CC11 or CC4 moves Expression, CC1 moves Morph,
   CC20 - 27 move Control 1 - 8, and a button sending CC70 or CC71 with value n calls factory
-  preset n+1 or user preset U(n+1). Nothing to set up: send MIDI to the plug-in. The Audio
-  Unit has no MIDI input - in Logic assign the pedal with Learn.
+  preset n+1 or user preset U(n+1). Program Change 0 - 89 calls them too: factory presets,
+  or U1 - U90 after Bank Select CC0 = 1. Nothing to set up: send MIDI to the plug-in. The
+  Audio Unit has no MIDI input - in Logic assign the pedal with Learn.
 - Revert to factory: Revert on a factory preset brings back its values, tempo and notes.
   Double-click Tempo for the tempo the preset keeps.
 - Morph is a host parameter. Draw a line on its automation lane and the blend from end A to
@@ -122,7 +123,7 @@ WHAT'S INSIDE
   the original marked with an assignable controller have their own (Tape Speed, Reverb Time,
   Tempo ...); in any other preset you tag the macros it moves. At 50 % a preset sounds as saved.
 - MIDI input (VST3): a pedal on CC11 or CC4 plays Expression, CC1 Morph, CC20 - 27 the
-  macros; CC70 / CC71 call presets from a foot controller.
+  macros; CC70 / CC71 and Program Change call presets from a foot controller.
 - Patterns (Ping Pong, Stereo Spread, Rhythmic, Golden Ratio, Cluster, Reverse Spread),
   Randomize with per-parameter locks, and Morph between two sounds - a host parameter, with
   sweeps in seconds or bars.

@@ -649,6 +649,8 @@ channels:</p>
     <tr><td>CC20–CC27</td><td>Control 1–8</td></tr>
     <tr><td>CC70, value 0–89</td><td>factory preset 1–90</td></tr>
     <tr><td>CC71, value 0–89</td><td>user preset U1–U90</td></tr>
+    <tr><td>Program Change 0–89</td><td>factory preset 1–90; after CC0 = 1, user preset U1–U90</td></tr>
+    <tr><td>CC0 (Bank Select)</td><td>the bank of the next Program Change: 0 factory, 1 user</td></tr>
   </tbody>
 </table>
 <p>Notes and all other messages are ignored, also the volume (CC7) and pan (CC10) a host sends from a MIDI track, so they
@@ -660,6 +662,18 @@ call factory preset <i>n</i>+1 – value 0 is preset 1, value 64 is <i>65 Rhythm
 <i>n</i> to call user preset U<i>n</i>+1. Values 90–127 do nothing, and the value of the preset already playing does not
 reload it. The host is told of the change as a change of <b>Patch</b>, so the window and Patch's lane show the new
 preset.</p>
+<h3>Program Change</h3>
+<p>Atavachron answers <b>Program Change</b> as well. Programs 0–89 call factory presets 1–90 (program 0 is preset 1),
+and its list of programs is the factory list by name. For the user presets send <b>Bank Select CC0</b> with value 1
+before the program – programs 0–89 then call U1–U90 – and CC0 with value 0 to go back to the factory presets. The bank
+holds until the next CC0, so let each button send CC0 with its program; most foot controllers can. CC32 (Bank Select
+LSB) is ignored, after CC0 = 2 or more a program does nothing, and programs above 89 are outside the list. As with CC70,
+the preset already playing is not reloaded, and the host is told of a change of <b>Patch</b>.</p>
+<p>Cubase 16 passes Program Change from a MIDI track to Atavachron. On stop and when the cursor moves it sends the last
+program, bank and controllers again (chase), which calls that preset back, as Patch automation would. If you pick
+presets in the window meanwhile, switch off <span class="ui">Program Change</span> (and, for CC70 and CC71,
+<span class="ui">Controller</span>) under <span class="ui">Edit → Preferences → MIDI → Chase Events</span>. Some hosts
+keep Program Change for instruments; use CC70 and CC71 there.</p>
 <h3>Cubase</h3>
 <ol>
   <li>Insert Atavachron on an audio track.</li>
@@ -697,8 +711,9 @@ the host instead:</p>
 </table>
 <p>The names of Control 1–8 follow their assignments, so the host's automation lanes read "Control 1: Space" or
 "Control 3: B2 Feedback". Values typed into the host's own fields for these controls are understood as well.</p>
-<p>Expression, Morph and Control 1–8 also answer MIDI controllers (chapter 13). Two further parameters of the plug-in
-carry CC70 and CC71; they cannot be automated – automate <b>Patch</b> to change presets.</p>
+<p>Expression, Morph and Control 1–8 also answer MIDI controllers (chapter 13). Further parameters of the plug-in carry
+CC70, CC71, Program Change and its bank (CC0, CC32); they cannot be automated – automate <b>Patch</b> to change
+presets.</p>
 
 <h2 id="morph"><span class="num">15</span>Morph</h2>
 <figure class="panel"><img src="images/panel-morph.png" alt="The Morph page"><figcaption>Morph halfway between two captured sounds, sweeps set to 2 bars.</figcaption></figure>
