@@ -983,6 +983,36 @@ int main(int count, char** arguments) {
         g.reset();
     }
 
+    // ---- TP-01 (the author's decision of 22.12.2026): Delay Time moves a loop on a note; Save as keeps it as heard --------
+    // 732 on its notes, C2 (Delay Time) at 0.8: its loop of 1/2 at 104.35 - 1150 ms - sounds 1150 x 2^0.6. Saved as U5: the
+    // loop in milliseconds as heard, its note let go of - the bank's preset plays what was heard, as 0.7 kept a loop it
+    // moved in milliseconds. With C2 at the middle the note stays.
+    {
+        auto saver = std::make_unique<Plugin>();
+        const int rhythm = PlaceOfNumber(732);
+        const int u5 = kFactoryPlaces + 4, u6 = kFactoryPlaces + 5;
+        saver->LoadPresetInWindow(rhythm);
+        saver->EndStep();
+        saver->SetupMacros(true);
+        saver->EndStep();
+        const bool middle_saved = saver->SaveInWindow(rhythm, u6, L"At the middle");
+        const UserSlot middle = saver->SavedSlot(u6);
+        saver->LoadPresetInWindow(rhythm);
+        saver->EndStep();
+        saver->ControlInWindow(1, 0.8f, true, true);
+        saver->EndStep();
+        const bool saved = saver->SaveInWindow(rhythm, u5, L"Heard");
+        const UserSlot heard = saver->SavedSlot(u5);
+        const float expected = 1150.0f * std::exp2(2.0f * 0.8f - 1.0f);
+        const bool as_heard = saved && heard.tempo.time[0] == 0 && std::fabs(heard.patch.band[0].time_ms - expected) < 0.01f;
+        const bool note_kept = middle_saved && middle.tempo.time[0] != 0 && middle.patch.band[0].time_ms == 1150.0f;
+        Report(as_heard && note_kept,
+               "TP-01 Save as of 732 with Delay Time (C2) at 0.8: U5 keeps its loop as heard, %.2f ms (%.2f), note %d (none) - %d; "
+               "C2 at the middle: U6 keeps the note 1/2 and 1150 ms (%d)",
+               heard.patch.band[0].time_ms, expected, heard.tempo.time[0], as_heard, note_kept);
+        saver.reset();
+    }
+
     plugin.reset();
     std::printf("%d checks passed, %d failed\n", passed, failed);
     return failed == 0 ? 0 : 1;

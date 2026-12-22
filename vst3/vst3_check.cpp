@@ -8960,6 +8960,7 @@ void CheckTempoFactor(Module& module, HostContext& host) {
     const double c2_expected = 30000.0 / 130.0 * std::exp2(0.6);
     int rhythmic = 0, moved_by_c2 = 0;
     std::string c2_still;
+    const Stereo long_music = TestSound(rate, 4.0);  // 62 Long Stereo Delay: its first TAP 2.9 s in at the heel
     for (int place = 0; place < kFactoryPlaces; ++place) {
         if (factory_tempo::RecordOf(NumberOf(place)) == nullptr) {
             continue;
@@ -8970,10 +8971,11 @@ void CheckTempoFactor(Module& module, HostContext& host) {
             Stereo out;
             if (plugin.Make(module, host, nullptr) && plugin.RecallState(StateBytes(NumberOf(place), false, 0, c2_at(position)))
                 && plugin.Start(rate)) {
-                out.Resize(music.size());
-                for (std::size_t from = 0; from < music.size(); from += 512) {
-                    const int count = static_cast<int>(std::min<std::size_t>(512, music.size() - from));
-                    plugin.Play(music.left.data() + from, music.right.data() + from, out.left.data() + from, out.right.data() + from, count);
+                out.Resize(long_music.size());
+                for (std::size_t from = 0; from < long_music.size(); from += 512) {
+                    const int count = static_cast<int>(std::min<std::size_t>(512, long_music.size() - from));
+                    plugin.Play(long_music.left.data() + from, long_music.right.data() + from, out.left.data() + from,
+                                out.right.data() + from, count);
                 }
                 plugin.Stop();
             }
