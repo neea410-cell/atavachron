@@ -2,7 +2,7 @@
 // through, its window asked for - and compared with the VST3 of the same file: the same sound, to the bit. Then a new
 // instance's window as the VST3's new instance draws it (U01), and in one instance the five layouts by the View menu,
 // four sizes by the corner's menu and the window closed and opened ten times (U03); a project's user patch keeps the
-// project's name through ClassInfo (G18).
+// project's name through ClassInfo (G18); the window's view, Snap to grid's step with it, is kept in ClassInfo (R-24).
 //   au_check <the VST3's binary (Atavachron.vst3/Contents/MacOS/Atavachron)> <folder for its pictures>
 // Between versions (S06, U01, R03), with whichever AU is installed, through files in <exchange folder>:
 //   au_check --step old1 <exchange folder>   0.6.0 installed: a new instance and a project's state (ClassInfo) recorded
@@ -384,6 +384,34 @@ Bytes StateEntry(Core& c, mac::Api& m, const Bytes& plist, const char* key) {
     if (data != nullptr) m.CFRelease(data);
     return bytes;
 }
+/// Bytes as base64, as a property list keeps <data>.
+std::string Base64(const Bytes& bytes) {
+    static const char* letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string text;
+    for (std::size_t at = 0; at < bytes.size(); at += 3) {
+        const std::uint32_t word = static_cast<std::uint32_t>(bytes[at]) << 16 | (at + 1 < bytes.size() ? bytes[at + 1] << 8 : 0)
+                                   | (at + 2 < bytes.size() ? bytes[at + 2] : 0);
+        text += letters[(word >> 18) & 63];
+        text += letters[(word >> 12) & 63];
+        text += at + 1 < bytes.size() ? letters[(word >> 6) & 63] : '=';
+        text += at + 2 < bytes.size() ? letters[word & 63] : '=';
+    }
+    return text;
+}
+
+/// A state's XML property list with the <data> of `key` replaced by `value` - or, with `value` null, the key and its
+/// data taken out. Empty when the key is not there.
+Bytes WithData(const Bytes& plist, const char* key, const Bytes* value) {
+    std::string text(plist.begin(), plist.end());
+    const std::string tag = std::string("<key>") + key + "</key>";
+    const std::size_t at = text.find(tag);
+    if (at == std::string::npos) return {};
+    const std::size_t open = text.find("<data>", at), close = text.find("</data>", at);
+    if (open == std::string::npos || close == std::string::npos || close < open) return {};
+    text = value != nullptr ? text.substr(0, open + 6) + Base64(*value) + text.substr(close) : text.substr(0, at) + text.substr(close + 7);
+    return Bytes(text.begin(), text.end());
+}
+
 std::uint32_t Bypassed(Toolbox& t, AudioUnit unit) {
     std::uint32_t on = 7;
     std::uint32_t size = sizeof(on);
@@ -867,6 +895,44 @@ int main(int count, char** arguments) {
                "named \"Other U1\": \"%s\"; with no bank: \"%s\"; saved again, the same state (%d, %d); with the same patch renamed in "
                "the bank: \"%s\" (R-19); no bank written",
                project.size(), with_other.c_str(), with_none.c_str(), kept_other, kept_none, with_renamed.c_str());
+    }
+
+    // ---- G06 AU (R-24): the window's view - Snap to grid's step with it - kept in the project, as for a VST3 host: a key of
+    // ClassInfo of its own ("atavachron-view", the controller's state). A view with Modern at 150 % and the step 1/8
+    // triplet given to another instance comes back byte for byte; a project of 0.6 or 0.7 (no such key) opens with the
+    // view of a new instance, the plug-in's state the same ----
+    {
+        Core core;
+        AudioUnit first = OpenUnit(t);
+        const Bytes plist = first != nullptr ? TakeState(t, core, m, first) : Bytes();
+        CloseUnit(t, first);
+        const Bytes view = StateEntry(core, m, plist, "atavachron-view");
+        Bytes changed = view;
+        bool made = view.size() == 60 && std::memcmp(view.data(), "UDMV", 4) == 0;
+        if (made) {
+            const float zoom = 1.5f;
+            std::memcpy(changed.data() + 36, &zoom, sizeof(zoom));    // Modern's size
+            const std::uint8_t grid[12] = {'G', 'S', '0', '1', 8, 0, 0, 0, 1, 0, 0, 0};
+            changed.insert(changed.end(), grid, grid + 12);
+        }
+        const Bytes given = made ? WithData(plist, "atavachron-view", &changed) : Bytes();
+        AudioUnit second = OpenUnit(t);
+        const bool taken = second != nullptr && !given.empty() && GiveState(t, core, m, second, given);
+        const Bytes back = taken ? StateEntry(core, m, TakeState(t, core, m, second), "atavachron-view") : Bytes();
+        CloseUnit(t, second);
+        const Bytes old_project = made ? WithData(plist, "atavachron-view", nullptr) : Bytes();
+        AudioUnit third = OpenUnit(t);
+        const bool old_taken = third != nullptr && !old_project.empty() && GiveState(t, core, m, third, old_project);
+        const Bytes old_back = old_taken ? TakeState(t, core, m, third) : Bytes();
+        CloseUnit(t, third);
+        const bool round_trip = taken && back == changed;
+        const bool old_right = old_taken && StateEntry(core, m, old_back, "atavachron-view") == view
+                               && StateEntry(core, m, old_back, "data") == StateEntry(core, m, plist, "data");
+        Report(made && round_trip && old_right,
+               "G06 AU (R-24): the window's view in ClassInfo (\"atavachron-view\", %zu bytes, the controller's state) (%d); Modern at "
+               "150 %% and Snap to grid's step 1/8 triplet given to another instance come back byte for byte (%d); a project without the "
+               "key, as 0.6 and 0.7 keep one, opens with a new instance's view and the same state (%d)",
+               view.size(), made, round_trip, old_right);
     }
 
     // ---- its window, as Logic asks for it: the view's bundle and class (CocoaUI), the factory's view ----
