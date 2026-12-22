@@ -1294,13 +1294,39 @@ constexpr Steinberg_Vst_ParamID kMorphParameter = kExpressionParameter + 1;     
 constexpr int kParameterCount = 3 + kControls + 2;
 /// MIDI in (0.8, Atavachron-MIDI-Input-Spec-RU.md): CC70 and CC71 choose a preset by their value n = round(127 v) - the
 /// factory's n+1 and U(n+1); 90..127 nothing. Each is given to a parameter of its own by IMidiMapping: not automated and not
-/// hidden (as JUCE's MIDI CC parameters, so that a host may set it), 127 steps, 1.0 - nothing - at first. 13 is kept for
-/// the program change (3.1). The AU has neither: it keeps to the first kParameterCount.
+/// hidden (as JUCE's MIDI CC parameters, so that a host may set it), 127 steps, 1.0 - nothing - at first. The AU has none
+/// of the MIDI parameters: it keeps to the first kParameterCount.
 constexpr Steinberg_Vst_ParamID kFactoryByCcParameter = 14;
 constexpr Steinberg_Vst_ParamID kUserByCcParameter = 15;
-constexpr int kHostParameterCount = kParameterCount + 2;
+/// A program change (3.1, the author's decision of 22.12.2026). VST3 hands it to an effect only as a parameter flagged
+/// kIsProgramChange whose unit has a program list (IUnitInfo): "Program", 13 - not automated, 89 steps, the root unit's one
+/// list the factory's 90 in Yamaha's order. Program p in bank 0 is the factory's PlaceOfProgram(p), in bank 1 U(p+1), in any
+/// other bank nothing; it chooses as CC70 does. The bank is CC0's, a parameter of its own (16) as CC70's is; CC32 is taken
+/// (17) and heard by nothing - one bank of each kind, as the pedal has it. Cubase 16 sends PC n as n/89, CC0 before it (the
+/// reconnaissance of 22.12.2026). Patch stays as it was: its lanes play as they did.
+constexpr Steinberg_Vst_ParamID kProgramParameter = 13;
+constexpr Steinberg_Vst_ParamID kBankByCc0Parameter = 16;
+constexpr Steinberg_Vst_ParamID kBankLowByCc32Parameter = 17;
+constexpr int kHostParameterCount = kParameterCount + 5;
 constexpr Steinberg_Vst_ParamID kNoParameter = 0xFFFFFFFFu;
+constexpr Steinberg_Vst_ProgramListID kProgramList = 1;
 constexpr bool IsPresetByCc(Steinberg_Vst_ParamID id) { return id == kFactoryByCcParameter || id == kUserByCcParameter; }
+constexpr bool IsBankByCc(Steinberg_Vst_ParamID id) { return id == kBankByCc0Parameter || id == kBankLowByCc32Parameter; }
+/// A value 0..1 of a MIDI parameter as its number: a CC's 0..127, a program's 0..89.
+int CcOf(double normalized) { return static_cast<int>(std::lround((normalized < 0.0 ? 0.0 : (normalized > 1.0 ? 1.0 : normalized)) * 127.0)); }
+int ProgramOf(double normalized) {
+    return static_cast<int>(std::lround((normalized < 0.0 ? 0.0 : (normalized > 1.0 ? 1.0 : normalized)) * (kFactoryPlaces - 1)));
+}
+/// The place program `program` of bank `bank` chooses; -1: none.
+int PlaceOfProgramChange(int bank, int program) {
+    if (program < 0 || program >= kFactoryPlaces) {
+        return -1;
+    }
+    if (bank == 0) {
+        return ud::PlaceOfProgram(ud::kPedalPatches, program);
+    }
+    return bank == 1 ? kFactoryPlaces + program : -1;
+}
 static_assert(sizeof(ExpressionRecipe::macro) / sizeof(float) == kControls, "a recipe moves each macro");
 
 /// The place a value of CC70's or CC71's parameter chooses; -1: none (90..127).
@@ -1312,14 +1338,17 @@ int PlaceOfPresetCc(Steinberg_Vst_ParamID id, double normalized) {
     return id == kUserByCcParameter ? kFactoryPlaces + static_cast<int>(n) : static_cast<int>(n);
 }
 /// The parameter a MIDI CC moves, on every channel of the MIDI input - a fixed table (the spec's 3; the author's decision of
-/// 22.12.2026): CC11 and CC4 Expression, CC1 Morph, CC20-27 Control 1-8, CC70 and CC71 a preset. Nothing else: not 0 and 32
-/// (the bank), 7 and 10 (a MIDI track's volume and pan, which would move LEVEL), 64, 120-127, aftertouch, pitch bend.
+/// 22.12.2026): CC11 and CC4 Expression, CC1 Morph, CC20-27 Control 1-8, CC70 and CC71 a preset, CC0 and CC32 the bank of a
+/// program change (3.1). Nothing else: not 7 and 10 (a MIDI track's volume and pan, which would move LEVEL), 64, 120-127,
+/// aftertouch, pitch bend.
 Steinberg_Vst_ParamID ParameterOfCc(int cc) {
     if (cc == 11 || cc == 4) return kExpressionParameter;
     if (cc == 1) return kMorphParameter;
     if (cc >= 20 && cc < 20 + kControls) return kFirstControlParameter + static_cast<Steinberg_Vst_ParamID>(cc - 20);
     if (cc == 70) return kFactoryByCcParameter;
     if (cc == 71) return kUserByCcParameter;
+    if (cc == 0) return kBankByCc0Parameter;
+    if (cc == 32) return kBankLowByCc32Parameter;
     return kNoParameter;
 }
 
@@ -4883,6 +4912,8 @@ class Plugin {
             found = &plugin.requirements_;
         } else if (SameId(iid, Steinberg_Vst_IMidiMapping_iid)) {
             found = &plugin.midi_mapping_;
+        } else if (SameId(iid, Steinberg_Vst_IUnitInfo_iid)) {
+            found = &plugin.unit_info_;
         }
         *object = found;
         if (found == nullptr) {
@@ -5237,6 +5268,16 @@ class Plugin {
             info->stepCount = kLevelSteps - 1;
             info->defaultNormalizedValue = NormalizedOfLevelStep(kLevelZeroStep);
             info->flags = Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate;
+        } else if (index >= kParameterCount + 2) {
+            // A program change and its bank (0.8, 3.1): Program a program change, not automated, in the root unit - whose
+            // program list is the factory's 90; CC0's and CC32's as CC70's, 0 at first.
+            const int which = index - kParameterCount - 2;
+            info->id = which == 0 ? kProgramParameter : (which == 1 ? kBankByCc0Parameter : kBankLowByCc32Parameter);
+            PutText(info->title, which == 0 ? "Program" : (which == 1 ? "Bank by CC0" : "Bank LSB by CC32"));
+            PutText(info->shortTitle, which == 0 ? "Program" : (which == 1 ? "CC0" : "CC32"));
+            info->stepCount = which == 0 ? kFactoryPlaces - 1 : 127;
+            info->defaultNormalizedValue = 0.0;
+            info->flags = which == 0 ? Steinberg_Vst_ParameterInfo_ParameterFlags_kIsProgramChange : 0;
         } else if (index >= kParameterCount) {
             // CC70's and CC71's (0.8): a preset by its number, for a MIDI controller - not to be automated.
             const bool user = index == kParameterCount + 1;
@@ -5293,6 +5334,17 @@ class Plugin {
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetParamStringByValue(void* face, Steinberg_Vst_ParamID id, Steinberg_Vst_ParamValue normalized,
                                                                         Steinberg_Vst_TChar* text) {
         const bool control = IsControlParameter(id);
+        if ((id == kProgramParameter || IsBankByCc(id)) && text != nullptr) {
+            // A program: the factory's preset it chooses in bank 0, as the program list names it. A bank: its number.
+            if (id == kProgramParameter) {
+                PutWide(text, 128, Of<Plugin>(face).Label(PlaceOfProgramChange(0, ProgramOf(normalized))).c_str());
+            } else {
+                char number[8];
+                std::snprintf(number, sizeof(number), "%d", CcOf(normalized));
+                PutText(text, 128, number);
+            }
+            return Steinberg_kResultOk;
+        }
         if ((id != kPatchParameter && id != kBypassParameter && id != kLevelParameter && !control && id != kExpressionParameter
              && id != kMorphParameter && !IsPresetByCc(id)) || text == nullptr) {
             return Steinberg_kInvalidArgument;
@@ -5361,6 +5413,39 @@ class Plugin {
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetParamValueByString(void* face, Steinberg_Vst_ParamID id, Steinberg_Vst_TChar* text,
                                                                         Steinberg_Vst_ParamValue* normalized) {
         const bool control = IsControlParameter(id);
+        if (id == kProgramParameter && text != nullptr && normalized != nullptr) {
+            // A preset read as Patch reads it: if it is the factory's, the program that chooses it in bank 0.
+            Steinberg_Vst_ParamValue patch = 0.0;
+            if (GetParamValueByString(face, kPatchParameter, text, &patch) != Steinberg_kResultOk) {
+                return Steinberg_kResultFalse;
+            }
+            for (int program = 0; program < kFactoryPlaces; ++program) {
+                if (PlaceOfProgramChange(0, program) == PlaceOf(patch)) {
+                    *normalized = static_cast<double>(program) / (kFactoryPlaces - 1);
+                    return Steinberg_kResultOk;
+                }
+            }
+            return Steinberg_kResultFalse;
+        }
+        if (IsBankByCc(id) && text != nullptr && normalized != nullptr) {
+            // A bank: a number 0..127.
+            int at = 0;
+            while (text[at] == u' ') {
+                ++at;
+            }
+            int number = 0, digits = 0;
+            for (; text[at] >= u'0' && text[at] <= u'9' && digits < 4; ++at, ++digits) {
+                number = number * 10 + static_cast<int>(text[at] - u'0');
+            }
+            while (text[at] == u' ') {
+                ++at;
+            }
+            if (digits == 0 || text[at] != 0 || number > 127) {
+                return Steinberg_kResultFalse;
+            }
+            *normalized = number / 127.0;
+            return Steinberg_kResultOk;
+        }
         if ((id != kPatchParameter && id != kBypassParameter && id != kLevelParameter && !control && id != kExpressionParameter
              && id != kMorphParameter && !IsPresetByCc(id)) || text == nullptr || normalized == nullptr) {
             return Steinberg_kInvalidArgument;
@@ -5489,8 +5574,11 @@ class Plugin {
         if (id == kLevelParameter) {
             return static_cast<double>(DbOfLevelStep(LevelStepOf(normalized)));
         }
-        if (IsPresetByCc(id)) {
-            return static_cast<double>(std::lround((normalized < 0.0 ? 0.0 : (normalized > 1.0 ? 1.0 : normalized)) * 127.0));
+        if (IsPresetByCc(id) || IsBankByCc(id)) {
+            return static_cast<double>(CcOf(normalized));
+        }
+        if (id == kProgramParameter) {
+            return static_cast<double>(ProgramOf(normalized));
         }
         return id == kPatchParameter ? static_cast<double>(PlaceOf(normalized)) : normalized;
     }
@@ -5501,8 +5589,11 @@ class Plugin {
         if (id == kLevelParameter) {
             return NormalizedOfLevelStep(LevelStepOfDb(plain));
         }
-        if (IsPresetByCc(id)) {
+        if (IsPresetByCc(id) || IsBankByCc(id)) {
             return (plain < 0.0 ? 0.0 : (plain > 127.0 ? 127.0 : plain)) / 127.0;
+        }
+        if (id == kProgramParameter) {
+            return (plain < 0.0 ? 0.0 : (plain > kFactoryPlaces - 1 ? kFactoryPlaces - 1 : plain)) / (kFactoryPlaces - 1);
         }
         if (id != kPatchParameter) {
             return plain;
@@ -5514,6 +5605,9 @@ class Plugin {
         const Plugin& plugin = Of<Plugin>(face);
         if (IsPresetByCc(id)) {
             return plugin.by_cc_shown_[id == kUserByCcParameter ? 1 : 0].load(std::memory_order_relaxed);
+        }
+        if (id == kProgramParameter || IsBankByCc(id)) {
+            return plugin.program_shown_[id == kProgramParameter ? 0 : (id == kBankByCc0Parameter ? 1 : 2)].load(std::memory_order_relaxed);
         }
         if (IsControlParameter(id)) {
             return plugin.shown_position(static_cast<int>(id - kFirstControlParameter));
@@ -5538,6 +5632,8 @@ class Plugin {
         Plugin& plugin = Of<Plugin>(face);
         if (IsPresetByCc(id)) {                     // where the host's CC stands: the processor chooses the preset
             plugin.by_cc_shown_[id == kUserByCcParameter ? 1 : 0].store(normalized, std::memory_order_relaxed);
+        } else if (id == kProgramParameter || IsBankByCc(id)) {     // the same with a program change and its bank
+            plugin.program_shown_[id == kProgramParameter ? 0 : (id == kBankByCc0Parameter ? 1 : 2)].store(normalized, std::memory_order_relaxed);
         } else if (id == kPatchParameter) {
             if (PlaceOf(normalized) != plugin.shown_place()) {
                 plugin.ClearSolo();
@@ -5582,6 +5678,66 @@ class Plugin {
         return Steinberg_kResultOk;
     }
     static Steinberg_IPlugView* SMTG_STDMETHODCALLTYPE CreateView(void* face, Steinberg_FIDString name);
+
+    // ---- IUnitInfo (0.8, 3.1): one unit, the root, whose program list is the factory's 90 - for Program, a program change ---
+    static Steinberg_int32 SMTG_STDMETHODCALLTYPE GetUnitCount(void*) { return 1; }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetUnitInfo(void*, Steinberg_int32 index, Steinberg_Vst_UnitInfo* info) {
+        if (index != 0 || info == nullptr) {
+            return Steinberg_kResultFalse;
+        }
+        std::memset(info, 0, sizeof(*info));
+        info->id = Steinberg_Vst_kRootUnitId;
+        info->parentUnitId = Steinberg_Vst_kNoParentUnitId;
+        PutText(info->name, "Root");
+        info->programListId = kProgramList;
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_int32 SMTG_STDMETHODCALLTYPE GetProgramListCount(void*) { return 1; }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetProgramListInfo(void*, Steinberg_int32 index, Steinberg_Vst_ProgramListInfo* info) {
+        if (index != 0 || info == nullptr) {
+            return Steinberg_kResultFalse;
+        }
+        std::memset(info, 0, sizeof(*info));
+        info->id = kProgramList;
+        PutText(info->name, "Factory presets");
+        info->programCount = kFactoryPlaces;
+        return Steinberg_kResultOk;
+    }
+    /// Program p's name: the factory's preset it chooses in bank 0, as Patch names it.
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetProgramName(void* face, Steinberg_Vst_ProgramListID list, Steinberg_int32 index,
+                                                                 Steinberg_Vst_String128 name) {
+        if (list != kProgramList || index < 0 || index >= kFactoryPlaces || name == nullptr) {
+            return Steinberg_kResultFalse;
+        }
+        PutWide(name, 128, Of<Plugin>(face).Label(PlaceOfProgramChange(0, index)).c_str());
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetProgramInfo(void*, Steinberg_Vst_ProgramListID, Steinberg_int32, Steinberg_Vst_CString,
+                                                                 Steinberg_Vst_String128) {
+        return Steinberg_kResultFalse;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE HasProgramPitchNames(void*, Steinberg_Vst_ProgramListID, Steinberg_int32) {
+        return Steinberg_kResultFalse;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetProgramPitchName(void*, Steinberg_Vst_ProgramListID, Steinberg_int32, Steinberg_int16,
+                                                                      Steinberg_Vst_String128) {
+        return Steinberg_kResultFalse;
+    }
+    static Steinberg_Vst_UnitID SMTG_STDMETHODCALLTYPE GetSelectedUnit(void*) { return Steinberg_Vst_kRootUnitId; }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE SelectUnit(void*, Steinberg_Vst_UnitID unit) {
+        return unit == Steinberg_Vst_kRootUnitId ? Steinberg_kResultOk : Steinberg_kResultFalse;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetUnitByBus(void*, Steinberg_Vst_MediaType, Steinberg_Vst_BusDirection, Steinberg_int32,
+                                                               Steinberg_int32, Steinberg_Vst_UnitID* unit) {
+        if (unit == nullptr) {
+            return Steinberg_kResultFalse;
+        }
+        *unit = Steinberg_Vst_kRootUnitId;
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE SetUnitProgramData(void*, Steinberg_int32, Steinberg_int32, Steinberg_IBStream*) {
+        return Steinberg_kResultFalse;
+    }
 
     // ---- IMidiMapping (0.8): the host turns a MIDI CC on the MIDI input into a parameter's change ---------------------------
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetMidiControllerAssignment(void*, Steinberg_int32 bus, Steinberg_int16 channel,
@@ -5864,6 +6020,8 @@ class Plugin {
         if (changes == nullptr) {
             return;
         }
+        Steinberg_Vst_IParamValueQueue* program = nullptr;
+        Steinberg_Vst_IParamValueQueue* bank = nullptr;
         const Steinberg_int32 count = changes->lpVtbl->getParameterCount(changes);
         for (Steinberg_int32 index = 0; index < count; ++index) {
             Steinberg_Vst_IParamValueQueue* queue = changes->lpVtbl->getParameterData(changes, index);
@@ -5873,6 +6031,10 @@ class Plugin {
             const Steinberg_Vst_ParamID id = queue->lpVtbl->getParameterId(queue);
             if (id == kMorphParameter) {
                 morph_queue_ = queue;
+                continue;
+            }
+            if (id == kProgramParameter || id == kBankByCc0Parameter) {   // a program change and its bank: both at the end
+                (id == kProgramParameter ? program : bank) = queue;
                 continue;
             }
             if (id == kExpressionParameter) {
@@ -5892,16 +6054,7 @@ class Plugin {
                     }
                     wanted_place_.store(PlaceOf(value), std::memory_order_relaxed);
                 } else if (IsPresetByCc(id)) {
-                    // CC70, CC71 (0.8): a preset chosen as Patch's automation chooses it - the one playing again reloads
-                    // nothing. The host is told Patch's new value with the block; the window follows (FollowMidiPlace).
-                    const int place = PlaceOfPresetCc(id, value);
-                    if (place >= 0 && place != wanted_place_.load(std::memory_order_relaxed)) {
-                        ClearSolo();
-                        wanted_place_.store(place, std::memory_order_relaxed);
-                        report_patch_ = place;
-                        midi_place_.store(place, std::memory_order_relaxed);
-                        midi_serial_.fetch_add(1, std::memory_order_release);
-                    }
+                    ChooseByMidi(PlaceOfPresetCc(id, value));     // CC70, CC71 (0.8)
                 } else if (id == kBypassParameter) {
                     if (BypassOf(value)) {
                         ClearSolo();
@@ -5915,6 +6068,52 @@ class Plugin {
                     wanted_position_[id - kFirstControlParameter].store(PositionOfNormalized(value), std::memory_order_relaxed);
                 }
             }
+        }
+        TakeProgram(program, bank);
+    }
+
+    /// A preset chosen by MIDI - CC70, CC71, a program change - is chosen as Patch's automation chooses it: the one playing
+    /// again reloads nothing. The host is told Patch's new value with the block (ReportPatch); the window follows
+    /// (FollowMidiPlace). -1: nothing.
+    void ChooseByMidi(int place) {
+        if (place < 0 || place == wanted_place_.load(std::memory_order_relaxed)) {
+            return;
+        }
+        ClearSolo();
+        wanted_place_.store(place, std::memory_order_relaxed);
+        report_patch_ = place;
+        midi_place_.store(place, std::memory_order_relaxed);
+        midi_serial_.fetch_add(1, std::memory_order_release);
+    }
+
+    /// A program change (3.1): the block's last program, in the bank CC0 named last at its sample or before it; a CC0 later
+    /// in the block names the bank of the next program. The bank holds until the next CC0, as MIDI has it.
+    void TakeProgram(Steinberg_Vst_IParamValueQueue* program, Steinberg_Vst_IParamValueQueue* bank) {
+        Steinberg_int32 program_at = -1;
+        Steinberg_Vst_ParamValue program_value = 0.0;
+        if (program != nullptr) {
+            const Steinberg_int32 points = program->lpVtbl->getPointCount(program);
+            if (points <= 0 || program->lpVtbl->getPoint(program, points - 1, &program_at, &program_value) != Steinberg_kResultOk) {
+                program_at = -1;
+            }
+        }
+        int bank_of_program = midi_bank_;
+        if (bank != nullptr) {
+            const Steinberg_int32 points = bank->lpVtbl->getPointCount(bank);
+            for (Steinberg_int32 point = 0; point < points; ++point) {
+                Steinberg_int32 offset = 0;
+                Steinberg_Vst_ParamValue value = 0.0;
+                if (bank->lpVtbl->getPoint(bank, point, &offset, &value) != Steinberg_kResultOk) {
+                    continue;
+                }
+                midi_bank_ = CcOf(value);
+                if (program_at >= 0 && offset <= program_at) {
+                    bank_of_program = midi_bank_;
+                }
+            }
+        }
+        if (program_at >= 0) {
+            ChooseByMidi(PlaceOfProgramChange(bank_of_program, ProgramOf(program_value)));
         }
     }
 
@@ -6776,7 +6975,7 @@ class Plugin {
         return Steinberg_kResultOk;
     }
 
-    Face component_, processor_, controller_, requirements_, midi_mapping_;
+    Face component_, processor_, controller_, requirements_, midi_mapping_, unit_info_;
     std::atomic<std::uint32_t> references_{1};
 
     // The user-interface thread's.
@@ -6827,6 +7026,8 @@ class Plugin {
     std::atomic<int> shown_level_{kLevelZeroStep};
     std::atomic<float> shown_position_[kControls];
     std::atomic<double> by_cc_shown_[2] = {{1.0}, {1.0}};  // where the host's CC70 and CC71 stand, as told the controller
+    std::atomic<double> program_shown_[3] = {{0.0}, {0.0}, {0.0}};    // ... and Program, CC0 and CC32
+    int midi_bank_ = 0;                             // the audio thread's: the bank CC0 named last (3.1), 0 the factory's
     int report_patch_ = -1;                         // the audio thread's: a preset MIDI chose, for the host this block
     std::atomic<int> midi_place_{0};                // ... and for the window: the place, and a count of the choices
     std::atomic<unsigned> midi_serial_{0};
@@ -6966,12 +7167,20 @@ const Steinberg_Vst_IMidiMappingVtbl kMidiMappingTable = {
     &Plugin::GetMidiControllerAssignment,
 };
 
+const Steinberg_Vst_IUnitInfoVtbl kUnitInfoTable = {
+    &Plugin::Query, &Plugin::AddRef, &Plugin::Release,
+    &Plugin::GetUnitCount, &Plugin::GetUnitInfo, &Plugin::GetProgramListCount, &Plugin::GetProgramListInfo, &Plugin::GetProgramName,
+    &Plugin::GetProgramInfo, &Plugin::HasProgramPitchNames, &Plugin::GetProgramPitchName, &Plugin::GetSelectedUnit, &Plugin::SelectUnit,
+    &Plugin::GetUnitByBus, &Plugin::SetUnitProgramData,
+};
+
 Plugin::Plugin() {
     component_ = Face{&kComponentTable, this};
     processor_ = Face{&kProcessorTable, this};
     controller_ = Face{&kControllerTable, this};
     requirements_ = Face{&kRequirementsTable, this};
     midi_mapping_ = Face{&kMidiMappingTable, this};
+    unit_info_ = Face{&kUnitInfoTable, this};
     bank_path_ = BankPath();
     bank_stamp_ = BankStamp(bank_path_);
     std::vector<unsigned char> bank_bytes;
