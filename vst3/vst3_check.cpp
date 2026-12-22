@@ -8557,6 +8557,92 @@ void CheckMidiWindow(Module& module, HostContext& host) {
            "Patch on the controller %d", after.c_str(), before.c_str(), patch == NormalizedOf(44));
 }
 
+// ---- checks: Expression as a factor on the host's tempo (0.8, 3.6, the prototype of G16) -----------------------------------
+// 732 from a project, one line alone (band 5, its TIME 1/8 at the patch's 130), Host sync on, the host at 120: Expression at
+// the heel, the middle and the toe - the factory sheet's "Tempo" - plays the note at the host's tempo x1/2, x1 and x2: a
+// click comes back 500, 250 and 125 ms later, to the sample. Without Host sync Expression moves Delay Time as before - not
+// the 125 ms of x2. The host's text of Expression says the factor.
+void CheckTempoFactor(Module& module, HostContext& host) {
+    const double rate = 48000.0;
+    ud::Patch alone = ud::kPedalPatches.patch[PlaceOfName("011")];
+    for (int band = 0; band < ud::kBands; ++band) {
+        alone.band[band].on = band == 4;
+    }
+    alone.band[4].depth = 0.0f;
+    alone.band[4].feedback = 0.0f;
+    alone.band[4].pan = 0.0f;
+    alone.band[4].time_ms = 250.0f;
+    alone.direct_level = 0.0f;
+    const auto echo_after = [&](bool sync, double expression, std::string* expression_text) {
+        Instance plugin;
+        double delay = -1.0;
+        if (plugin.Make(module, host, nullptr)
+            && plugin.RecallState(StateBytes(732, false, 0, std::vector<ControlBytes>(8), {{732, alone}}, 6, 404, {}, sync,
+                                             {TempoBytes(130.0f, 4, kEighth)}))
+            && plugin.Start(rate)) {
+            const std::size_t frames = static_cast<std::size_t>(1.5 * rate);
+            Stereo click, out;
+            click.Resize(frames);
+            out.Resize(frames);
+            click.left[24000] = click.right[24000] = 0.5f;
+            Steinberg_Vst_ProcessContext context = {};
+            context.state = Steinberg_Vst_ProcessContext_StatesAndFlags_kTempoValid;
+            context.sampleRate = rate;
+            context.tempo = 120.0;
+            for (std::size_t at = 0; at < frames; at += 512) {
+                const int count = static_cast<int>(std::min<std::size_t>(512, frames - at));
+                Changes changes;
+                if (at == 0) changes.Add(kExpressionParameter, expression);
+                plugin.Play(click.left.data() + at, click.right.data() + at, out.left.data() + at, out.right.data() + at, count, &changes,
+                            nullptr, &context);
+            }
+            std::size_t loudest = 24001;
+            for (std::size_t n = 24001; n < frames; ++n) {
+                loudest = std::fabs(out.left[n]) > std::fabs(out.left[loudest]) ? n : loudest;
+            }
+            delay = (static_cast<double>(loudest) - 24000.0) / 48.0;
+            if (expression_text != nullptr) {
+                Steinberg_Vst_String128 text = {};
+                plugin.controller->lpVtbl->setParamNormalized(plugin.controller, kExpressionParameter, expression);
+                plugin.controller->lpVtbl->getParamStringByValue(plugin.controller, kExpressionParameter, expression, text);
+                *expression_text = Narrow(text);
+            }
+            plugin.Stop();
+        }
+        plugin.Free();
+        return delay;
+    };
+    // For the author: the factory's own 732 without Host sync, the pedal at the heel and at the toe - does it move the sound?
+    const auto factory_sweep = [&](double expression) {
+        Instance plugin;
+        Stereo out;
+        if (plugin.Make(module, host, nullptr) && plugin.Recall(PlaceOfName("732")) && plugin.Start(rate)) {
+            const Stereo music = TestSound(rate, 3.0);
+            out.Resize(music.size());
+            for (std::size_t at = 0; at < music.size(); at += 512) {
+                const int count = static_cast<int>(std::min<std::size_t>(512, music.size() - at));
+                Changes changes;
+                if (at == 0) changes.Add(kExpressionParameter, expression);
+                plugin.Play(music.left.data() + at, music.right.data() + at, out.left.data() + at, out.right.data() + at, count, &changes);
+            }
+            plugin.Stop();
+        }
+        plugin.Free();
+        return out;
+    };
+    Note("732 as the factory has it, without Host sync: the pedal at the heel and at the toe - %zu samples apart",
+         Compare(factory_sweep(0.0), factory_sweep(1.0)).samples);
+    std::string toe_text, unsynced_text;
+    const double heel = echo_after(true, 0.0, nullptr), middle = echo_after(true, 0.5, nullptr), toe = echo_after(true, 1.0, &toe_text);
+    const double unsynced = echo_after(false, 1.0, &unsynced_text);
+    Report(heel == 500.0 && middle == 250.0 && toe == 125.0 && unsynced != 125.0 && unsynced > 0.0 && toe_text == "Tempo ?2.00"
+               && unsynced_text.rfind("Tempo", 0) == 0 && unsynced_text != "Tempo ?2.00",
+           "3.6 (G16, the prototype) 732's Expression \"Tempo\" with Host sync, the host at 120: band 5's 1/8 comes back %.2f, %.2f, %.2f ms "
+           "after a click at the heel, the middle and the toe (500, 250, 125: x1/2, x1, x2); the host reads \"%s\". Without Host sync the toe "
+           "moves Delay Time as before: %.2f ms, \"%s\"",
+           heel, middle, toe, toe_text.c_str(), unsynced, unsynced_text.c_str());
+}
+
 // ---- checks: the patch's LEVEL ---------------------------------------------------------------------------------------------
 // The pedal's LEVEL, -20 .. +6 dB, kept with the patch (0.6.1): to even out the patches' loudness. In the window the cell
 // in the row under the grid; the wheel moves it 0.5 dB a notch.
@@ -10934,7 +11020,7 @@ int main(int count, char** arguments) {
     }
 #endif
     if (count < 3) {
-        std::printf("vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe> | --check-recall | --check-morph | --check-shared-window | --check-sync-menu | --check-midi | --check-midi-steps]\n"
+        std::printf("vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe> | --check-recall | --check-morph | --check-shared-window | --check-sync-menu | --check-midi | --check-midi-steps | --check-tempo-factor]\n"
                     "vst3_check unseen <file for what it prints> <program> [its arguments ...]\n");
         return 2;
     }
@@ -11016,6 +11102,10 @@ int main(int count, char** arguments) {
             CheckMorphWindow(module, host);
             return module.Unload() && !checks_failed ? 0 : 1;
         }
+        if (count == 4 && std::string(arguments[3]) == "--check-tempo-factor") {
+            CheckTempoFactor(module, host);
+            return module.Unload() && !checks_failed ? 0 : 1;
+        }
         if (count == 4 && std::string(arguments[3]) == "--check-midi-steps") {
             CheckMidiSteps(module, host);
             return module.Unload() && !checks_failed ? 0 : 1;
@@ -11080,6 +11170,7 @@ int main(int count, char** arguments) {
         CheckMidi(module, host, paths);
         CheckMidiSteps(module, host);
         CheckMidiWindow(module, host);
+        CheckTempoFactor(module, host);
 #else
         // Linux and macOS: everything that does not drive the Win32 window
         CheckFactory(module);
