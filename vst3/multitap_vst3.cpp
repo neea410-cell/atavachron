@@ -1298,13 +1298,15 @@ constexpr int kParameterCount = 3 + kControls + 2;
 /// of the MIDI parameters: it keeps to the first kParameterCount.
 constexpr Steinberg_Vst_ParamID kFactoryByCcParameter = 14;
 constexpr Steinberg_Vst_ParamID kUserByCcParameter = 15;
-/// A program change (3.1, the author's decision of 22.12.2026). VST3 hands it to an effect only as a parameter flagged
-/// kIsProgramChange whose unit has a program list (IUnitInfo): "Program", 13 - not automated, 89 steps, the root unit's one
-/// list the factory's 90 in Yamaha's order. Program p in bank 0 is the factory's PlaceOfProgram(p), in bank 1 U(p+1), in any
-/// other bank nothing; it chooses as CC70 does. The bank is CC0's, a parameter of its own (16) as CC70's is; CC32 is taken
-/// (17) and heard by nothing - one bank of each kind, as the pedal has it. Cubase 16 sends PC n as n/89, CC0 before it (the
-/// reconnaissance of 22.12.2026). Patch stays as it was: its lanes play as they did.
+/// A program change (3.1, the author's decisions of 22.12.2026). VST3 hands it to an effect only as a parameter flagged
+/// kIsProgramChange whose unit has a program list (IUnitInfo): "Program", 13 - not automated, 127 steps, the root unit's one
+/// list MIDI's 128 programs: the factory's 90 in Yamaha's order, then 38 empty, for presets to come. Program p in bank 0 is
+/// the factory's PlaceOfProgram(p), in bank 1 U(p+1), in any other bank nothing; 90..127 nothing in any bank; it chooses as
+/// CC70 does. The bank is CC0's, a parameter of its own (16) as CC70's is; CC32 is taken (17) and heard by nothing - one bank
+/// of each kind, as the pedal has it. Cubase 16 sends PC n as n/stepCount, CC0 before it (the reconnaissance of 22.12.2026).
+/// Patch stays as it was: its lanes play as they did.
 constexpr Steinberg_Vst_ParamID kProgramParameter = 13;
+constexpr int kPrograms = 128;
 constexpr Steinberg_Vst_ParamID kBankByCc0Parameter = 16;
 constexpr Steinberg_Vst_ParamID kBankLowByCc32Parameter = 17;
 constexpr int kHostParameterCount = kParameterCount + 5;
@@ -1315,9 +1317,9 @@ constexpr bool IsBankByCc(Steinberg_Vst_ParamID id) { return id == kBankByCc0Par
 /// A value 0..1 of a MIDI parameter as its number: a CC's 0..127, a program's 0..89.
 int CcOf(double normalized) { return static_cast<int>(std::lround((normalized < 0.0 ? 0.0 : (normalized > 1.0 ? 1.0 : normalized)) * 127.0)); }
 int ProgramOf(double normalized) {
-    return static_cast<int>(std::lround((normalized < 0.0 ? 0.0 : (normalized > 1.0 ? 1.0 : normalized)) * (kFactoryPlaces - 1)));
+    return static_cast<int>(std::lround((normalized < 0.0 ? 0.0 : (normalized > 1.0 ? 1.0 : normalized)) * (kPrograms - 1)));
 }
-/// The place program `program` of bank `bank` chooses; -1: none.
+/// The place program `program` of bank `bank` chooses; -1: none (an empty program too).
 int PlaceOfProgramChange(int bank, int program) {
     if (program < 0 || program >= kFactoryPlaces) {
         return -1;
@@ -5270,12 +5272,12 @@ class Plugin {
             info->flags = Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate;
         } else if (index >= kParameterCount + 2) {
             // A program change and its bank (0.8, 3.1): Program a program change, not automated, in the root unit - whose
-            // program list is the factory's 90; CC0's and CC32's as CC70's, 0 at first.
+            // program list is MIDI's 128, the factory's 90 first; CC0's and CC32's as CC70's, 0 at first.
             const int which = index - kParameterCount - 2;
             info->id = which == 0 ? kProgramParameter : (which == 1 ? kBankByCc0Parameter : kBankLowByCc32Parameter);
             PutText(info->title, which == 0 ? "Program" : (which == 1 ? "Bank by CC0" : "Bank LSB by CC32"));
             PutText(info->shortTitle, which == 0 ? "Program" : (which == 1 ? "CC0" : "CC32"));
-            info->stepCount = which == 0 ? kFactoryPlaces - 1 : 127;
+            info->stepCount = which == 0 ? kPrograms - 1 : 127;
             info->defaultNormalizedValue = 0.0;
             info->flags = which == 0 ? Steinberg_Vst_ParameterInfo_ParameterFlags_kIsProgramChange : 0;
         } else if (index >= kParameterCount) {
@@ -5335,9 +5337,9 @@ class Plugin {
                                                                         Steinberg_Vst_TChar* text) {
         const bool control = IsControlParameter(id);
         if ((id == kProgramParameter || IsBankByCc(id)) && text != nullptr) {
-            // A program: the factory's preset it chooses in bank 0, as the program list names it. A bank: its number.
+            // A program: its name in the program list. A bank: its number.
             if (id == kProgramParameter) {
-                PutWide(text, 128, Of<Plugin>(face).Label(PlaceOfProgramChange(0, ProgramOf(normalized))).c_str());
+                PutWide(text, 128, Of<Plugin>(face).ProgramName(ProgramOf(normalized)).c_str());
             } else {
                 char number[8];
                 std::snprintf(number, sizeof(number), "%d", CcOf(normalized));
@@ -5414,14 +5416,41 @@ class Plugin {
                                                                         Steinberg_Vst_ParamValue* normalized) {
         const bool control = IsControlParameter(id);
         if (id == kProgramParameter && text != nullptr && normalized != nullptr) {
-            // A preset read as Patch reads it: if it is the factory's, the program that chooses it in bank 0.
+            // An empty program by its number in the list - "91 (empty)" or "91" ... "128"; any other text a preset read as
+            // Patch reads it: if it is the factory's, the program that chooses it in bank 0.
+            int at = 0;
+            while (text[at] == u' ') {
+                ++at;
+            }
+            int number = 0, digits = 0;
+            for (; text[at] >= u'0' && text[at] <= u'9' && digits < 4; ++at, ++digits) {
+                number = number * 10 + static_cast<int>(text[at] - u'0');
+            }
+            while (text[at] == u' ') {
+                ++at;
+            }
+            const char16_t empty[] = u"(empty)";
+            bool says_empty = true;
+            for (int sign = 0; sign < 7 && says_empty; ++sign) {
+                says_empty = text[at + sign] == empty[sign];
+            }
+            if (says_empty) {
+                at += 7;
+                while (text[at] == u' ') {
+                    ++at;
+                }
+            }
+            if (digits > 0 && number > kFactoryPlaces && number <= kPrograms && text[at] == 0) {
+                *normalized = static_cast<double>(number - 1) / (kPrograms - 1);
+                return Steinberg_kResultOk;
+            }
             Steinberg_Vst_ParamValue patch = 0.0;
             if (GetParamValueByString(face, kPatchParameter, text, &patch) != Steinberg_kResultOk) {
                 return Steinberg_kResultFalse;
             }
             for (int program = 0; program < kFactoryPlaces; ++program) {
                 if (PlaceOfProgramChange(0, program) == PlaceOf(patch)) {
-                    *normalized = static_cast<double>(program) / (kFactoryPlaces - 1);
+                    *normalized = static_cast<double>(program) / (kPrograms - 1);
                     return Steinberg_kResultOk;
                 }
             }
@@ -5593,7 +5622,7 @@ class Plugin {
             return (plain < 0.0 ? 0.0 : (plain > 127.0 ? 127.0 : plain)) / 127.0;
         }
         if (id == kProgramParameter) {
-            return (plain < 0.0 ? 0.0 : (plain > kFactoryPlaces - 1 ? kFactoryPlaces - 1 : plain)) / (kFactoryPlaces - 1);
+            return (plain < 0.0 ? 0.0 : (plain > kPrograms - 1 ? kPrograms - 1 : plain)) / (kPrograms - 1);
         }
         if (id != kPatchParameter) {
             return plain;
@@ -5679,7 +5708,7 @@ class Plugin {
     }
     static Steinberg_IPlugView* SMTG_STDMETHODCALLTYPE CreateView(void* face, Steinberg_FIDString name);
 
-    // ---- IUnitInfo (0.8, 3.1): one unit, the root, whose program list is the factory's 90 - for Program, a program change ---
+    // ---- IUnitInfo (0.8, 3.1): one unit, the root, whose program list is MIDI's 128 - for Program, a program change -------
     static Steinberg_int32 SMTG_STDMETHODCALLTYPE GetUnitCount(void*) { return 1; }
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetUnitInfo(void*, Steinberg_int32 index, Steinberg_Vst_UnitInfo* info) {
         if (index != 0 || info == nullptr) {
@@ -5699,18 +5728,26 @@ class Plugin {
         }
         std::memset(info, 0, sizeof(*info));
         info->id = kProgramList;
-        PutText(info->name, "Factory presets");
-        info->programCount = kFactoryPlaces;
+        PutText(info->name, "Presets");
+        info->programCount = kPrograms;
         return Steinberg_kResultOk;
     }
-    /// Program p's name: the factory's preset it chooses in bank 0, as Patch names it.
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetProgramName(void* face, Steinberg_Vst_ProgramListID list, Steinberg_int32 index,
                                                                  Steinberg_Vst_String128 name) {
-        if (list != kProgramList || index < 0 || index >= kFactoryPlaces || name == nullptr) {
+        if (list != kProgramList || index < 0 || index >= kPrograms || name == nullptr) {
             return Steinberg_kResultFalse;
         }
-        PutWide(name, 128, Of<Plugin>(face).Label(PlaceOfProgramChange(0, index)).c_str());
+        PutWide(name, 128, Of<Plugin>(face).ProgramName(index).c_str());
         return Steinberg_kResultOk;
+    }
+    /// Program p's name: the factory's preset it chooses in bank 0, as Patch names it; "91 (empty)" ... "128 (empty)" after.
+    std::wstring ProgramName(int program) const {
+        if (program < kFactoryPlaces) {
+            return Label(PlaceOfProgramChange(0, program));
+        }
+        wchar_t name[32];
+        WideFormat(name, 32, L"%d (empty)", program + 1);
+        return name;
     }
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetProgramInfo(void*, Steinberg_Vst_ProgramListID, Steinberg_int32, Steinberg_Vst_CString,
                                                                  Steinberg_Vst_String128) {
