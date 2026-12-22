@@ -1687,7 +1687,7 @@ void CheckInterfaces(Module& module, HostContext& host) {
         && controller->lpVtbl->getParamNormalized(controller, kPatchParameter) == NormalizedOf(kPlaces / 2)
         && controller->lpVtbl->setParamNormalized(controller, kPatchParameter, 1.0) == Steinberg_kResultOk
         && controller->lpVtbl->getParamNormalized(controller, kPatchParameter) == 1.0
-        && controller->lpVtbl->setParamNormalized(controller, kExpressionParameter + 2, 0.5) != Steinberg_kResultOk;
+        && controller->lpVtbl->setParamNormalized(controller, kBankLowByCc32 + 1, 0.5) != Steinberg_kResultOk;   // 18: none (13 is Program, M11)
     Report(eleven_parameters && fresh && described && steps_right == kPlaces && texts_right == kPlaces && texts_back == kPlaces && typed_right && moves,
            "twelve parameters, a new plug-in at the first patch, the bypass off, LEVEL at 0 dB. The first, \"%s\": %d steps, a list, can be automated; %d of %d steps keep their place, %d have their text, %d texts lead back",
            Narrow(about.title).c_str(), about.stepCount + 1, steps_right, kPlaces, texts_right, texts_back);
