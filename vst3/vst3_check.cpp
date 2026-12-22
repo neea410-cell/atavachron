@@ -116,6 +116,8 @@ constexpr Steinberg_Vst_ParamID kFirstControlParameter = 3;     // "Control 1" .
 constexpr int kControls = 8;
 constexpr Steinberg_Vst_ParamID kExpressionParameter = kFirstControlParameter + kControls;     // "Expression" (0.3.1)
 constexpr int kParameters = 5 + kControls;           // Patch, Bypass, Level, the controls, Expression and Morph (0.7)
+constexpr int kMidiParameters = 2;                   // 0.8: CC70's and CC71's, not automated (CheckMidi) ...
+constexpr Steinberg_Vst_ParamID kFactoryByCc = 14, kUserByCc = 15;    // ... their IDs; 13 is kept for the program change
 constexpr int kFactoryPlaces = ud::kPedalPatchCount;   // 1 .. 90, the factory's ...
 constexpr int kUserPlaces = 90;                          // ... and U1 .. U90, the user's (0.5.0)
 constexpr int kPlaces = kFactoryPlaces + kUserPlaces;
@@ -687,6 +689,156 @@ const Steinberg_Vst_IParamValueQueueVtbl Changes::kQueueTable = {
     &Changes::QueueAdd,
 };
 
+/// The events that come with a block (inputEvents): notes, data, MIDI's CC out - whatever a host sends to a plug-in with an
+/// event bus.
+struct EventList : Counted {
+    Face face;
+    std::vector<Steinberg_Vst_Event> events;
+
+    EventList() { face = Face{&kTable, this}; }
+    Steinberg_Vst_IEventList* AsList() { return reinterpret_cast<Steinberg_Vst_IEventList*>(&face); }
+
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Query(void* face, const Steinberg_TUID iid, void** object) {
+        const bool known = SameId(iid, Steinberg_FUnknown_iid) || SameId(iid, Steinberg_Vst_IEventList_iid);
+        *object = known ? face : nullptr;
+        if (known) {
+            ++Of<EventList>(face).holds;
+        }
+        return known ? Steinberg_kResultOk : Steinberg_kNoInterface;
+    }
+    static Steinberg_int32 SMTG_STDMETHODCALLTYPE Count(void* face) { return static_cast<Steinberg_int32>(Of<EventList>(face).events.size()); }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Get(void* face, Steinberg_int32 index, Steinberg_Vst_Event* event) {
+        const EventList& list = Of<EventList>(face);
+        if (event == nullptr || index < 0 || index >= static_cast<Steinberg_int32>(list.events.size())) {
+            return Steinberg_kInvalidArgument;
+        }
+        *event = list.events[static_cast<std::size_t>(index)];
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Add(void* face, Steinberg_Vst_Event* event) {
+        if (event == nullptr) {
+            return Steinberg_kInvalidArgument;
+        }
+        Of<EventList>(face).events.push_back(*event);
+        return Steinberg_kResultOk;
+    }
+    static const Steinberg_Vst_IEventListVtbl kTable;
+};
+
+const Steinberg_Vst_IEventListVtbl EventList::kTable = {
+    &EventList::Query, &Hold<EventList>, &LetGo<EventList>, &EventList::Count, &EventList::Get, &EventList::Add,
+};
+
+/// The changes a plug-in reports back with a block (outputParameterChanges): what each parameter's queue was given.
+struct Reported : Counted {
+    struct Queue {
+        Face face;
+        Reported* owner = nullptr;
+        Steinberg_Vst_ParamID id = 0;
+        int points = 0;
+        Steinberg_int32 offsets[16];
+        double values[16];
+    };
+    Face face;
+    Queue queues[8];
+    int count = 0;
+
+    Reported() {
+        face = Face{&kTable, this};
+        for (Queue& queue : queues) {
+            queue.face = Face{&kQueueTable, &queue};
+            queue.owner = this;
+        }
+    }
+    Steinberg_Vst_IParameterChanges* AsChanges() { return reinterpret_cast<Steinberg_Vst_IParameterChanges*>(&face); }
+    /// The last value reported for a parameter; -1: none.
+    double Last(Steinberg_Vst_ParamID id) const {
+        for (int index = 0; index < count; ++index) {
+            if (queues[index].id == id && queues[index].points > 0) {
+                return queues[index].values[queues[index].points - 1];
+            }
+        }
+        return -1.0;
+    }
+
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Query(void* face, const Steinberg_TUID iid, void** object) {
+        const bool known = SameId(iid, Steinberg_FUnknown_iid) || SameId(iid, Steinberg_Vst_IParameterChanges_iid);
+        *object = known ? face : nullptr;
+        if (known) {
+            ++Of<Reported>(face).holds;
+        }
+        return known ? Steinberg_kResultOk : Steinberg_kNoInterface;
+    }
+    static Steinberg_int32 SMTG_STDMETHODCALLTYPE Count(void* face) { return Of<Reported>(face).count; }
+    static Steinberg_Vst_IParamValueQueue* SMTG_STDMETHODCALLTYPE Data(void* face, Steinberg_int32 index) {
+        Reported& reported = Of<Reported>(face);
+        return index >= 0 && index < reported.count ? reinterpret_cast<Steinberg_Vst_IParamValueQueue*>(&reported.queues[index].face) : nullptr;
+    }
+    static Steinberg_Vst_IParamValueQueue* SMTG_STDMETHODCALLTYPE AddData(void* face, const Steinberg_Vst_ParamID* id, Steinberg_int32* index) {
+        Reported& reported = Of<Reported>(face);
+        if (id == nullptr) {
+            return nullptr;
+        }
+        for (int at = 0; at < reported.count; ++at) {
+            if (reported.queues[at].id == *id) {
+                if (index != nullptr) *index = at;
+                return reinterpret_cast<Steinberg_Vst_IParamValueQueue*>(&reported.queues[at].face);
+            }
+        }
+        if (reported.count >= 8) {
+            return nullptr;
+        }
+        Queue& queue = reported.queues[reported.count];
+        queue.id = *id;
+        queue.points = 0;
+        if (index != nullptr) *index = reported.count;
+        ++reported.count;
+        return reinterpret_cast<Steinberg_Vst_IParamValueQueue*>(&queue.face);
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE QueueQuery(void* face, const Steinberg_TUID iid, void** object) {
+        const bool known = SameId(iid, Steinberg_FUnknown_iid) || SameId(iid, Steinberg_Vst_IParamValueQueue_iid);
+        *object = known ? face : nullptr;
+        if (known) {
+            ++Of<Queue>(face).owner->holds;
+        }
+        return known ? Steinberg_kResultOk : Steinberg_kNoInterface;
+    }
+    static Steinberg_uint32 SMTG_STDMETHODCALLTYPE QueueHold(void* face) { return static_cast<Steinberg_uint32>(++Of<Queue>(face).owner->holds); }
+    static Steinberg_uint32 SMTG_STDMETHODCALLTYPE QueueLetGo(void* face) { return static_cast<Steinberg_uint32>(--Of<Queue>(face).owner->holds); }
+    static Steinberg_Vst_ParamID SMTG_STDMETHODCALLTYPE QueueId(void* face) { return Of<Queue>(face).id; }
+    static Steinberg_int32 SMTG_STDMETHODCALLTYPE QueuePoints(void* face) { return Of<Queue>(face).points; }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE QueuePoint(void* face, Steinberg_int32 index, Steinberg_int32* offset, Steinberg_Vst_ParamValue* value) {
+        const Queue& queue = Of<Queue>(face);
+        if (index < 0 || index >= queue.points || offset == nullptr || value == nullptr) {
+            return Steinberg_kInvalidArgument;
+        }
+        *offset = queue.offsets[index];
+        *value = queue.values[index];
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE QueueAdd(void* face, Steinberg_int32 offset, Steinberg_Vst_ParamValue value, Steinberg_int32* index) {
+        Queue& queue = Of<Queue>(face);
+        if (queue.points >= 16) {
+            return Steinberg_kResultFalse;
+        }
+        queue.offsets[queue.points] = offset;
+        queue.values[queue.points] = value;
+        if (index != nullptr) *index = queue.points;
+        ++queue.points;
+        return Steinberg_kResultOk;
+    }
+    static const Steinberg_Vst_IParameterChangesVtbl kTable;
+    static const Steinberg_Vst_IParamValueQueueVtbl kQueueTable;
+};
+
+const Steinberg_Vst_IParameterChangesVtbl Reported::kTable = {
+    &Reported::Query, &Hold<Reported>, &LetGo<Reported>, &Reported::Count, &Reported::Data, &Reported::AddData,
+};
+const Steinberg_Vst_IParamValueQueueVtbl Reported::kQueueTable = {
+    &Reported::QueueQuery, &Reported::QueueHold, &Reported::QueueLetGo, &Reported::QueueId, &Reported::QueuePoints, &Reported::QueuePoint,
+    &Reported::QueueAdd,
+};
+
 #if defined(_WIN32)
 /// The frame a window sits in: asked for another size, it gives the room and says so - as hosts do.
 struct Frame : Counted {
@@ -931,7 +1083,8 @@ struct Instance {
     /// One block. A channel given as nullptr is not brought at all: the bus then has fewer channels.
     Steinberg_tresult Play(const float* in_left, const float* in_right, float* out_left, float* out_right, int frames,
                            Changes* changes = nullptr, std::uint64_t* silent_channels = nullptr,
-                           Steinberg_Vst_ProcessContext* context = nullptr, bool offline = false) {
+                           Steinberg_Vst_ProcessContext* context = nullptr, bool offline = false, EventList* events = nullptr,
+                           Reported* reported = nullptr) {
         float* in_channels[2] = {const_cast<float*>(in_left), const_cast<float*>(in_right)};
         float* out_channels[2] = {out_left, out_right};
         Steinberg_Vst_AudioBusBuffers in_bus = {}, out_bus = {};
@@ -948,6 +1101,8 @@ struct Instance {
         data.inputs = &in_bus;
         data.outputs = &out_bus;
         data.inputParameterChanges = changes != nullptr ? changes->AsChanges() : nullptr;
+        data.outputParameterChanges = reported != nullptr ? reported->AsChanges() : nullptr;
+        data.inputEvents = events != nullptr ? events->AsList() : nullptr;
         data.processContext = context;
         const Steinberg_tresult result = processor->lpVtbl->process(processor, &data);
         if (silent_channels != nullptr) {
@@ -1442,7 +1597,7 @@ void CheckInterfaces(Module& module, HostContext& host) {
     Steinberg_Vst_BusInfo in_bus = {}, out_bus = {};
     const bool buses = component->lpVtbl->getBusCount(component, Steinberg_Vst_MediaTypes_kAudio, Steinberg_Vst_BusDirections_kInput) == 1
         && component->lpVtbl->getBusCount(component, Steinberg_Vst_MediaTypes_kAudio, Steinberg_Vst_BusDirections_kOutput) == 1
-        && component->lpVtbl->getBusCount(component, Steinberg_Vst_MediaTypes_kEvent, Steinberg_Vst_BusDirections_kInput) == 0
+        && component->lpVtbl->getBusCount(component, Steinberg_Vst_MediaTypes_kEvent, Steinberg_Vst_BusDirections_kInput) == 1   // 0.8: MIDI In
         && component->lpVtbl->getBusCount(component, Steinberg_Vst_MediaTypes_kEvent, Steinberg_Vst_BusDirections_kOutput) == 0
         && component->lpVtbl->getBusInfo(component, Steinberg_Vst_MediaTypes_kAudio, Steinberg_Vst_BusDirections_kInput, 0, &in_bus) == Steinberg_kResultOk
         && component->lpVtbl->getBusInfo(component, Steinberg_Vst_MediaTypes_kAudio, Steinberg_Vst_BusDirections_kOutput, 0, &out_bus) == Steinberg_kResultOk
@@ -1465,15 +1620,15 @@ void CheckInterfaces(Module& module, HostContext& host) {
     const bool timing = processor->lpVtbl->getLatencySamples(processor) == 0
         && processor->lpVtbl->getTailSamples(processor) == Steinberg_Vst_kInfiniteTail;
     Report(buses && arrangements && sizes && timing,
-           "buses: \"%s\" and \"%s\", stereo and nothing else, 32-bit floats only; no latency, a tail without end",
+           "buses: \"%s\" and \"%s\", stereo and nothing else, and a MIDI input (0.8); 32-bit floats only; no latency, a tail without end",
            Narrow(in_bus.name).c_str(), Narrow(out_bus.name).c_str());
 
     // Twelve parameters; a new plug-in stands at the first patch, the bypass off and LEVEL at 0 dB.
     Steinberg_Vst_ParameterInfo about = {};
-    bool eleven_parameters = controller->lpVtbl->getParameterCount(controller) == kParameters
-        && controller->lpVtbl->getParameterInfo(controller, kParameters, &about) != Steinberg_kResultOk
+    bool eleven_parameters = controller->lpVtbl->getParameterCount(controller) == kParameters + kMidiParameters
+        && controller->lpVtbl->getParameterInfo(controller, kParameters + kMidiParameters, &about) != Steinberg_kResultOk
         && controller->lpVtbl->getParameterInfo(controller, -1, &about) != Steinberg_kResultOk;
-    for (int index = 0; index < kParameters; ++index) {
+    for (int index = 0; index < kParameters + kMidiParameters; ++index) {
         eleven_parameters = eleven_parameters && controller->lpVtbl->getParameterInfo(controller, index, &about) == Steinberg_kResultOk;
     }
     const bool fresh = controller->lpVtbl->getParamNormalized(controller, kPatchParameter) == 0.0
@@ -8355,6 +8510,53 @@ void CheckSyncMenu(Module& module, HostContext& host, const Paths& paths) {
 }
 
 
+// ---- checks: a preset chosen by MIDI is shown (0.8, M13) ---------------------------------------------------------------------
+// CC70 chooses the factory's 45th while the window is open and the host tells the controller nothing: the window shows it at
+// its next tick (a host that takes the Patch reported with the block tells the controller as well).
+void CheckMidiWindow(Module& module, HostContext& host) {
+    Instance plugin;
+    if (!plugin.Make(module, host, nullptr) || !plugin.Start(48000.0)) {
+        Report(false, "M13 the window: the plug-in starts");
+        plugin.Free();
+        return;
+    }
+    Steinberg_Vst_IEditController* controller = plugin.controller;
+    LoadCompact(controller);
+    Steinberg_IPlugView* view = controller->lpVtbl->createView(controller, "editor");
+    Frame frame;
+    frame.window = MakeHostWindow(kViewWidth, kViewHeight);
+    if (view == nullptr || frame.window == nullptr) {
+        Report(false, "M13 the window: a view");
+        if (view != nullptr) view->lpVtbl->release(view);
+        DestroyWindow(frame.window);
+        plugin.Stop();
+        plugin.Free();
+        return;
+    }
+    view->lpVtbl->setFrame(view, frame.AsFrame());
+    view->lpVtbl->attached(view, frame.window, "HWND");
+    HWND child = GetWindow(frame.window, GW_CHILD);
+    Pump(100);
+    const std::string before = ShownName(child);
+    float silence[64] = {}, left[64], right[64];
+    Changes changes;
+    changes.Add(kFactoryByCc, 44.0 / 127.0);
+    plugin.Play(silence, silence, left, right, 64, &changes);
+    SendMessageW(child, WM_TIMER, 1, 0);
+    Pump(50);
+    const std::string after = ShownName(child);
+    const double patch = controller->lpVtbl->getParamNormalized(controller, kPatchParameter);
+    view->lpVtbl->removed(view);
+    view->lpVtbl->setFrame(view, nullptr);
+    view->lpVtbl->release(view);
+    DestroyWindow(frame.window);
+    plugin.Stop();
+    plugin.Free();
+    Report(after == LabelOf(44) && before != after && patch == NormalizedOf(44),
+           "M13 the window open, CC70 for the factory's 45th, the host telling the controller nothing: the window shows \"%s\" (was \"%s\"), "
+           "Patch on the controller %d", after.c_str(), before.c_str(), patch == NormalizedOf(44));
+}
+
 // ---- checks: the patch's LEVEL ---------------------------------------------------------------------------------------------
 // The pedal's LEVEL, -20 .. +6 dB, kept with the patch (0.6.1): to even out the patches' loudness. In the window the cell
 // in the row under the grid; the wheel moves it 0.5 dB a notch.
@@ -8966,6 +9168,237 @@ void CheckMorphLanes(Module& module, HostContext& host) {
                "processor plays the bits of the lane told to the controller too (%zu apart); the sound moves %d",
                difference.samples, moved);
     }
+}
+
+// ---- checks: MIDI in (0.8; Atavachron-MIDI-Input-Spec-RU.md: M02, M03, M07, M13) -------------------------------------------
+// One event bus in, "MIDI In", 16 channels. IMidiMapping maps a fixed table on every channel of it: CC11 and CC4 to
+// Expression, CC1 to Morph, CC20-27 to Control 1-8, and CC70 and CC71 to parameters of their own - 14 and 15; 13 is kept
+// for the program change (3.1) - whose value n = round(127 v) chooses a preset: 0..89 the factory's n+1 (CC70) or U(n+1)
+// (CC71), 90..127 nothing. No other CC is mapped: not 0 and 32 (the bank), 7 and 10 (a MIDI track's volume and pan), 64,
+// 120-127, aftertouch, pitch bend. Those two parameters are not automated and not hidden - as JUCE's for MIDI CC, so that
+// a host may set them -, 127 steps, 1.0 (nothing) at first. A preset they choose is chosen as Patch's automation chooses
+// it - the same again reloads nothing - and the host is told Patch's new value with the block (outputParameterChanges).
+// Events in a block - notes, data, MIDI CC out, on any bus - change nothing. MIDI neither marks the project changed nor
+// tells the host of an edit nor writes the bank (M07).
+constexpr Steinberg_Vst_ParamID kNotMapped = 0xFFFFFFFFu;
+
+Steinberg_Vst_ParamID MappedTo(int cc) {
+    if (cc == 11 || cc == 4) return kExpressionParameter;
+    if (cc == 1) return kExpressionParameter + 1;                     // Morph
+    if (cc >= 20 && cc <= 27) return kFirstControlParameter + static_cast<Steinberg_Vst_ParamID>(cc - 20);
+    if (cc == 70) return kFactoryByCc;
+    if (cc == 71) return kUserByCc;
+    return kNotMapped;
+}
+
+void CheckMidi(Module& module, HostContext& host, const Paths& paths) {
+    const auto bank_before = FileBytes(paths.bank);
+    Handler handler;
+    Instance plugin;
+    if (!plugin.Make(module, host, &handler) || !plugin.Start(48000.0)) {
+        Report(false, "MIDI: the plug-in starts");
+        plugin.Free();
+        return;
+    }
+    Steinberg_Vst_IComponent* component = plugin.component;
+    Steinberg_Vst_IEditController* controller = plugin.controller;
+
+    // M02: the bus.
+    Steinberg_Vst_BusInfo bus = {}, no_bus = {};
+    const auto activate = [&](Steinberg_Vst_BusDirection direction, int index, bool on) {
+        return component->lpVtbl->activateBus(component, Steinberg_Vst_MediaTypes_kEvent, direction, index, on ? 1 : 0) == Steinberg_kResultOk;
+    };
+    const bool bus_ok = component->lpVtbl->getBusCount(component, Steinberg_Vst_MediaTypes_kEvent, Steinberg_Vst_BusDirections_kInput) == 1
+        && component->lpVtbl->getBusCount(component, Steinberg_Vst_MediaTypes_kEvent, Steinberg_Vst_BusDirections_kOutput) == 0
+        && component->lpVtbl->getBusInfo(component, Steinberg_Vst_MediaTypes_kEvent, Steinberg_Vst_BusDirections_kInput, 0, &bus) == Steinberg_kResultOk
+        && component->lpVtbl->getBusInfo(component, Steinberg_Vst_MediaTypes_kEvent, Steinberg_Vst_BusDirections_kInput, 1, &no_bus) != Steinberg_kResultOk
+        && component->lpVtbl->getBusInfo(component, Steinberg_Vst_MediaTypes_kEvent, Steinberg_Vst_BusDirections_kOutput, 0, &no_bus) != Steinberg_kResultOk
+        && bus.mediaType == Steinberg_Vst_MediaTypes_kEvent && bus.direction == Steinberg_Vst_BusDirections_kInput && bus.channelCount == 16
+        && Narrow(bus.name) == "MIDI In" && bus.busType == Steinberg_Vst_BusTypes_kMain && (bus.flags & Steinberg_Vst_BusInfo_BusFlags_kDefaultActive) != 0
+        && activate(Steinberg_Vst_BusDirections_kInput, 0, false) && activate(Steinberg_Vst_BusDirections_kInput, 0, true)
+        && !activate(Steinberg_Vst_BusDirections_kInput, 1, true) && !activate(Steinberg_Vst_BusDirections_kOutput, 0, true);
+
+    // M02: the table, on all 16 channels; nothing on another bus or channel, nothing without a place to write.
+    void* object = nullptr;
+    Steinberg_Vst_IMidiMapping* mapping = nullptr;
+    if (controller->lpVtbl->queryInterface(controller, Steinberg_Vst_IMidiMapping_iid, &object) == Steinberg_kResultOk && object != nullptr) {
+        mapping = static_cast<Steinberg_Vst_IMidiMapping*>(object);
+    }
+    int right = 0, all = 0;
+    std::string wrong;
+    bool elsewhere_none = false;
+    if (mapping != nullptr) {
+        for (int channel = 0; channel < 16; ++channel) {
+            for (int cc = 0; cc <= Steinberg_Vst_ControllerNumbers_kCtrlProgramChange; ++cc) {
+                Steinberg_Vst_ParamID id = kNotMapped;
+                const Steinberg_tresult result = mapping->lpVtbl->getMidiControllerAssignment(mapping, 0, static_cast<Steinberg_int16>(channel),
+                                                                                                static_cast<Steinberg_Vst_CtrlNumber>(cc), &id);
+                const Steinberg_Vst_ParamID wanted = MappedTo(cc);
+                const bool good = wanted == kNotMapped ? result == Steinberg_kResultFalse : result == Steinberg_kResultOk && id == wanted;
+                ++all;
+                right += good ? 1 : 0;
+                if (!good && wrong.size() < 60) {
+                    wrong += " " + std::to_string(channel + 1) + "/CC" + std::to_string(cc);
+                }
+            }
+        }
+        Steinberg_Vst_ParamID id = 0;
+        elsewhere_none = mapping->lpVtbl->getMidiControllerAssignment(mapping, 1, 0, 11, &id) == Steinberg_kResultFalse
+            && mapping->lpVtbl->getMidiControllerAssignment(mapping, 0, 16, 11, &id) == Steinberg_kResultFalse
+            && mapping->lpVtbl->getMidiControllerAssignment(mapping, 0, 0, 11, nullptr) != Steinberg_kResultOk;
+        mapping->lpVtbl->release(mapping);
+    }
+    Report(bus_ok && mapping != nullptr && right == all && elsewhere_none,
+           "M02 MIDI In: one event bus in (\"%s\", %d channels, main, active at first; none out), switched off and on; IMidiMapping "
+           "(%d): %d/%d CCs of 16 channels as the table - CC11 and CC4 Expression, CC1 Morph, CC20-27 Control 1-8, CC70 and CC71 "
+           "presets, none other (0, 7, 10, 32, 64, 120-127, aftertouch, pitch bend)%s; another bus or channel, or no place for the "
+           "answer: nothing (%d)",
+           Narrow(bus.name).c_str(), bus.channelCount, mapping != nullptr, right, all, wrong.c_str(), elsewhere_none);
+
+    // M02: the two parameters for CC70 and CC71.
+    Steinberg_Vst_ParameterInfo factory_info = {}, user_info = {};
+    const auto text_of = [&](Steinberg_Vst_ParamID id, double value) {
+        Steinberg_Vst_String128 text = {};
+        controller->lpVtbl->getParamStringByValue(controller, id, value, text);
+        return Narrow(text);
+    };
+    const double patch_before = controller->lpVtbl->getParamNormalized(controller, kPatchParameter);
+    const bool parameters = controller->lpVtbl->getParameterCount(controller) == kParameters + kMidiParameters
+        && controller->lpVtbl->getParameterInfo(controller, kParameters, &factory_info) == Steinberg_kResultOk
+        && controller->lpVtbl->getParameterInfo(controller, kParameters + 1, &user_info) == Steinberg_kResultOk
+        && factory_info.id == kFactoryByCc && user_info.id == kUserByCc && factory_info.flags == 0 && user_info.flags == 0
+        && factory_info.stepCount == 127 && user_info.stepCount == 127 && factory_info.defaultNormalizedValue == 1.0
+        && user_info.defaultNormalizedValue == 1.0 && factory_info.unitId == Steinberg_Vst_kRootUnitId
+        && controller->lpVtbl->getParamNormalized(controller, kFactoryByCc) == 1.0 && controller->lpVtbl->getParamNormalized(controller, kUserByCc) == 1.0
+        && controller->lpVtbl->normalizedParamToPlain(controller, kFactoryByCc, 44.0 / 127.0) == 44.0
+        && controller->lpVtbl->plainParamToNormalized(controller, kUserByCc, 6.0) == 6.0 / 127.0
+        && text_of(kFactoryByCc, 44.0 / 127.0) == LabelOf(44) && text_of(kUserByCc, 6.0 / 127.0) == LabelOf(kFactoryPlaces + 6)
+        && text_of(kFactoryByCc, 1.0) == "None" && text_of(kUserByCc, 90.0 / 127.0) == "None"
+        && controller->lpVtbl->setParamNormalized(controller, kFactoryByCc, 44.0 / 127.0) == Steinberg_kResultOk
+        && controller->lpVtbl->getParamNormalized(controller, kFactoryByCc) == 44.0 / 127.0
+        && controller->lpVtbl->getParamNormalized(controller, kPatchParameter) == patch_before
+        && controller->lpVtbl->setParamNormalized(controller, kExpressionParameter + 2, 0.5) != Steinberg_kResultOk;   // 13: kept
+    Report(parameters,
+           "M02 CC70's and CC71's parameters: \"%s\" and \"%s\" (14 and 15), not automated, not hidden, 127 steps, 1.0 at first; a "
+           "value's text the preset it chooses or None; set by the host on the controller they move nothing else",
+           Narrow(factory_info.title).c_str(), Narrow(user_info.title).c_str());
+
+    // M13: every value of CC70 and CC71 chooses its preset, told to the host as Patch; 90..127 nothing; the same again nothing.
+    float silence[64] = {}, left[64], right_out[64];
+    const auto number = [&]() {
+        const auto state = plugin.State();
+        return state.size() >= 12 ? static_cast<int>(TakeNumber(state.data() + 8)) : -1;
+    };
+    bool played = true;
+    const auto send = [&](Steinberg_Vst_ParamID id, int value, Reported* reported) {
+        Changes changes;
+        changes.Add(id, static_cast<double>(value) / 127.0);
+        played = played && plugin.Play(silence, silence, left, right_out, 64, &changes, nullptr, nullptr, false, nullptr, reported) == Steinberg_kResultOk
+            && changes.holds == 1 && (reported == nullptr || reported->holds == 1);
+    };
+    send(kUserByCc, 5, nullptr);                    // from U6: every factory preset after it is a change
+    int factory_right = 0, user_right = 0, told_right = 0;
+    for (int n = 0; n < 90; ++n) {
+        Reported reported;
+        send(kFactoryByCc, n, &reported);
+        factory_right += number() == NumberOf(n) ? 1 : 0;
+        told_right += reported.count == 1 && reported.Last(kPatchParameter) == NormalizedOf(n) ? 1 : 0;
+    }
+    for (int n = 0; n < 90; ++n) {
+        Reported reported;
+        send(kUserByCc, n, &reported);
+        user_right += number() == NumberOf(kFactoryPlaces + n) ? 1 : 0;
+        told_right += reported.count == 1 && reported.Last(kPatchParameter) == NormalizedOf(kFactoryPlaces + n) ? 1 : 0;
+    }
+    send(kFactoryByCc, 44, nullptr);
+    int beyond_right = 0;
+    for (int n = 90; n <= 127; ++n) {
+        for (const Steinberg_Vst_ParamID id : {kFactoryByCc, kUserByCc}) {
+            Reported reported;
+            send(id, n, &reported);
+            beyond_right += number() == NumberOf(44) && reported.count == 0 ? 1 : 0;
+        }
+    }
+    Reported again;
+    send(kFactoryByCc, 44, &again);
+    const bool same_quiet = again.count == 0 && number() == NumberOf(44);
+    Report(played && factory_right == 90 && user_right == 90 && told_right == 180 && beyond_right == 76 && same_quiet,
+           "M13 CC70 0..89: the factory's presets 1..90 (%d/90); CC71 0..89: U1..U90 (%d/90); each told to the host as Patch with "
+           "the block (%d/180); 90..127 of either: nothing, nothing told (%d/76); the same value again: nothing (%d)",
+           factory_right, user_right, told_right, beyond_right, same_quiet);
+    plugin.Stop();
+
+    // M07: none of it is an edit.
+    const bool not_edits = handler.dirty == 0 && handler.performed == 0 && handler.begun == 0 && FileBytes(paths.bank) == bank_before;
+    Report(not_edits, "M07 presets chosen by MIDI: the project not marked changed (%d), no edit told the host (%d), the bank as it was",
+           handler.dirty, handler.performed);
+    plugin.Free();
+
+    // M13: the same value again reloads nothing - 011's echoes go on to the bit; another value does reload. M03: events of
+    // every kind in the blocks, on the bus and beside it, and empty lists, play the bits of blocks with none.
+    const int holdsworth = PlaceOfName("011");
+    static const Steinberg_uint8 sysex[] = {0xF0, 0x43, 0x10, 0x4C, 0x00, 0x00, 0x7E, 0x00, 0xF7};
+    const auto render = [&](int value_at_40, bool events) {
+        constexpr int kBlocks = 188;                // about a second in blocks of 256
+        Stereo out;
+        out.Resize(kBlocks * 256);
+        Instance one;
+        if (!one.Make(module, host, nullptr) || !one.Start(48000.0)) {
+            one.Free();
+            return out;
+        }
+        float in[256], l[256], r[256];
+        for (int block = 0; block < kBlocks; ++block) {
+            Changes changes;
+            if (block == 0) changes.Add(kFactoryByCc, holdsworth / 127.0);
+            if (block == 40 && value_at_40 >= 0) changes.Add(kFactoryByCc, value_at_40 / 127.0);
+            for (int n = 0; n < 256; ++n) {
+                in[n] = block >= 2 && block < 6 ? 0.3f * static_cast<float>(std::sin((block * 256 + n) * 0.05)) : 0.0f;
+            }
+            EventList list;
+            if (events && block % 2 == 1) {
+                Steinberg_Vst_Event event = {};
+                event.sampleOffset = 17;
+                event.type = Steinberg_Vst_Event_EventTypes_kNoteOnEvent;
+                event.Steinberg_Vst_Event_noteOn.pitch = 60;
+                event.Steinberg_Vst_Event_noteOn.velocity = 0.8f;
+                list.events.push_back(event);
+                event.type = Steinberg_Vst_Event_EventTypes_kNoteOffEvent;
+                event.Steinberg_Vst_Event_noteOff.pitch = 60;
+                list.events.push_back(event);
+                event.type = Steinberg_Vst_Event_EventTypes_kPolyPressureEvent;
+                event.Steinberg_Vst_Event_polyPressure.pressure = 0.5f;
+                list.events.push_back(event);
+                event.type = Steinberg_Vst_Event_EventTypes_kDataEvent;
+                event.Steinberg_Vst_Event_data.type = Steinberg_Vst_DataEvent_DataTypes_kMidiSysEx;
+                event.Steinberg_Vst_Event_data.size = sizeof(sysex);
+                event.Steinberg_Vst_Event_data.bytes = sysex;
+                list.events.push_back(event);
+                event.type = Steinberg_Vst_Event_EventTypes_kLegacyMIDICCOutEvent;
+                event.Steinberg_Vst_Event_midiCCOut.controlNumber = 11;
+                event.Steinberg_Vst_Event_midiCCOut.value = 64;
+                list.events.push_back(event);
+                event.busIndex = 1;                 // a bus it does not have
+                list.events.push_back(event);
+            }
+            one.Play(in, in, l, r, 256, &changes, nullptr, nullptr, false, events ? &list : nullptr);
+            std::memcpy(out.left.data() + block * 256, l, sizeof(l));
+            std::memcpy(out.right.data() + block * 256, r, sizeof(r));
+        }
+        one.Stop();
+        one.Free();
+        return out;
+    };
+    const Stereo plain = render(-1, false);
+    const Difference same_again = Compare(plain, render(holdsworth, false));
+    const Difference another = Compare(plain, render(holdsworth + 1, false));
+    const Difference with_events = Compare(plain, render(-1, true));
+    Report(Peak(plain) > 0.0f && same_again.samples == 0 && another.samples > 0,
+           "M13 011 chosen by CC70, its echoes ringing: CC70 for 011 again reloads nothing - the bits of no message (%zu apart); "
+           "CC70 for the next preset changes the sound (%zu apart)",
+           same_again.samples, another.samples);
+    Report(with_events.samples == 0, "M03 notes on and off, poly pressure, SysEx, MIDI CC out, an event on another bus and empty lists in the "
+           "blocks: the bits of blocks with no events (%zu apart)", with_events.samples);
 }
 
 /// Morph (0.7), the host's parameter 12: what it says of itself; a line drawn on its lane plays the same bits in blocks
@@ -10380,7 +10813,7 @@ int main(int count, char** arguments) {
     }
 #endif
     if (count < 3) {
-        std::printf("vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe> | --check-recall | --check-morph | --check-shared-window | --check-sync-menu]\n"
+        std::printf("vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe> | --check-recall | --check-morph | --check-shared-window | --check-sync-menu | --check-midi]\n"
                     "vst3_check unseen <file for what it prints> <program> [its arguments ...]\n");
         return 2;
     }
@@ -10462,6 +10895,13 @@ int main(int count, char** arguments) {
             CheckMorphWindow(module, host);
             return module.Unload() && !checks_failed ? 0 : 1;
         }
+        if (count == 4 && std::string(arguments[3]) == "--check-midi") {
+            CheckMidi(module, host, paths);
+#if defined(_WIN32)
+            CheckMidiWindow(module, host);
+#endif
+            return module.Unload() && !checks_failed ? 0 : 1;
+        }
         if (count == 4 && std::string(arguments[3]) == "--check-sync-menu") {
             CheckSyncMenu(module, host, paths);
             return module.Unload() && !checks_failed ? 0 : 1;
@@ -10512,6 +10952,8 @@ int main(int count, char** arguments) {
         CheckNewView(module, host, paths);
         CheckMorph(module, host);
         CheckMorphWindow(module, host);
+        CheckMidi(module, host, paths);
+        CheckMidiWindow(module, host);
 #else
         // Linux and macOS: everything that does not drive the Win32 window
         CheckFactory(module);
@@ -10529,6 +10971,7 @@ int main(int count, char** arguments) {
         CheckSpeed(module, host);
         CheckNewView(module, host, paths);
         CheckMorph(module, host);
+        CheckMidi(module, host, paths);
 #if defined(__linux__)
         CheckLinuxWindow(module, host, paths);
 #elif defined(__APPLE__)
