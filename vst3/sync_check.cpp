@@ -1,14 +1,19 @@
 // sync_check: 0.8's actions of time on the plug-in's own code, without its window - In time (3.2, G05), Snap to grid
 // (3.3, G06), the rule of memory (3.5, G07), Revert of a factory patch (3.9, G15) and Host sync switched on in the
-// window (3.4, G17). What the plug-in should choose is worked out here again, by this check's own means. The rule of
-// memory halves every note too long - the factory's, a user's, a project's (the author's decision 5.11).
+// window (3.4, G17), and the names of the user patches a project brings (3.10, G18 - LM-02). What the plug-in should
+// choose is worked out here again, by this check's own means. The rule of memory halves every note too long - the
+// factory's, a user's, a project's (the author's decision 5.11).
 //
 //   sync_check <folder>        (its own user bank in <folder>; the user's real one is never touched)
 #define ATAVACHRON_BANK_CHECK
 #include "multitap_vst3.cpp"
 
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -71,6 +76,96 @@ bool SameDraft(Plugin& plugin, int place, const ud::Patch& patch, const Tempo& t
 }
 
 ud::Patch PatchOf(const char* number) { return FactoryPatch(PlaceOfNumber(std::atoi(number))); }
+
+/// A stream in memory, as a host hands one to setState and getState.
+struct MemoryStream {
+    Steinberg_IBStream face;
+    std::vector<unsigned char> bytes;
+    std::size_t at = 0;
+    static MemoryStream& Of(void* self) { return *static_cast<MemoryStream*>(self); }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Query(void*, const Steinberg_TUID, void** object) {
+        *object = nullptr;
+        return Steinberg_kNoInterface;
+    }
+    static Steinberg_uint32 SMTG_STDMETHODCALLTYPE Count(void*) { return 1; }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Read(void* self, void* buffer, Steinberg_int32 count, Steinberg_int32* got) {
+        MemoryStream& stream = Of(self);
+        const std::size_t room = stream.bytes.size() - stream.at;
+        const std::size_t taken = count < 0 ? 0 : std::min<std::size_t>(room, static_cast<std::size_t>(count));
+        std::memcpy(buffer, stream.bytes.data() + stream.at, taken);
+        stream.at += taken;
+        if (got != nullptr) *got = static_cast<Steinberg_int32>(taken);
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Write(void* self, void* buffer, Steinberg_int32 count, Steinberg_int32* written) {
+        MemoryStream& stream = Of(self);
+        const auto* from = static_cast<const unsigned char*>(buffer);
+        stream.bytes.insert(stream.bytes.end(), from, from + count);
+        stream.at = stream.bytes.size();
+        if (written != nullptr) *written = count;
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Seek(void* self, Steinberg_int64 position, Steinberg_int32, Steinberg_int64* result) {
+        Of(self).at = static_cast<std::size_t>(position);
+        if (result != nullptr) *result = position;
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Tell(void* self, Steinberg_int64* position) {
+        *position = static_cast<Steinberg_int64>(Of(self).at);
+        return Steinberg_kResultOk;
+    }
+    MemoryStream() {
+        static Steinberg_IBStreamVtbl table = {&Query, &Count, &Count, &Read, &Write, &Seek, &Tell};
+        face.lpVtbl = &table;
+    }
+};
+
+/// A project's state given to `plugin`, as a host gives it (setState, then the controller's setComponentState).
+bool GiveState(Plugin& plugin, const std::vector<unsigned char>& state) {
+    Face face{nullptr, &plugin};
+    MemoryStream stream;
+    stream.bytes = state;
+    if (Plugin::SetState(&face, &stream.face) != Steinberg_kResultOk) return false;
+    MemoryStream again;
+    again.bytes = state;
+    return Plugin::SetComponentState(&face, &again.face) == Steinberg_kResultOk;
+}
+
+/// The state `plugin` keeps: what a project saved now holds.
+std::vector<unsigned char> TakeState(Plugin& plugin) {
+    Face face{nullptr, &plugin};
+    MemoryStream stream;
+    return Plugin::GetState(&face, &stream.face) == Steinberg_kResultOk ? stream.bytes : std::vector<unsigned char>{};
+}
+
+/// The state `kept` is written as.
+std::vector<unsigned char> StateOf(const Kept& kept) {
+    MemoryStream stream;
+    return WriteState(&stream.face, kept) ? stream.bytes : std::vector<unsigned char>{};
+}
+
+/// The user names a state carries, place by place.
+std::vector<std::pair<int, std::wstring>> NamesIn(const std::vector<unsigned char>& state) {
+    MemoryStream stream;
+    stream.bytes = state;
+    Kept kept;
+    std::vector<std::pair<int, std::wstring>> names;
+    if (ReadState(&stream.face, kept)) {
+        for (std::size_t at = 0; at < kept.named_places.size(); ++at) names.push_back({kept.named_places[at], kept.names[at]});
+    }
+    return names;
+}
+
+std::vector<unsigned char> FileOf(const fs::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    return std::vector<unsigned char>(std::istreambuf_iterator<char>(input), {});
+}
+
+std::string Narrow(const std::wstring& wide) {
+    std::string narrow;
+    for (const wchar_t letter : wide) narrow.push_back(letter < 128 ? static_cast<char>(letter) : '?');
+    return narrow;
+}
 
 }  // namespace
 
@@ -424,6 +519,178 @@ int main(int count, char** arguments) {
                "Host sync off moves nothing (%d); 732 on its notes at the user's 110 BPM: nothing moves, the tempo stays (%d); 011, 233, "
                "732, 711 and 431 stay as they are (%d%s)",
                on_notes, short_kept, undone, mixed_kept, off_keeps, user_tempo_kept, factory_kept, moved.c_str());
+    }
+
+
+    // ---- G18 (3.10, LM-02): the user patches a project brings keep the project's names ---------------------------------
+    // Another computer's bank: U1 511 "Bank U1", U7 431 "Bank U7", U15 923 "Bank U15". The project: U1 active, its own patch
+    // at 96 BPM, and U7 edited - named "Project U1" and "Project U7".
+    {
+        const fs::path other_bank = folder / "g18" / "user.bank";
+        fs::create_directories(other_bank.parent_path());
+        fs::remove(other_bank);
+        fs::remove(fs::path(other_bank.string() + ".bak"));
+        const int u1 = kFactoryPlaces, u7 = kFactoryPlaces + 6, u15 = kFactoryPlaces + 14;
+        {
+            UserBank written;
+            bool known = false;
+            std::uint64_t stamp = 0;
+            const struct { int index; const wchar_t* name; const char* patch; } slots[] = {{0, L"Bank U1", "511"}, {6, L"Bank U7", "431"}, {14, L"Bank U15", "923"}};
+            for (const auto& slot : slots) {
+                ChangeBank(other_bank.wstring(), known, slot.index, UserSlot{}, BankAction::Save, UserSlot{true, slot.name, PatchOf(slot.patch), Tempo{}},
+                           written, stamp);
+            }
+        }
+#if defined(_WIN32)
+        SetEnvironmentVariableW(L"MULTITAP_USER_BANK", other_bank.wstring().c_str());
+#else
+        setenv("MULTITAP_USER_BANK", other_bank.string().c_str(), 1);
+#endif
+        ud::Patch project_u1 = PatchOf("533");
+        project_u1.band[1].time_ms = 250.0f;
+        ud::Patch project_u7 = PatchOf("313");
+        project_u7.band[3].feedback = 6.5f;
+        Tempo at_96;
+        at_96.bpm = 96.0f;
+        const auto project_of = [&](const ud::Patch& one, const Tempo& one_tempo, const ud::Patch& seven) {
+            Kept kept;
+            kept.place = u1;
+            kept.edited_places = {u1, u7};
+            kept.edited_patches = {one, seven};
+            kept.edited_tempos = {one_tempo, Tempo{}};
+            kept.named_places = {u1, u7};
+            kept.names = {L"Project U1", L"Project U7"};
+            return StateOf(kept);
+        };
+        const auto project = project_of(project_u1, at_96, project_u7);
+        const auto bank_before = FileOf(other_bank);
+        const std::vector<std::pair<int, std::wstring>> project_names = {{u1, L"Project U1"}, {u7, L"Project U7"}};
+
+        // Opened: the project's names and patches; U15 the bank's; the bank not written. Saved: the project's names;
+        // opened again, the same state.
+        auto g = std::make_unique<Plugin>();
+        const bool given = GiveState(*g, project);
+        const bool shown = g->UserName(u1) == L"Project U1" && g->UserName(u7) == L"Project U7" && g->UserName(u15) == L"Bank U15";
+        const bool sounds = SamePatch(g->patch_view(u1), project_u1) && SameTempo(g->tempo_view(u1), at_96) && SamePatch(g->patch_view(u7), project_u7);
+        const bool starred = g->edited(u1) && g->edited(u7) && !g->edited(u15);
+        const auto saved = TakeState(*g);
+        auto reopened = std::make_unique<Plugin>();
+        const bool cycle = GiveState(*reopened, saved) && TakeState(*reopened) == saved && NamesIn(saved) == project_names;
+        reopened.reset();
+        Report(given && shown && sounds && starred && cycle && FileOf(other_bank) == bank_before,
+               "G18 a project with U1 active and U7 edited, named \"Project U1\" and \"Project U7\", opened with a bank whose U1 and U7 are "
+               "other patches named \"Bank U1\" and \"Bank U7\": shown \"%s\", \"%s\", U15 \"%s\" from the bank (%d); the project's patches "
+               "and tempo (%d); U1 and U7 edited, U15 not (%d); saved with the project's names, opened again the same state (%d); the bank "
+               "not written (%d)",
+               Narrow(g->UserName(u1)).c_str(), Narrow(g->UserName(u7)).c_str(), Narrow(g->UserName(u15)).c_str(), shown, sounds, starred, cycle,
+               FileOf(other_bank) == bank_before);
+
+        // The same patches as the bank's under the project's names (before anything is written to the bank): still edits -
+        // kept with their names when saved.
+        auto same = std::make_unique<Plugin>();
+        const auto same_project = project_of(same->Stored(u1), same->StoredTempo(u1), same->Stored(u7));
+        const bool same_given = GiveState(*same, same_project);
+        const bool same_shown = same->UserName(u1) == L"Project U1" && same->UserName(u7) == L"Project U7" && same->edited(u1) && same->edited(u7);
+        const auto same_saved = TakeState(*same);
+        const bool same_kept = NamesIn(same_saved) == project_names;
+        // Revert of a version that differs by its name alone: the bank's name, one step of Undo brings the project's back.
+        same->RevertInWindow(u1);
+        same->EndStep();
+        const bool name_reverted = same->UserName(u1) == L"Bank U1" && !same->edited(u1);
+        const bool name_undone = same->Traverse(false) && same->UserName(u1) == L"Project U1" && same->edited(u1);
+        same.reset();
+        Report(same_given && same_shown && same_kept && name_reverted && name_undone,
+               "G18 the bank's own U1 and U7 under the project's names: shown \"Project U1\", \"Project U7\", both edits (%d); saved with "
+               "those names (%d); Revert of U1: \"Bank U1\", no edit (%d); one Undo: \"Project U1\" again (%d)",
+               same_shown, same_kept, name_reverted, name_undone);
+
+        // A/B and the history keep the name with the patch: U1 compared with U15 chosen on B, back to A; U15 chosen in the
+        // browser, then Undo.
+        g->SelectSide(true);
+        g->EndStep();
+        g->LoadPresetInWindow(u15);
+        g->EndStep();
+        const bool b_reset = g->UserName(u1) == L"Bank U1";
+        g->SelectSide(false);
+        g->EndStep();
+        const bool back_on_a = g->shown_place() == u1 && g->UserName(u1) == L"Project U1" && SamePatch(g->patch_view(u1), project_u1) && g->edited(u1);
+        g->LoadPresetInWindow(u15);
+        g->EndStep();
+        const bool left = g->UserName(u1) == L"Bank U1" && !g->edited(u1);
+        const bool undone = g->Traverse(false) && g->shown_place() == u1 && g->UserName(u1) == L"Project U1" && SamePatch(g->patch_view(u1), project_u1);
+        Report(b_reset && back_on_a && left && undone,
+               "G18 the name goes with the project's patch: U1 left for U15 on B is the bank's again (%d), back on A the project's patch and "
+               "name (%d); U15 chosen in the browser - U1 the bank's (%d) -, one Undo: the project's U1 and its name (%d)",
+               b_reset, back_on_a, left, undone);
+
+        // Revert: the bank's patch, tempo and name, one step of Undo; Redo again. Save: the bank gets the project's patch,
+        // tempo and name, its .bak made. Rename of U7, still edited: the name shown is the new one.
+        g->RevertInWindow(u1);
+        g->EndStep();
+        const bool reverted = g->UserName(u1) == L"Bank U1" && SamePatch(g->patch_view(u1), PatchOf("511")) && !g->edited(u1);
+        const bool revert_undone = g->Traverse(false) && g->UserName(u1) == L"Project U1" && SamePatch(g->patch_view(u1), project_u1) && g->edited(u1);
+        const bool revert_redone = g->Traverse(true) && g->UserName(u1) == L"Bank U1" && !g->edited(u1);
+        g->Traverse(false);
+        const bool saved_ok = g->SaveInWindow(u1, u1, g->UserName(u1));
+        const UserSlot in_bank = g->SavedSlot(u1);
+        const bool bank_has = saved_ok && in_bank.name == L"Project U1" && SamePatch(in_bank.patch, project_u1) && SameTempo(in_bank.tempo, at_96)
+            && fs::exists(fs::path(other_bank.string() + ".bak")) && g->UserName(u1) == L"Project U1" && !g->edited(u1);
+        const bool renamed = g->RenameInWindow(u7, L"Renamed U7") && g->UserName(u7) == L"Renamed U7" && g->SavedSlot(u7).name == L"Renamed U7"
+            && g->edited(u7) && SamePatch(g->patch_view(u7), project_u7);
+        // The project's U7 - its own name still - saved under another name: that name is shown, and it is no edit any more.
+        auto saver = std::make_unique<Plugin>();
+        const bool saved_as = GiveState(*saver, project) && saver->UserName(u7) == L"Project U7" && saver->SaveInWindow(u7, u7, L"Saved U7")
+            && saver->UserName(u7) == L"Saved U7" && saver->SavedSlot(u7).name == L"Saved U7" && !saver->edited(u7);
+        saver.reset();
+        g->RefreshBank(true);
+        Report(reverted && revert_undone && revert_redone && bank_has && renamed && saved_as,
+               "G18 Revert of U1: the bank's patch and name \"Bank U1\", not edited (%d); one Undo: the project's again (%d); Redo (%d). Save "
+               "of U1: the bank holds the project's patch, 96 BPM and \"Project U1\", .bak made, not edited (%d). Rename of U7: \"Renamed U7\" "
+               "shown and in the bank, the project's patch still an edit (%d); U7 saved as \"Saved U7\": that name shown, no edit (%d)",
+               reverted, revert_undone, revert_redone, bank_has, renamed, saved_as);
+
+        // On the computer that saved it: U1 as the bank has it, under the bank's name - no edit. Renamed in the bank by another
+        // copy of the plug-in: this one follows, its name too. In another copy: an edit, U1 renamed there, the edit undone -
+        // the patch as the bank has it, under its new name, no old name and no edit.
+        {
+            const auto as_the_bank = [&](Plugin& one) {
+                Kept kept;
+                kept.place = u1;
+                kept.edited_places = {u1};
+                kept.edited_patches = {one.Stored(u1)};
+                kept.edited_tempos = {one.StoredTempo(u1)};
+                kept.named_places = {u1};
+                kept.names = {one.UserName(u1)};
+                return GiveState(one, StateOf(kept)) && !one.edited(u1);
+            };
+            auto there = std::make_unique<Plugin>();
+            const std::wstring bank_name = there->UserName(u1);
+            const bool opened_there = as_the_bank(*there) && there->UserName(u1) == bank_name;
+            UserBank written;
+            bool known = false;
+            std::uint64_t stamp = 0;
+            UserSlot request;
+            request.name = L"Elsewhere U1";
+            const bool elsewhere = ChangeBank(other_bank.wstring(), known, 0, there->SavedSlot(u1), BankAction::Rename, request, written, stamp)
+                == BankResult::Ok;
+            there->RefreshBank(true);
+            const bool follows = elsewhere && there->UserName(u1) == L"Elsewhere U1" && !there->edited(u1);
+            const std::wstring followed = there->UserName(u1);
+            there.reset();
+            auto here = std::make_unique<Plugin>();
+            const bool opened_here = as_the_bank(*here) && here->UserName(u1) == L"Elsewhere U1";
+            here->EditInWindow(0, Field::Feedback, 3.0f, true, true);
+            here->EndStep();
+            const bool renamed_here = here->RenameInWindow(u1, L"Here U1");
+            const bool undone_here = renamed_here && here->Traverse(false) && here->UserName(u1) == L"Here U1" && !here->edited(u1);
+            Report(opened_there && follows && opened_here && undone_here,
+                   "G18 on the computer that saved it: U1 as the bank has it, its name \"%s\", no edit (%d); renamed in the bank by another "
+                   "copy, it follows: \"%s\", no edit (%d); an edit, U1 renamed here, the edit undone: \"%s\", no edit (%d)",
+                   Narrow(bank_name).c_str(), opened_there, Narrow(followed).c_str(), follows, Narrow(here->UserName(u1)).c_str(),
+                   opened_here && undone_here);
+        }
+
+        g.reset();
     }
 
     plugin.reset();

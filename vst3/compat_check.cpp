@@ -296,50 +296,81 @@ int main(int count, char** arguments) {
                    old->name.c_str(), reopened, all, same_sound, all, old->name.c_str(), differing.c_str());
         }
     }
-    // ---- S02: a project with U1 active and U7 edited, both named, U1 at 96 BPM, saved by the candidate - opened without a
-    // bank and with another computer's, whose U1 and U7 are other patches under other names; Patch automated to U7 -------
+    // ---- S02/G18: a project with U1 active and U7 edited, both named, U1 at 96 BPM, saved by the candidate - opened without
+    // a bank; with another computer's, whose U1 and U7 are other patches under other names; and with one whose U1 and U7
+    // are the project's own patches under other names (3.10, LM-02). Everywhere the project's names and sound; U15, which
+    // the project does not carry, the bank's; open - save - open keeps the project's names; Patch automated to U7 -------
     {
         const auto carried = StateBytes(1001, false, 0, std::vector<ControlBytes>(8), {{1001, u1}, {1007, u7}}, 6, 404,
                                         {{1001, u"Project U1"}, {1007, u"Project U7"}}, false, {u1_tempo});
         const auto saved = Resaved(candidate, host, empty, carried);          // saved where no bank names U1 or U7
+        // The same patches as the project's U1 (at 96 BPM) and U7, under other names; U15 as in the shared bank.
+        const std::string same_folder = folder + kSeparator + "same";
+        MakeFolder(same_folder);
+        const std::string same_bank = same_folder + kSeparator + "user.bank";
+        auto same_bytes = BankBytes();
+        const auto put_slot = [&](int slot, const char* name, const ud::Patch& patch, const std::vector<unsigned char>& tempo) {
+            const std::size_t at = 16 + static_cast<std::size_t>(slot) * 500;
+            std::fill(same_bytes.begin() + static_cast<std::ptrdiff_t>(at), same_bytes.begin() + static_cast<std::ptrdiff_t>(at + 500), 0);
+            same_bytes[at] = 1;
+            for (std::size_t sign = 0; name[sign] != '\0'; ++sign) same_bytes[at + 4 + 2 * sign] = static_cast<unsigned char>(name[sign]);
+            const auto patch_bytes = PatchBytes(patch);
+            std::copy(patch_bytes.begin(), patch_bytes.end(), same_bytes.begin() + static_cast<std::ptrdiff_t>(at + 100));
+            std::copy(tempo.begin(), tempo.end(), same_bytes.begin() + static_cast<std::ptrdiff_t>(at + 472));
+        };
+        std::vector<unsigned char> plain_tempo;
+        PushFloat(plain_tempo, 120.0f);
+        plain_tempo.insert(plain_tempo.end(), 24, 0);
+        put_slot(0, "Same U1", u1, u1_tempo);
+        put_slot(6, "Same U7", u7, plain_tempo);
+        PutFile(same_bank, same_bytes);
         Run to_u7;
         to_u7.seconds = 2.0;
         to_u7.events = {{48000, kFactoryPlaces + 6}};
-        // Without a bank: everything as saved. With another computer's: the sound of the project's U1 and U7; the names
-        // those of the bank's used slots, as in 0.6.0 (UserName: a slot the bank uses is named by the bank).
+        // What a build shows of U1, U7 and U15 and which it has chosen; whether its state is what was given (open - save);
+        // and that state opened once more saved the same (open - save - open).
         const auto labels = [&](Build& build, const std::string& where, bool& same_state) {
             Instance plugin;
             std::string seen;
             same_state = false;
             if (MakeWith(build, host, plugin, where) && plugin.RecallState(saved)) {
-                same_state = !saved.empty() && plugin.State() == saved;
-                seen = PatchLabel(plugin, kFactoryPlaces) + "\" / \"" + PatchLabel(plugin, kFactoryPlaces + 6) + "\", U"
-                    + std::to_string(ShownPlace(plugin) - kFactoryPlaces + 1) + " shown";
+                const auto once = plugin.State();
+                same_state = !saved.empty() && once == saved && Resaved(build, host, where, once) == saved;
+                seen = PatchLabel(plugin, kFactoryPlaces) + "\" / \"" + PatchLabel(plugin, kFactoryPlaces + 6) + "\" / \""
+                    + PatchLabel(plugin, kFactoryPlaces + 14) + "\", U" + std::to_string(ShownPlace(plugin) - kFactoryPlaces + 1) + " shown";
             }
             if (plugin.component != nullptr) plugin.Free();
             return "\"" + seen;
         };
-        bool kept_alone = false, kept_other = false, kept_060 = false;
+        bool kept_alone = false, kept_other = false, kept_same = false, kept_060 = false;
         const std::string alone = labels(candidate, empty, kept_alone);
         const std::string other = labels(candidate, bank, kept_other);
+        const std::string same = labels(candidate, same_bank, kept_same);
         const std::string other_060 = labels(v060, bank, kept_060);
-        const bool restored = kept_alone && alone == "\"U1 Project U1\" / \"U7 Project U7\", U1 shown";
+        const bool names_alone = alone == "\"U1 Project U1\" / \"U7 Project U7\" / \"U15 (empty)\", U1 shown";
+        const bool names_other = other == "\"U1 Project U1\" / \"U7 Project U7\" / \"U15 Bank U15\", U1 shown";
+        const bool names_same = same == "\"U1 Project U1\" / \"U7 Project U7\" / \"U15 Bank U15\", U1 shown";
         const auto without_bank = Render(candidate, host, empty, saved, to_u7);
         const auto other_bank = Render(candidate, host, bank, saved, to_u7);
+        const auto same_names = Render(candidate, host, same_bank, saved, to_u7);
         const auto by_060 = Render(v060, host, bank, saved, to_u7);
         // what the other computer's own U7 would play: the same project without its U7
         const auto bank_u7 = Render(candidate, host, bank,
                                     StateBytes(1001, false, 0, std::vector<ControlBytes>(8), {{1001, u1}}, 6, 404, {{1001, u"Project U1"}},
                                                false, {u1_tempo}),
                                     to_u7);
-        const bool from_project = SameBits(without_bank, other_bank) && Compare(other_bank, bank_u7).samples > 0;
-        const bool as_060 = SameBits(other_bank, by_060) && other == other_060 && kept_other == kept_060;
-        Report(restored && from_project && as_060,
-               "S02 a project with U1 active and U7 edited, both named, U1 at 96 BPM, saved by the candidate where no bank names them: "
-               "opened without a bank - the state bytes as saved (%d), %s (%d); Patch automated to U7: the project's U7 plays, the same "
-               "bits without the bank and with another computer's, whose U1 and U7 are other patches (%d); with that bank as in 0.6.0 - "
-               "the bits, the state kept %d, the names %s (%d)",
-               kept_alone, alone.c_str(), restored, from_project, kept_other, other.c_str(), as_060);
+        const bool from_project = SameBits(without_bank, other_bank) && SameBits(without_bank, same_names)
+            && Compare(other_bank, bank_u7).samples > 0;
+        const bool by_060_too = SameBits(other_bank, by_060);
+        Report(kept_alone && kept_other && kept_same && names_alone && names_other && names_same && from_project && by_060_too
+                   && FileBytes(same_bank) == same_bytes,
+               "S02/G18 a project with U1 active and U7 edited, named \"Project U1\" and \"Project U7\", U1 at 96 BPM, saved by the "
+               "candidate where no bank names them; open - save - open keeps the state bytes: without a bank %d, with another computer's "
+               "(U1 and U7 other patches, other names) %d, with one holding the same patches under other names %d. Shown: without a "
+               "bank %s (%d); with the other %s (%d); with the same patches %s (%d). Patch automated to U7: the project's U7 plays, "
+               "the same bits in all three (%d); 0.6.0 with the other bank plays the same bits (%d), its names its own: %s; no bank written",
+               kept_alone, kept_other, kept_same, alone.c_str(), names_alone, other.c_str(), names_other, same.c_str(), names_same,
+               from_project, by_060_too, other_060.c_str());
     }
     Report(FileBytes(bank) == bank_bytes && !std::filesystem::exists(empty, made),
            "S01/S02 opening projects writes no bank: the shared bank is byte for byte as it was, the missing one stays missing");

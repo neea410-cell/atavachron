@@ -558,7 +558,11 @@ void CheckViewSizes(Module& module, HostContext& host, const Paths& paths, Windo
 /// The bank busy (another program holds its lock), damaged (not a bank) or unreadable (a folder where the file should
 /// be): the save of the edited 011 to U2 by the list fails, the window says why and what to do - no dialog of its own
 /// -, nothing is written and the patch stays edited; the cause taken away, the same save goes through. Escape while
-/// the name is typed saves nothing. The pictures are written as u04-<layout>-<cause>.png and ...-again.png.
+/// the name is typed saves nothing. The pictures are written as u04-<layout>-<cause>.png and ...-again.png. LM-01: the
+/// notice goes as soon as the save goes through - the window 6 s later (when it would have gone on its own) is the same.
+// A notice's line is 2 - 3 % of a window (0.020 - 0.033 measured with 0.8 before LM-01); what moves in a window at rest -
+// Vintage's wave on its display and its TAP TEMPO LED - is some 0.3 %.
+constexpr double kNoticeGone = 0.01;
 void CheckBankNotices(Module& module, HostContext& host, const Paths& paths, WindowDriver& driver) {
     const std::string folder = paths.folder + kSeparator + "u04";
     MakeFolder(folder);
@@ -570,7 +574,8 @@ void CheckBankNotices(Module& module, HostContext& host, const Paths& paths, Win
     const auto project = StateBytes(11, false, 0, std::vector<ControlBytes>(8), {{11, edited}});
     const char* causes[3] = {"busy", "damaged", "unreadable"};
     const int u2 = kFactoryPlaces + 1;
-    int refused = 0, cancelled = 0, saved_again = 0, cases = 0, dialogs = 0;
+    int refused = 0, cancelled = 0, saved_again = 0, cases = 0, dialogs = 0, cleared = 0;
+    double stale = 0.0;
     std::string wrong;
     for (unsigned mode = 0; mode < 5; ++mode) {
         for (int cause = 0; cause < 3; ++cause) {
@@ -634,6 +639,18 @@ void CheckBankNotices(Module& module, HostContext& host, const Paths& paths, Win
                 && PatchLabel(plugin, u2) == "U2 U04 Saved" && ShownPlace(plugin) == u2 && ShotsDiffer(failed, saved) > 0.0005;
             saved_again += through ? 1 : 0;
             dialogs += no_dialog && driver.TopWindows() == windows_open ? 0 : 1;
+            if (cause == 0) {                       // LM-01, once in each layout
+                driver.Pump(6000);
+                const double apart = ShotsDiffer(saved, driver.Picture());
+                stale = std::max(stale, apart);
+                cleared += apart <= kNoticeGone ? 1 : 0;
+                if (apart > kNoticeGone) {
+                    char line[120];
+                    std::snprintf(line, sizeof(line), " [%s: the notice still there, %.4f of the window apart 6 s later]", kLayoutNames[mode], apart);
+                    wrong += line;
+                    SaveShot(paths, std::string("u04-") + kLayoutNames[mode] + "-later.png", driver.Picture());
+                }
+            }
             if (!refused_here || !through) {
                 char line[200];
                 std::snprintf(line, sizeof(line), " [%s %s: caused %d, file as it was %d, still edited %d, said %d; again: slot %d \"%s\", shown U%d]",
@@ -647,11 +664,12 @@ void CheckBankNotices(Module& module, HostContext& host, const Paths& paths, Win
     }
     RemoveFolder(bank);
     UseBankFile(paths.bank);
-    Report(refused == cases && saved_again == cases && cancelled == 5 && dialogs == 0,
+    Report(refused == cases && saved_again == cases && cancelled == 5 && dialogs == 0 && cleared == 5,
            "U04 %s window, in each of the five layouts with the bank busy, damaged and unreadable: the save of the edited 011 to U2 "
            "refused with a notice in the window, the file as it was and the patch still edited %d/%d; the cause taken away, the same "
-           "save goes through %d/%d; Escape while naming saves nothing %d/5; no window of its own %d%s",
-           driver.System(), refused, cases, saved_again, cases, cancelled, dialogs == 0, wrong.c_str());
+           "save goes through %d/%d - and its notice gone at once (LM-01): the window 6 s later the same %d/5 (at most %.4f of its "
+           "pixels apart); Escape while naming saves nothing %d/5; no window of its own %d%s",
+           driver.System(), refused, cases, saved_again, cases, cleared, stale, cancelled, dialogs == 0, wrong.c_str());
 }
 
 /// The checks above, in one host window of this system's.

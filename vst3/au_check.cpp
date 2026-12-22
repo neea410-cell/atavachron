@@ -1,7 +1,8 @@
 // au_check: the Audio Unit as Logic meets it - found by the system among the installed components, opened, played
 // through, its window asked for - and compared with the VST3 of the same file: the same sound, to the bit. Then a new
 // instance's window as the VST3's new instance draws it (U01), and in one instance the five layouts by the View menu,
-// four sizes by the corner's menu and the window closed and opened ten times (U03).
+// four sizes by the corner's menu and the window closed and opened ten times (U03); a project's user patch keeps the
+// project's name through ClassInfo (G18).
 //   au_check <the VST3's binary (Atavachron.vst3/Contents/MacOS/Atavachron)> <folder for its pictures>
 // Between versions (S06, U01, R03), with whichever AU is installed, through files in <exchange folder>:
 //   au_check --step old1 <exchange folder>   0.6.0 installed: a new instance and a project's state (ClassInfo) recorded
@@ -784,6 +785,79 @@ int main(int count, char** arguments) {
         Report(taken && given && before == 0.75f && after == 0.25f,
                "the AU's state (ClassInfo) brings Control 4 back: 0.25 kept, moved to %.2f, %.2f after the state was given back",
                static_cast<double>(before), static_cast<double>(after));
+    }
+
+    // ---- G18 AU (3.10, LM-02): a user patch a project brings keeps the project's name, through ClassInfo. The project is
+    // the AU's own: U1 chosen with a bank naming it "Project U1". Opened with a bank whose U1 is the same patch named
+    // "Other U1", and with no bank: among the Patch parameter's values U1 is "U1 Project U1", U7 - not in the project - the
+    // bank's; saved again, the same state; no bank written ----
+    {
+        Core core;
+        const char* source_variable = std::getenv("MULTITAP_USER_BANK");
+        const std::string source = source_variable != nullptr ? source_variable : "";     // a copy: setenv below replaces it
+        const auto bank_named = [](const char* first, const char* seventh) {
+            Bytes bank(45016, 0);
+            const std::uint32_t header[4] = {0x42554455u /* "UDUB" */, 2, 90, 500};
+            std::memcpy(bank.data(), header, sizeof(header));
+            const float bpm = 120.0f;
+            const std::pair<int, const char*> slots[] = {{0, first}, {6, seventh}};
+            for (const auto& slot : slots) {
+                const std::size_t at = 16 + static_cast<std::size_t>(slot.first) * 500;
+                bank[at] = 1;
+                for (std::size_t sign = 0; slot.second[sign] != '\0'; ++sign) bank[at + 4 + 2 * sign] = static_cast<std::uint8_t>(slot.second[sign]);
+                std::memcpy(bank.data() + at + 472, &bpm, sizeof(bpm));
+            }
+            return bank;
+        };
+        const Bytes project_bank = bank_named("Project U1", "Project U7"), other_bank = bank_named("Other U1", "Other U7");
+        const std::string project_path = folder + "/g18-project.bank", other_path = folder + "/g18-other.bank";
+        const std::string none_path = folder + "/g18-none.bank";
+        WriteFile(project_path, project_bank.data(), project_bank.size());
+        WriteFile(other_path, other_bank.data(), other_bank.size());
+        std::remove(none_path.c_str());
+        // The Patch parameter's values as a host lists them (ParameterValueStrings): U1's and U7's.
+        const auto names = [&](AudioUnit one) {
+            const void* array = nullptr;
+            std::uint32_t size = sizeof(array);
+            std::string seen;
+            if (one != nullptr && t.AudioUnitGetProperty(one, 16, 0, 0, &array, &size) == 0 && array != nullptr) {
+                if (core.CFArrayGetCount(array) > 96) {
+                    seen = Text(core, core.CFArrayGetValueAtIndex(array, 90)) + " / " + Text(core, core.CFArrayGetValueAtIndex(array, 96));
+                }
+                m.CFRelease(array);
+            }
+            return seen;
+        };
+        setenv("MULTITAP_USER_BANK", project_path.c_str(), 1);
+        AudioUnit maker = OpenUnit(t);
+        const bool chosen = maker != nullptr && core.AudioUnitSetParameter(maker, 0, 0, 0, 90.0f, 0) == 0;
+        Render(t, maker, 4);
+        const Bytes project = maker != nullptr ? TakeState(t, core, m, maker) : Bytes();
+        CloseUnit(t, maker);
+        const auto opened_with = [&](const std::string& path, std::string& seen) {
+            setenv("MULTITAP_USER_BANK", path.c_str(), 1);
+            AudioUnit opened_here = OpenUnit(t);
+            bool same = false;
+            if (opened_here != nullptr && GiveState(t, core, m, opened_here, project)) {
+                seen = names(opened_here);
+                same = StateEntry(core, m, TakeState(t, core, m, opened_here), "data") == StateEntry(core, m, project, "data");
+            }
+            CloseUnit(t, opened_here);
+            return same;
+        };
+        std::string with_other, with_none;
+        const bool kept_other = opened_with(other_path, with_other);
+        const bool kept_none = opened_with(none_path, with_none);
+        if (!source.empty()) {
+            setenv("MULTITAP_USER_BANK", source.c_str(), 1);
+        } else {
+            unsetenv("MULTITAP_USER_BANK");
+        }
+        Report(chosen && !project.empty() && kept_other && kept_none && with_other == "U1 Project U1 / U7 Other U7"
+                   && with_none == "U1 Project U1 / U7 (empty)" && ReadFile(other_path) == other_bank && ReadFile(none_path).empty(),
+               "G18 AU: a project with U1 chosen, named \"Project U1\" (ClassInfo %zu bytes), opened with a bank whose U1 is the same patch "
+               "named \"Other U1\": \"%s\"; with no bank: \"%s\"; saved again, the same state (%d, %d); no bank written",
+               project.size(), with_other.c_str(), with_none.c_str(), kept_other, kept_none);
     }
 
     // ---- its window, as Logic asks for it: the view's bundle and class (CocoaUI), the factory's view ----
