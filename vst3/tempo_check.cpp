@@ -20,7 +20,8 @@
 //      with Host sync off and on at 60 ... 180 BPM; a note too long for its memory there (721's 1/2 at 60 BPM) is halved
 //      (3.5, the author's decision 5.11): the bits that build plays with the note halved, not its cut. The host switching Host sync (a state given back with it switched)
 //      moves nothing: the state then is the one given, and back again the first. The candidate's save reopens in
-//      0.6.0 unchanged.
+//      0.6.0 unchanged. And (R-27, the author's decision 19) a project of 0.7 or 0.6.0 with a loop on a note and Delay Time as a macro:
+//      at the middle the bits of the build that saved it, at 0.8 the loop longer by 2^0.6.
 //
 // The checks' machinery (instances, test sound, comparison) is vst3_check's own.
 #define main vst3_check_main
@@ -637,6 +638,53 @@ int main(int count, char** arguments) {
                    switched, switchable,
                    saver == &v060 ? (std::string("; the candidate's save reopens in 0.6.0 unchanged ") + std::to_string(back) + "/" + std::to_string(opened)).c_str() : "",
                    apart.c_str());
+        }
+        // R-27 (the review before RC, the author's decision 19): a project of 0.7 or 0.6.0 with a loop of its own on a note and
+        // Delay Time (C2) as a macro. C2 at the middle: the bits of the build that saved it. C2 at 0.8: the loop longer by
+        // 2^0.6, as one in milliseconds - 0.6 and 0.7 left the note where it was. A line alone (011's band 5) on 1/8 at 130:
+        // 230.77 ms; at 0.8, 349.78 ms, within a sample.
+        {
+            ud::Patch alone = ud::kPedalPatches.patch[PlaceOfName("011")];
+            for (int band = 0; band < ud::kBands; ++band) alone.band[band].on = band == 4;
+            alone.band[4].depth = 0.0f;
+            alone.band[4].feedback = 0.0f;
+            alone.band[4].pan = 0.0f;
+            alone.band[4].time_ms = 250.0f;
+            alone.direct_level = 0.0f;
+            const auto project_at = [&](float c2) {
+                std::vector<ControlBytes> controls(8);
+                controls[1].position = c2;
+                controls[1].target = static_cast<ud::ControlTarget>(32 + 1);
+                controls[1].band = 1;
+                return StateBytes(732, false, 0, controls, {{732, alone}}, 6, 404, {}, false, {NotesBytes(130.0f, {0, 0, 0, 0, Note(1, 8)})});
+            };
+            Stereo click;
+            click.Resize(96000);
+            click.left[4800] = click.right[4800] = 0.5f;
+            const auto echo_ms = [&](Build& build, const std::vector<unsigned char>& state) {
+                const Stereo out = PlayAt(build, host, bank, state, 0.0, 2.0, false, 48000.0, &click);
+                std::size_t loudest = 4801;
+                for (std::size_t n = 4801; n < out.size(); ++n) {
+                    loudest = std::fabs(out.left[n]) > std::fabs(out.left[loudest]) ? n : loudest;
+                }
+                return out.size() > 0 ? (static_cast<double>(loudest) - 4800.0) / 48.0 : -1.0;
+            };
+            const double expected = 30000.0 / 130.0 * std::exp2(0.6);
+            for (Build* saver : {&v070, &v060}) {
+                const auto middle = Resaved(*saver, host, bank, project_at(0.5f));
+                const auto moved = Resaved(*saver, host, bank, project_at(0.8f));
+                const bool same_state = !middle.empty() && Resaved(candidate, host, bank, middle) == middle && !moved.empty()
+                    && Resaved(candidate, host, bank, moved) == moved;
+                const bool middle_bits = SameBits(PlayAt(candidate, host, bank, middle, 120.0, 3.0, false),
+                                                  PlayAt(*saver, host, bank, middle, 120.0, 3.0, false));
+                const double now_ms = echo_ms(candidate, moved), then_ms = echo_ms(*saver, moved);
+                const bool stretched = std::fabs(now_ms - expected) <= 1.0 / 48.0 + 1e-9;
+                Report(same_state && middle_bits && stretched,
+                       "G08 a project of %s with a line of its own on 1/8 at 130 and Delay Time (C2) as a macro: the same state (%d); C2 at "
+                       "the middle, the bits of %s (%d); C2 at 0.8, the echo %.2f ms after a click (%.2f: the note's 230.77 x 2^0.6, the "
+                       "author's decision 19; %s left it at %.2f)",
+                       saver->name.c_str(), same_state, saver->name.c_str(), middle_bits, now_ms, expected, saver->name.c_str(), then_ms);
+            }
         }
         Report(FileBytes(bank) == bank_bytes && FileBytes(bank_halved) == halved_bytes && !std::filesystem::exists(empty, made),
                "G08 opening and saving the projects writes no bank: byte for byte as it was, the missing one still missing");
