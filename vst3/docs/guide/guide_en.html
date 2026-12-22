@@ -300,7 +300,7 @@ layout. Here is Modern with the sunset palette:</p>
   <li><b>Turn the wheel</b> over a value for steps; <kbd>Shift</kbd> makes them fine.</li>
   <li><b>Click</b> a value to type it (below).</li>
   <li><b>Double-click</b> a value to restore the saved one – the factory's in a factory preset. On Time, Tap and Speed
-      in the grid layouts a double-click opens the note list instead.</li>
+      a double-click opens the note list instead.</li>
   <li><b>Right-click</b> a parameter to assign it to one of the eight host controls, release it, see the saved value
       (the factory's in a factory preset, as a note where it is one) or choose <span class="ui">Enter value...</span>.</li>
   <li>Switches such as Input and Phase change with a single click.</li>
@@ -326,9 +326,11 @@ layout. Here is Modern with the sunset palette:</p>
   </div>
 </div>
 <h3>Note values</h3>
-<p>Double-click Time, Tap or Speed in Expert Wide, Expert Compact or Matrix to open the note list. It shows every
-note value with its length at the current tempo; click one to use it, or <span class="ui">time ms</span> at the top to
-return to a plain number. A value set as a note is dragged and wheeled from note to note. A note too long for the
+<p>Double-click Time, Tap or Speed in any layout, or right-click it and choose <span class="ui">Notes...</span>, to open
+the note list. It shows every note value with its length at the current tempo; click one to use it, or
+<span class="ui">time ms</span> at the top to return to a plain number. <span class="ui">Milliseconds</span> in the same
+right-click menu (<span class="ui">Percent</span> for Tap, <span class="ui">Free speed</span> for Speed) does that at
+once and keeps the value as it sounds. A value set as a note is dragged and wheeled from note to note. A note too long for the
 delay memory at the current tempo is played halved and marked <b>½</b> (chapter 12).</p>
 <figure class="w80"><img src="images/notes.png" alt="The note list"><figcaption>The note list for tap 5's time, at 120 BPM.</figcaption></figure>
 <h3>Solo</h3>
@@ -519,13 +521,17 @@ as saved.</p>
   <li><span class="ui">Center</span> returns every macro to 50 % – the saved sound. Manual assignments are not touched.</li>
   <li>A control that is free shows <span class="ui">+ Map</span>: click the card to make it a macro, or press
       <span class="ui">Auto map</span> to fill all free controls at once. Right-click a card to unmap it.</li>
+  <li>Delay Time stretches or shortens each loop and keeps its pattern – a loop on a note as well as one in milliseconds.
+      <span class="ui">Save as</span> keeps what you hear: a loop on a note that Delay Time has moved is saved in
+      milliseconds.</li>
   <li>The macros are the host parameters Control 1–8, named after what they do.</li>
 </ul>
 <h3>Expression</h3>
 <p>The strip at the top of the Macros page is the host's <b>Expression</b> parameter – a pedal you can play or automate.
 25 Legacy presets have their own Expression recipe (Tape Speed, Reverb Time, Tempo and others); in any other preset,
 click the <span class="ui">EXP</span> tag of the macros Expression should move. At 50 % – double-click the strip – every
-preset sounds as saved. A MIDI pedal plays it directly: chapter 13.</p>
+preset sounds as saved. Where the recipe is <b>Tempo</b> the strip shows the factor on the tempo instead of a percentage
+(chapter 12). A MIDI pedal plays Expression directly: chapter 13.</p>
 <p><span class="ui">→ Morph</span> in the strip lets Expression move Morph instead: heel at A, toe at B. Its recipe and tags
 rest meanwhile, and Morph's own lane is not heard – one source moves Morph. Without both Morph ends the switch changes nothing.
 The project keeps the switch; 0.6 opens such a project with Expression's recipe.</p>
@@ -591,6 +597,13 @@ does not change them.</p>
 </table>
 <p>Tempo: the tempo the preset was made for. Fits from: the slowest tempo at which every loop fits the delay memory;
 below it a note is halved (see below).</p>
+<h3>The pedal on Tempo</h3>
+<p>In 61 6-Tap Multi Tap Delay and Rhythm Delay 1–5 Expression's recipe is <b>Tempo</b>: the pedal changes the tempo the
+loops play at, as the hardware's controller did – ×0.59 at the heel, ×1 at the middle, ×1.68 at the toe. With Host sync it
+multiplies the host's tempo, without it the preset's own; loops on notes follow it, loops in milliseconds are stretched by
+the same factor. TEMPO keeps showing the host's or the preset's tempo, the Expression strip shows the factor, and the tip
+over TEMPO the tempo the echoes play at. The other pedals that move time – Tape Speed and Delay Time – and the
+<b>Delay Time</b> macro stretch the loop itself, on a note or in milliseconds.</p>
 <h3>Switching Host sync on</h3>
 <p>Pressing <span class="ui">Host sync</span> in the window puts the preset you hear in time: every loop still set in
 milliseconds becomes the nearest note at the preset's tempo – as <b>In time</b> does – and from then on follows the host.
@@ -789,8 +802,8 @@ Mac, read <kbd>Cmd</kbd> for <kbd>Ctrl</kbd>; <kbd>Ctrl</kbd>+click is a right-c
     <tr><td>Wheel</td><td>step a value; <kbd>Shift</kbd> for fine steps; scroll the preset list</td></tr>
     <tr><td>Click a value</td><td>type it</td></tr>
     <tr><td><kbd>Ctrl</kbd>+click</td><td>type a value</td></tr>
-    <tr><td>Double-click</td><td>the saved value; on Tempo: the preset's own; on a tap's number or circle: on / off; on Time, Tap, Speed in the grids: note list</td></tr>
-    <tr><td>Right-click</td><td>host control assignment, routing, copy and swap, history, preset actions, window sizes; on Host sync: In time, Snap to grid, grid</td></tr>
+    <tr><td>Double-click</td><td>the saved value; on Tempo: the preset's own; on a tap's number or circle: on / off; on Time, Tap, Speed: note list</td></tr>
+    <tr><td>Right-click</td><td>host control assignment, Notes... and Milliseconds, routing, copy and swap, history, preset actions, window sizes; on Host sync: In time, Snap to grid, grid</td></tr>
     <tr><td><kbd>Shift</kbd>+drag a circle</td><td>connect it to a new source</td></tr>
     <tr><td><kbd>Shift</kbd>+click Solo</td><td>add or remove a tap from Solo</td></tr>
   </tbody>
@@ -814,7 +827,7 @@ Atavachron in <span class="ui">Send mode</span>.</p>
 <h4>Switching on Host sync changed my delay times.</h4>
 <p>Pressing Host sync in the window puts the preset's delay times on the nearest notes, so that they follow the host
 (chapter 12). <kbd>Ctrl</kbd>+<kbd>Z</kbd> brings the milliseconds back and switches Host sync off. To keep a tap in
-milliseconds with Host sync on, choose <span class="ui">time ms</span> in its note list.</p>
+milliseconds with Host sync on, right-click its Time and choose <span class="ui">Milliseconds</span>.</p>
 <h4>My MIDI pedal does nothing.</h4>
 <p>MIDI has to reach the plug-in, and the pedal has to send CC11 or CC4 (chapter 13). In Cubase, set the MIDI track's
 output to Atavachron and record-enable or monitor the track; in REAPER, arm the track with a MIDI input and monitoring,

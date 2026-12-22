@@ -13,7 +13,9 @@ WHAT'S NEW IN 0.8.0 (since 0.6.0; 0.7 was not released)
   puts the delay times of the preset you hear on the nearest notes - one step of undo.
   Right-click Host sync for In time (delay times to notes) and Snap to grid (tap points to
   a 1/4 ... 1/64 grid, straight or triplet). A note too long for the delay memory at a slow
-  tempo is halved until it fits, so the repeats stay in time.
+  tempo is halved until it fits, so the repeats stay in time. Right-click Time, Tap or
+  Speed for the note list or Milliseconds. The Tempo pedal of Rhythm Delay 1 - 5 changes
+  the tempo, x0.59 ... x1.68, as the hardware's did - the host's tempo with Host sync.
 - MIDI pedal (VST3). An expression pedal on CC11 or CC4 moves Expression, CC1 moves Morph,
   CC20 - 27 move Control 1 - 8, and a button sending CC70 or CC71 with value n calls factory
   preset n+1 or user preset U(n+1). Nothing to set up: send MIDI to the plug-in. The Audio
@@ -34,6 +36,8 @@ WHAT'S NEW IN 0.8.0 (since 0.6.0; 0.7 was not released)
   shows and saves its own names, not those of that computer's bank.
 - Different from 0.6: an unedited rhythmic factory preset follows the host's tempo when Host
   sync is on, also in an old project; a note longer than the memory is halved instead of cut.
+  Delay Time (C2, and the Delay Time and Tape Speed pedals) now moves a loop on a note too, as
+  one in milliseconds: a project with such a loop and Delay Time off its middle sounds different.
   Morph no longer moves the macro controls - they keep their own lanes. Host sync stays the
   plug-in's setting while Morph moves (0.6 took it from the end). Dragging the Morph bar or a
   sweep is no longer a step of undo, as with a knob in the host, and undo / redo never move
