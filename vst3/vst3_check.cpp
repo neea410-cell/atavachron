@@ -8922,6 +8922,43 @@ void CheckTempoFactor(Module& module, HostContext& host) {
            recipes, moving_recipes, not_moving.empty() ? " none" : not_moving.c_str(), kFactoryPlaces - recipes, still_others,
            moving_without.empty() ? " none" : moving_without.c_str());
 
+    // The same tempo, from the host or the preset's own, plays the same: 66 Rhythm Delay 3 (713) at the heel - its loop of
+    // 1 Dot at 98.09 x 0.59 = 58.3 BPM, 6172 ms, longer than its group's 4412 - is halved to fit either way (3.5), not cut
+    // at the end of the memory as Delay Time would cut a loop in milliseconds.
+    const auto heel_713 = [&](bool sync, double expression = 0.0) {
+        Instance plugin;
+        Stereo out;
+        const int place = PlaceOfName("713");
+        const float own = static_cast<float>(factory_tempo::RecordOf(713)->bpm);
+        if (plugin.Make(module, host, nullptr) && plugin.RecallState(StateBytes(713, false, 0, std::vector<ControlBytes>(8), {}, 6, 404, {}, sync))
+            && plugin.Start(rate)) {
+            const Stereo long_in = TestSound(rate, 4.0);
+            out.Resize(long_in.size());
+            Steinberg_Vst_ProcessContext context = {};
+            context.state = Steinberg_Vst_ProcessContext_StatesAndFlags_kTempoValid;
+            context.sampleRate = rate;
+            context.tempo = static_cast<double>(own);
+            for (std::size_t from = 0; from < long_in.size(); from += 512) {
+                const int count = static_cast<int>(std::min<std::size_t>(512, long_in.size() - from));
+                Changes changes;
+                if (from == 0) changes.Add(kExpressionParameter, expression);
+                plugin.Play(long_in.left.data() + from, long_in.right.data() + from, out.left.data() + from, out.right.data() + from, count,
+                            &changes, nullptr, &context);
+            }
+            plugin.Stop();
+        }
+        plugin.Free();
+        (void)place;
+        return out;
+    };
+    const Stereo heel_synced = heel_713(true), heel_free = heel_713(false), middle_free = heel_713(false, 0.5);
+    const auto heel_apart = Compare(heel_synced, heel_free);
+    const auto heel_moves = Compare(heel_free, middle_free);
+    Report(!heel_synced.left.empty() && heel_apart.samples == 0 && heel_moves.samples > 0,
+           "TP-01 66 Rhythm Delay 3 at the heel, its 1 Dot halved to fit at 58.3 BPM: from the host's 98.09 and from its own the same "
+           "(%zu samples apart); apart from the middle (%zu samples)",
+           heel_apart.samples, heel_moves.samples);
+
     // Delay Time - the macro C2, and the recipes Delay Time and Tape Speed - moves a loop on a note as one in milliseconds
     // (the author's decision of 22.12.2026; 0.6 and 0.7 left notes where they were). C2 as the macro at 0.8 on the line
     // alone above, its 1/8 at the patch's 130 without Host sync: 230.77 ms x 2^0.6 = 349.78 ms. And the 16 rhythmic factory
