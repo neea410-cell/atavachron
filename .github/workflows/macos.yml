@@ -55,6 +55,41 @@ jobs:
       - name: build and check
         run: bash vst3/build_mac.sh --check --validate
 
+      # tempo_check (0.8, G01-G08): this commit against 0.7 - the code of its release candidate, 34462fc, built here for
+      # this processor - and 0.6.0's published Mac archive, checked by its hash; the 12 demos as 0.7 saved them.
+      - name: tempo_check against 0.7 and 0.6.0
+        if: github.ref == 'refs/heads/ci/0.6.1-bank-qa'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          out=$PWD/vst3/build/mac
+          ref=$PWD/tempo-ref
+          rm -rf "$ref"
+          mkdir -p "$ref/v070" "$ref/v060"
+          if [ "$(uname -m)" = arm64 ]; then target=aarch64-macos.11.0; else target=x86_64-macos.10.13; fi
+          export ZIG_GLOBAL_CACHE_DIR=$PWD/zig-cache-tempo ZIG_LOCAL_CACHE_DIR=$PWD/zig-cache-tempo
+          flags=(-std=c++17 -O2 -ffp-contract=off -Wall -Wextra -mcpu=baseline -target "$target")
+          git fetch --no-tags --depth=1 origin 34462fcbfef491992132ebc6cd57f662d13a3e16
+          git archive 34462fcbfef491992132ebc6cd57f662d13a3e16 | tar -x -C "$ref/v070"
+          (cd "$ref/v070" && "$ZIG" c++ "${flags[@]}" -shared -fPIC -fvisibility=hidden -Wl,-install_name,@rpath/Atavachron \
+              vst3/multitap_vst3.cpp -o "$ref/Atavachron-0.7")
+          codesign --force --sign - --timestamp=none "$ref/Atavachron-0.7"
+          gh release download v0.6.0 --repo "$GITHUB_REPOSITORY" --pattern 'Atavachron-0.6.0-macos-alpha.zip' --dir "$ref"
+          echo "b0d9c0d20683823e3a0af3fcb0075353aa2c6039a3fdfa30249ece13db5a3f70  $ref/Atavachron-0.6.0-macos-alpha.zip" | shasum -a 256 -c -
+          unzip -q "$ref/Atavachron-0.6.0-macos-alpha.zip" -d "$ref/v060"
+          "$ZIG" c++ "${flags[@]}" vst3/tempo_check.cpp -o "$out/tempo_check"
+          codesign --force --sign - --timestamp=none "$out/tempo_check"
+          shasum -a 256 "$out/Atavachron.vst3/Contents/MacOS/Atavachron" "$ref/Atavachron-0.7" "$ref/v060/Atavachron.vst3/Contents/MacOS/Atavachron" \
+              | tee "$out/tempo_inputs.txt"
+          code=0
+          "$out/tempo_check" "$out/Atavachron.vst3/Contents/MacOS/Atavachron" "$ref/Atavachron-0.7" \
+              "$ref/v060/Atavachron.vst3/Contents/MacOS/Atavachron" "$out/tempo" --demos vst3/testdata/morph-demos \
+              > "$out/tempo_check.txt" 2>&1 || code=$?
+          echo "tempo_check ($(uname -m)): $(tail -n 1 "$out/tempo_check.txt")"
+          grep '^FAIL' "$out/tempo_check.txt" || true
+          exit "$code"
+
       - uses: actions/upload-artifact@v4
         if: always() && github.ref == 'refs/heads/macos'
         with:
@@ -227,6 +262,8 @@ jobs:
 
       - name: Build and test Linux VST3 and bank on native filesystem
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p ci-logs
@@ -242,10 +279,27 @@ jobs:
             zig c++ "${flags[@]}" vst3/vst3_check.cpp -o "$out/vst3_check" -ldl
             zig c++ "${flags[@]}" vst3/bank_check.cpp -o "$out/bank_check" -ldl -pthread
             zig c++ "${flags[@]}" vst3/sync_check.cpp -o "$out/sync_check" -ldl -pthread
+            zig c++ "${flags[@]}" vst3/tempo_check.cpp -o "$out/tempo_check" -ldl -pthread
           ) 2>&1 | tee ci-logs/linux-build.txt
+          # tempo_check's references (0.8, G01-G08): 0.7 - its release candidate's code, 34462fc, built here as RC3 was
+          # (stripped) and checked by RC3's hash - and 0.6.0's published Linux archive, checked by its hash.
+          ref=$out/ref
+          mkdir -p "$ref/v070" "$ref/v060"
+          (
+            git fetch --no-tags --depth=1 origin 34462fcbfef491992132ebc6cd57f662d13a3e16
+            git archive 34462fcbfef491992132ebc6cd57f662d13a3e16 | tar -x -C "$ref/v070"
+            cd "$ref/v070"
+            zig c++ "${flags[@]}" -shared -fPIC -fvisibility=hidden -s vst3/multitap_vst3.cpp -o "$ref/Atavachron-0.7.so"
+            echo "19203a4aa567ad06c770967f02438ed2871d4d353d09ed771b207cd17b6c02fb  $ref/Atavachron-0.7.so" | sha256sum -c -
+            gh release download v0.6.0 --repo "$GITHUB_REPOSITORY" --pattern 'Atavachron-0.6.0-linux-x86_64-alpha.tar.gz' --dir "$ref"
+            echo "442a7adaed16ec0790a71b1c66278df81d527058218f531fb8363e162450ee69  $ref/Atavachron-0.6.0-linux-x86_64-alpha.tar.gz" | sha256sum -c -
+            tar -xzf "$ref/Atavachron-0.6.0-linux-x86_64-alpha.tar.gz" -C "$ref/v060"
+          ) 2>&1 | tee ci-logs/linux-tempo-inputs.txt
           code=0
           python3 vst3/bank_check_processes.py "$out/bank_check" "$out" 2>&1 | tee ci-logs/linux-bank.txt || code=1
           "$out/sync_check" "$out/sync" 2>&1 | tee ci-logs/linux-sync.txt || code=1
+          "$out/tempo_check" "$module" "$ref/Atavachron-0.7.so" "$ref/v060/Atavachron.vst3/Contents/x86_64-linux/Atavachron.so" "$out/tempo" \
+              --demos vst3/testdata/morph-demos 2>&1 | tee ci-logs/linux-tempo.txt || code=1
           xvfb-run -a -s '-screen 0 2560x1600x24' "$out/vst3_check" "$module" "$out/check" 2>&1 | tee ci-logs/linux-vst3.txt || code=1
           exit "$code"
 

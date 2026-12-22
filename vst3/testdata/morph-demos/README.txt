@@ -1,0 +1,16 @@
+The 12 Afterhours demos as Atavachron 0.7 saved them (0.7.0 RC2/RC3, code 34462fc; written by vst3_check's window
+checks on Windows): projects with each demo chosen. tempo_check --demos reads them on every platform (G01:
+the candidate plays the bits of 0.7). SHA-256:
+
+c0870e8e19898f96b485c5e4bfd25c32199d5859710e5ddfa316105adbaeec50  morph-D01.state
+8bfe4dc62da8da62f05a7ddca932979ebacc76798442cf5cae529a09c82e7119  morph-D02.state
+f7651f39b6587b2a3250a1470614f153fa31f3514ef51d3afc2490394ef05557  morph-D03.state
+fccf7293817806de651f9bf22340e6d6c690f09770746b46fa86750bc1f240af  morph-D04.state
+a86327471a18eee477b1a0b6455a4132d2e7972b8f587ecd6b5aa7560ffdce0a  morph-D05.state
+509f16cd804ed927e3b8e5efd90e4fd93c1cc5038902f81fb47aed87122bb37d  morph-D06.state
+4611c0057c7f0050017533394e39496866b0868a891fa1c765a25119f318ce47  morph-D07.state
+af26a135190567c9f60f8da058152b87ea4e8c5be8b8f6038e8f5b3c09e6606e  morph-D08.state
+94285b1405632e71406ee1905239acdcfb242a606cd091a549e921699fde204b  morph-D09.state
+8718f9c427bd33b7d5267aacc816ee1b772c8cbe0dd64a652541222605b1787e  morph-D10.state
+f390976cfe55a4dc6de522cec4afa03361ccaf9c9b351869c7353abf41b816fc  morph-D11.state
+18a77d3a435fe5a6360139ad55e161c533a39ddc81155ac43b9283a6b281a427  morph-D12.state
