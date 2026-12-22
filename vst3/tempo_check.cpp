@@ -731,7 +731,7 @@ int main(int count, char** arguments) {
                         int bank_of = 0;
                         const int program = program_of_place(point.second, &bank_of);
                         changes.Add(kBankByCc0, bank_of / 127.0);
-                        changes.Add(kProgramParameter, static_cast<double>(program) / static_cast<double>(kFactoryPlaces - 1));
+                        changes.Add(kProgramParameter, static_cast<double>(program) / static_cast<double>(kPrograms - 1));
                     }
                     plugin.Play(in.left.data() + at, in.right.data() + at, out.left.data() + at, out.right.data() + at, count, &changes);
                 }

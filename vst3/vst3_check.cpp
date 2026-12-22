@@ -120,6 +120,7 @@ constexpr int kParameters = 5 + kControls;           // Patch, Bypass, Level, th
 constexpr int kMidiParameters = 5;                   // 0.8: CC70's and CC71's, Program, CC0's and CC32's, not automated ...
 constexpr Steinberg_Vst_ParamID kFactoryByCc = 14, kUserByCc = 15;    // ... their IDs (CheckMidi) ...
 constexpr Steinberg_Vst_ParamID kProgramParameter = 13, kBankByCc0 = 16, kBankLowByCc32 = 17;  // ... (CheckProgramChange, M11)
+constexpr int kPrograms = 128;                       // a program change's 0..127: 0..89 presets, 90..127 empty for now
 constexpr int kFactoryPlaces = ud::kPedalPatchCount;   // 1 .. 90, the factory's ...
 constexpr int kUserPlaces = 90;                          // ... and U1 .. U90, the user's (0.5.0)
 constexpr int kPlaces = kFactoryPlaces + kUserPlaces;
@@ -8552,7 +8553,7 @@ void CheckMidiWindow(Module& module, HostContext& host) {
     const int program_place = ud::PlaceOfProgram(ud::kPedalPatches, 20);
     Changes program;
     program.Add(kBankByCc0, 0.0);
-    program.Add(kProgramParameter, 20.0 / static_cast<double>(kFactoryPlaces - 1));
+    program.Add(kProgramParameter, 20.0 / static_cast<double>(kPrograms - 1));
     plugin.Play(silence, silence, left, right, 64, &program);
     SendMessageW(child, WM_TIMER, 1, 0);
     Pump(50);
@@ -9891,14 +9892,15 @@ void CheckMidi(Module& module, HostContext& host, const Paths& paths) {
 
 // ---- checks: Program Change (0.8, M11; Atavachron-MIDI-Input-Spec-RU.md 3.1, the author's decision of 22.12.2026) ---------
 // VST3 hands a program change to an effect only as a parameter flagged kIsProgramChange whose unit has a program list
-// (IUnitInfo): here "Program", 13 - not automated, 89 steps, in the root unit, whose one list is the factory's 90 in
-// Yamaha's order. Its value p/89 chooses a preset as Patch's automation chooses it - the same again reloads nothing, the
-// host is told Patch with the block: in bank 0 (CC0 = 0, as at first) program p is the factory's place PlaceOfProgram(p),
-// in bank 1 U(p+1), in any other bank nothing. CC0 is the bank, a parameter of its own (16) as CC70's is; it holds until
+// (IUnitInfo): here "Program", 13 - not automated, 127 steps, in the root unit, whose one list has MIDI's 128 programs:
+// the factory's 90 in Yamaha's order, then 38 empty for presets to come (the author's decision of 22.12.2026). Its value
+// p/127 chooses a preset as Patch's automation chooses it - the same again reloads nothing, the host is told Patch with
+// the block: in bank 0 (CC0 = 0, as at first) program p is the factory's place PlaceOfProgram(p), in bank 1 U(p+1), in
+// any other bank nothing; programs 90..127 nothing in any bank. CC0 is the bank, a parameter of its own (16) as CC70's is; it holds until
 // the next CC0, and one in the same block counts for a program at its sample or after it. CC32 is taken (17) and heard by
 // nothing: there is one bank of each kind, as the pedal has it. Patch keeps its ID, flags and steps, and no other
 // parameter is a program change. A program change sounds as Patch's automation to the same place; none of it is an edit
-// or writes the bank. (Cubase 16 sends PC n as n/89 and CC0 before it: the reconnaissance of 22.12.2026.)
+// or writes the bank. (Cubase 16 sent PC n as n/stepCount, CC0 before it: the reconnaissance of 22.12.2026.)
 void CheckProgramChange(Module& module, HostContext& host, const Paths& paths) {
     const auto bank_before = FileBytes(paths.bank);
     Handler handler;
@@ -9909,8 +9911,12 @@ void CheckProgramChange(Module& module, HostContext& host, const Paths& paths) {
         return;
     }
     Steinberg_Vst_IEditController* controller = plugin.controller;
-    const auto program_of = [](int program) { return static_cast<double>(program) / static_cast<double>(kFactoryPlaces - 1); };
+    const auto program_of = [](int program) { return static_cast<double>(program) / static_cast<double>(kPrograms - 1); };
     const auto place_of_program = [](int program) { return ud::PlaceOfProgram(ud::kPedalPatches, program); };
+    // A program's name in the list and its value's text: the preset as Patch names it, or "91 (empty)".
+    const auto program_name = [&](int program) {
+        return program < kFactoryPlaces ? LabelOf(place_of_program(program)) : std::to_string(program + 1) + " (empty)";
+    };
 
     // The parameters: Program, CC0's and CC32's after CC70's and CC71's; Patch as it was; one program change of them all.
     Steinberg_Vst_ParameterInfo program_info = {}, high_info = {}, low_info = {}, patch_info = {};
@@ -9929,7 +9935,7 @@ void CheckProgramChange(Module& module, HostContext& host, const Paths& paths) {
     }
     const bool program_right = program_info.id == kProgramParameter && Narrow(program_info.title) == "Program"
         && program_info.flags == Steinberg_Vst_ParameterInfo_ParameterFlags_kIsProgramChange
-        && program_info.stepCount == kFactoryPlaces - 1 && program_info.defaultNormalizedValue == 0.0
+        && program_info.stepCount == kPrograms - 1 && program_info.defaultNormalizedValue == 0.0
         && program_info.unitId == Steinberg_Vst_kRootUnitId;
     const bool banks_right = high_info.id == kBankByCc0 && low_info.id == kBankLowByCc32 && high_info.flags == 0 && low_info.flags == 0
         && high_info.stepCount == 127 && low_info.stepCount == 127 && high_info.defaultNormalizedValue == 0.0
@@ -9961,22 +9967,23 @@ void CheckProgramChange(Module& module, HostContext& host, const Paths& paths) {
             && units->lpVtbl->getUnitInfo(units, 1, &no_unit) != Steinberg_kResultOk;
         list_right = units->lpVtbl->getProgramListCount(units) == 1
             && units->lpVtbl->getProgramListInfo(units, 0, &list) == Steinberg_kResultOk && list.id == unit.programListId
-            && list.id != Steinberg_Vst_kNoProgramListId && list.programCount == kFactoryPlaces
+            && list.id != Steinberg_Vst_kNoProgramListId && list.programCount == kPrograms
             && units->lpVtbl->getProgramListInfo(units, 1, &no_list) != Steinberg_kResultOk;
-        for (int program = 0; program < kFactoryPlaces; ++program) {
+        for (int program = 0; program < kPrograms; ++program) {
             Steinberg_Vst_String128 name = {};
             names_right += units->lpVtbl->getProgramName(units, list.id, program, name) == Steinberg_kResultOk
-                && Narrow(name) == LabelOf(place_of_program(program)) ? 1 : 0;
+                && Narrow(name) == program_name(program) ? 1 : 0;
         }
         Steinberg_Vst_String128 name = {};
-        beyond_none = units->lpVtbl->getProgramName(units, list.id, kFactoryPlaces, name) != Steinberg_kResultOk
+        beyond_none = units->lpVtbl->getProgramName(units, list.id, kPrograms, name) != Steinberg_kResultOk
             && units->lpVtbl->getProgramName(units, list.id, -1, name) != Steinberg_kResultOk
             && units->lpVtbl->getProgramName(units, list.id + 1, 0, name) != Steinberg_kResultOk;
         units->lpVtbl->release(units);
     }
-    Report(units != nullptr && unit_right && list_right && names_right == kFactoryPlaces && beyond_none,
-           "M11 IUnitInfo (%d): one unit, the root, with a program list (%d); one list of %d programs (%d); program p named as Patch "
-           "names the factory's place PlaceOfProgram(p) (%d/90); no program 90, -1 or of another list (%d)",
+    Report(units != nullptr && unit_right && list_right && names_right == kPrograms && beyond_none,
+           "M11 IUnitInfo (%d): one unit, the root, with a program list (%d); one list of %d programs (%d); program p < 90 named as "
+           "Patch names the factory's place PlaceOfProgram(p), 90..127 \"91 (empty)\" ... (%d/128); no program 128, -1 or of another "
+           "list (%d)",
            units != nullptr, unit_right, static_cast<int>(list.programCount), list_right, names_right, beyond_none);
 
     // The controller: texts and plain values; set by the host, the values are kept and move nothing else.
@@ -9986,10 +9993,10 @@ void CheckProgramChange(Module& module, HostContext& host, const Paths& paths) {
         return Narrow(text);
     };
     int program_texts = 0;
-    for (int program = 0; program < kFactoryPlaces; ++program) {
+    for (int program = 0; program < kPrograms; ++program) {
         double back = -1.0;
-        std::vector<char16_t> label = Wide(LabelOf(place_of_program(program)));
-        program_texts += text_of(kProgramParameter, program_of(program)) == LabelOf(place_of_program(program))
+        std::vector<char16_t> label = Wide(program_name(program));
+        program_texts += text_of(kProgramParameter, program_of(program)) == program_name(program)
             && controller->lpVtbl->normalizedParamToPlain(controller, kProgramParameter, program_of(program)) == program
             && controller->lpVtbl->plainParamToNormalized(controller, kProgramParameter, program) == program_of(program)
             && controller->lpVtbl->getParamValueByString(controller, kProgramParameter, label.data(), &back) == Steinberg_kResultOk
@@ -10011,9 +10018,9 @@ void CheckProgramChange(Module& module, HostContext& host, const Paths& paths) {
         && controller->lpVtbl->setParamNormalized(controller, kBankByCc0, 1.0 / 127.0) == Steinberg_kResultOk
         && controller->lpVtbl->getParamNormalized(controller, kBankByCc0) == 1.0 / 127.0
         && controller->lpVtbl->getParamNormalized(controller, kPatchParameter) == patch_before;
-    Report(program_texts == kFactoryPlaces && bank_texts && controller_kept,
-           "M11 the controller: program p's text the factory's place it chooses in bank 0, p its plain value, its name read back to "
-           "it (%d/90), a user preset's name not a program; the banks' texts and values their numbers (%d); set by the host, kept "
+    Report(program_texts == kPrograms && bank_texts && controller_kept,
+           "M11 the controller: program p's text its name in the list, p its plain value, the name read back to it (%d/128), a "
+           "user preset's name not a program; the banks' texts and values their numbers (%d); set by the host, kept "
            "and Patch not moved (%d)",
            program_texts, bank_texts, controller_kept);
 
@@ -10056,6 +10063,19 @@ void CheckProgramChange(Module& module, HostContext& host, const Paths& paths) {
         Reported reported;
         play({{kProgramParameter, 0, program_of(program)}}, &reported);
         user_right += chose(reported, kFactoryPlaces + program) ? 1 : 0;
+    }
+    // Programs 90..127, empty, in bank 1 and in bank 0: nothing.
+    int empty_right = 0;
+    for (int program = kFactoryPlaces; program < kPrograms; ++program) {
+        Reported reported;
+        play({{kProgramParameter, 0, program_of(program)}}, &reported);
+        empty_right += nothing(reported, kPlaces - 1) ? 1 : 0;
+    }
+    play({{kBankByCc0, 0, 0.0}}, nullptr);
+    for (int program = kFactoryPlaces; program < kPrograms; ++program) {
+        Reported reported;
+        play({{kProgramParameter, 0, program_of(program)}}, &reported);
+        empty_right += nothing(reported, kPlaces - 1) ? 1 : 0;
     }
     // Banks 2, 3, 64 and 127: nothing.
     int other_right = 0;
@@ -10104,11 +10124,13 @@ void CheckProgramChange(Module& module, HostContext& host, const Paths& paths) {
     play({{kBankByCc0, 0, 1.0 / 127.0}, {kProgramParameter, 0, program_of(14)}}, &other_bank);
     const bool same_quiet = again_quiet && chose(other_bank, kFactoryPlaces + 14);
     plugin.Stop();
-    Report(played && factory_right == kFactoryPlaces && user_right == kFactoryPlaces && bank_quiet && other_right == 4,
+    Report(played && factory_right == kFactoryPlaces && user_right == kFactoryPlaces && bank_quiet && empty_right == 2 * (kPrograms - kFactoryPlaces)
+               && other_right == 4,
            "M11 programs 0..89 in bank 0 (CC0 = 0, as at first): the factory's presets in Yamaha's order, PlaceOfProgram (%d/90); "
            "CC0 = 1 alone chooses nothing (%d), then programs 0..89: U1..U90 (%d/90); each told to the host as Patch with the "
-           "block; banks 2, 3, 64 and 127: nothing chosen, nothing told (%d/4)",
-           factory_right, bank_quiet, user_right, other_right);
+           "block; programs 90..127, empty, in bank 1 and 0: nothing (%d/76); banks 2, 3, 64 and 127: nothing chosen, nothing "
+           "told (%d/4)",
+           factory_right, bank_quiet, user_right, empty_right, other_right);
     Report(played && low_unheard && same_block && same_quiet,
            "M11 CC32 heard by nothing: bank 1 with CC32 = 5 gives U4, bank 0 with CC32 = 1 the factory's 4th (%d); CC0 and a program "
            "in one block, either queue first: the program in the bank named, a CC0 later in the block for the next program, of "
