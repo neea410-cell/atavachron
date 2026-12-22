@@ -1,8 +1,9 @@
 // sync_check: 0.8's actions of time on the plug-in's own code, without its window - In time (3.2, G05), Snap to grid
 // (3.3, G06), the rule of memory (3.5, G07), Revert of a factory patch (3.9, G15) and Host sync switched on in the
-// window (3.4, G17), and the names of the user patches a project brings (3.10, G18 - LM-02). What the plug-in should
-// choose is worked out here again, by this check's own means. The rule of memory halves every note too long - the
-// factory's, a user's, a project's (the author's decision 5.11).
+// window (3.4, G17), what the window says of In time and Snap to grid (3.8, G12), and the names of the user patches a
+// project brings (3.10, G18 - LM-02). What the plug-in should choose is worked out here again, by this check's own
+// means. The rule of memory halves every note too long - the factory's, a user's, a project's (the author's decision
+// 5.11).
 //
 //   sync_check <folder>        (its own user bank in <folder>; the user's real one is never touched)
 #define ATAVACHRON_BANK_CHECK
@@ -413,6 +414,45 @@ int main(int count, char** arguments) {
                "1/16 straight: 0.7's bytes alone, given back 1/16 (%d); a step not known: 1/16 (%d); a new step marks the project "
                "changed once (%d)",
                static_cast<double>(snapped), first_step, sizes, step_back, plain_back, odd_back, dirty_right);
+    }
+
+    // ---- G12: what the window says of In time and Snap to grid (3.8): the lines moved and the most any moved ---------------
+    {
+        using Change = Plugin::TimeChange;
+        load(user1);
+        const auto first = plugin->InTimeInWindow();
+        plugin->EndStep();
+        wchar_t expected[128];
+        std::swprintf(expected, 128, L"In time: %d lines moved by up to %.1f ms.", first.lines, static_cast<double>(first.largest_ms));
+        const std::wstring moved = first.Words(L"In time", L"on notes");
+        const auto again = plugin->InTimeInWindow();
+        plugin->EndStep();
+        const std::wstring nothing = again.Words(L"In time", L"on notes");
+        plugin->Traverse(false);
+        load(user3);
+        plugin->GridInWindow(16, false);
+        const std::wstring refused = plugin->SnapInWindow().Words(L"Snap to grid", L"on the grid");
+        plugin->EndStep();
+        Change one;
+        one.changed = true;
+        one.lines = 1;
+        one.largest_ms = 12.5f;
+        Change tiny = one;
+        tiny.lines = 2;
+        tiny.largest_ms = 0.04f;
+        Change still;
+        still.changed = true;
+        const bool right = first.changed && first.lines == 7 && moved == expected && !again.changed && nothing == L"In time: nothing to change."
+            && refused == L"A loop is no whole number of grid steps: choose another grid."
+            && one.Words(L"Snap to grid", L"on the grid") == L"Snap to grid: 1 line moved by 12.5 ms."
+            && tiny.Words(L"In time", L"on notes") == L"In time: 2 lines moved by less than 0.1 ms."
+            && still.Words(L"In time", L"on notes") == L"In time: on notes now, nothing moved."
+            && still.Words(L"Snap to grid", L"on the grid") == L"Snap to grid: on the grid now, nothing moved.";
+        Report(right,
+               "G12 the words over the graph: In time on U1 \"%ls\"; again \"%ls\"; a loop of a quarter triplet on 1/16 \"%ls\"; one line "
+               "\"%ls\"; under 0.1 ms \"%ls\"; on notes with nothing moved \"%ls\"",
+               moved.c_str(), nothing.c_str(), refused.c_str(), one.Words(L"Snap to grid", L"on the grid").c_str(),
+               tiny.Words(L"In time", L"on notes").c_str(), still.Words(L"In time", L"on notes").c_str());
     }
 
     // ---- G07: the rule of memory, on the factory's notes -----------------------------------------------------------------

@@ -8068,6 +8068,232 @@ void CheckTempo(Module& module, HostContext& host, const Paths& paths) {
 }
 
 
+// ---- checks: Host sync's menu (0.8, 3.8, G12; the author's decision 17, UI-01) --------------------------------------------
+// A right click on Host sync opens a menu of its own in every layout: In time, Snap to grid (its step in brackets), the
+// caption Grid, the grid's steps 1/4 .. 1/64 with the one in use marked, and Triplet. Its rows are 24 high in the
+// 1120-wide layouts and 20 in Compact, from 3 under the menu's top; the caption 20 and 17, with a rule's 6 above it. The
+// menu opens at the click, or higher where it would not fit under it, and keeps inside the window on the right. What
+// In time and Snap to grid did is said over the graph, on the paper of a menu, for a while.
+
+struct SyncMenuLayout {
+    unsigned mode;                                  // as the view's state has it
+    const char* name;
+    int width, height;                              // the window at a scale of 1
+    int x, y;                                       // the middle of Host sync
+    int notice_x, notice_y;                         // a point of the line over the graph that no words reach
+};
+
+constexpr SyncMenuLayout kSyncMenuLayouts[] = {
+    {0, "compact", 628, 608, 574, 584, 603, 57},
+    {1, "wide", 1120, 700, 1024, 662, 700, 73},     // (Modern's panel on the right has a menu's paper itself)
+    {2, "matrix", 1120, 700, 764, 640, 700, 73},
+    {3, "modern", 1120, 700, 764, 640, 700, 73},
+    {4, "vintage", 1120, 700, 705, 177, 700, 73},
+};
+
+enum SyncMenuItem { kInTimeItem, kSnapItem, kGridCaption, kGrid4, kGrid8, kGrid16, kGrid32, kGrid64, kTripletItem };
+
+/// A point inside one row of Host sync's menu opened by a right click on Host sync.
+POINT SyncMenuPoint(const SyncMenuLayout& layout, int item) {
+    const bool wide = layout.mode != 0;
+    const int row = wide ? 24 : 20, caption = wide ? 20 : 17, rule = 6;
+    const int height = 3 + 2 * row + rule + caption + 6 * row + 3;
+    const int top = layout.y + height > layout.height ? layout.height - height : layout.y;
+    int y = top + 3;
+    if (item <= kSnapItem) {
+        y += item * row + row / 2;
+    } else if (item == kGridCaption) {
+        y += 2 * row + rule + caption / 2;
+    } else {
+        y += 2 * row + rule + caption + (item - kGrid4) * row + row / 2;
+    }
+    return POINT{std::min(layout.x + 40, layout.width - 60), y};
+}
+
+COLORREF ColourAt(const Picture& picture, int x, int y) {
+    if (x < 0 || y < 0 || x >= picture.width || y >= picture.height || picture.rgb.empty()) {
+        return CLR_INVALID;
+    }
+    const std::uint8_t* pixel = picture.rgb.data() + (static_cast<std::size_t>(y) * picture.width + x) * 3;
+    return RGB(pixel[0], pixel[1], pixel[2]);
+}
+
+/// The share of the pixels two pictures of the same size do not have alike (1: not the same size).
+double ShareApart(const Picture& one, const Picture& other) {
+    if (one.width != other.width || one.height != other.height || one.rgb.empty()) {
+        return 1.0;
+    }
+    std::size_t differ = 0;
+    for (std::size_t at = 0; at < one.rgb.size(); at += 3) {
+        differ += one.rgb[at] != other.rgb[at] || one.rgb[at + 1] != other.rgb[at + 1] || one.rgb[at + 2] != other.rgb[at + 2] ? 1 : 0;
+    }
+    return static_cast<double>(differ) / static_cast<double>(one.rgb.size() / 3);
+}
+
+/// In each layout, on 732 from a project with line 4's TAP at 3 % of its loop of 1/2 (a number, kept at 120 without
+/// notes, as 0.6 and 0.7 keep an edit): the menu opens and changes nothing; the grid's step goes into the view's state;
+/// In time and Snap to grid are one step of Undo each and say what they did. Pictures of the menu and of what is said
+/// are left in the folder for the author (G12).
+void CheckSyncMenu(Module& module, HostContext& host, const Paths& paths) {
+    const int rhythm = PlaceOfName("732");
+    ud::Patch tapped = ud::kPedalPatches.patch[rhythm];
+    tapped.band[3].tap = 3.0f;                      // on 1/16 the nearest step would be the direct sound: it takes 12.5 %
+    const std::vector<unsigned char> project = StateBytes(732, false, 0, std::vector<ControlBytes>(8), {{732, tapped}});
+    for (const SyncMenuLayout& layout : kSyncMenuLayouts) {
+        Handler handler;
+        Instance plugin;
+        Stream view_state;
+        view_state.bytes = ViewStateBytes(layout.mode);
+        if (!plugin.Make(module, host, &handler) || !plugin.Start(48000.0)
+            || plugin.controller->lpVtbl->setState(plugin.controller, view_state.AsStream()) != Steinberg_kResultOk
+            || !plugin.RecallState(project)) {
+            Report(false, "G12 %s: the plug-in starts with 732 from a project", layout.name);
+            plugin.Free();
+            continue;
+        }
+        auto* controller = plugin.controller;
+        auto* view = controller->lpVtbl->createView(controller, "editor");
+        Frame frame;
+        frame.window = MakeHostWindow(layout.width, layout.height);
+        const auto close = [&]() {
+            if (view) {
+                view->lpVtbl->removed(view);
+                view->lpVtbl->setFrame(view, nullptr);
+                view->lpVtbl->release(view);
+            }
+            DestroyWindow(frame.window);
+            plugin.Stop();
+            return plugin.Free() == 0;
+        };
+        if (!view || !frame.window) {
+            Report(false, "G12 %s: a window", layout.name);
+            close();
+            continue;
+        }
+        void* scale_face = nullptr;
+        if (view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &scale_face) == Steinberg_kResultOk) {
+            auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(scale_face);
+            dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
+            dpi->lpVtbl->release(dpi);
+        }
+        view->lpVtbl->setFrame(view, frame.AsFrame());
+        view->lpVtbl->attached(view, frame.window, "HWND");
+        HWND child = GetWindow(frame.window, GW_CHILD);
+        RECT client = {};
+        if (!child || !GetClientRect(child, &client) || client.right != layout.width || client.bottom != layout.height) {
+            Note("the screen is not at a scale of 1: Host sync's menu is not checked here");
+            close();
+            continue;
+        }
+        const std::string prefix = paths.folder + "\\sync_";
+        const auto save = [&](const char* what, const Picture& picture) {
+            png::WriteRgb(prefix + what + "_" + layout.name + ".png", picture.rgb.data(), picture.width, picture.height);
+        };
+        const auto view_bytes = [&]() {
+            Stream bytes;
+            controller->lpVtbl->getState(controller, bytes.AsStream());
+            return bytes.bytes;
+        };
+        const auto grid_is = [&](std::uint32_t denominator, bool triplet) {
+            const auto bytes = view_bytes();
+            if (denominator == 16 && !triplet) {
+                return bytes.size() == 60;
+            }
+            return bytes.size() == 72 && std::memcmp(bytes.data() + 60, "GS01", 4) == 0 && TakeNumber(bytes.data() + 64) == denominator
+                && TakeNumber(bytes.data() + 68) == (triplet ? 1u : 0u);
+        };
+        const auto choose = [&](int item) {
+            RightClickAt(child, layout.x, layout.y);
+            const POINT at = SyncMenuPoint(layout, item);
+            ClickAt(child, at.x, at.y);
+        };
+        const auto ctrl_z = [&]() { return view->lpVtbl->onKeyDown(view, u'z', 0, 4) == Steinberg_kResultTrue; };
+        const auto let_time_pass = [&](int ticks) {
+            for (int tick = 0; tick < ticks; ++tick) {
+                SendMessageW(child, WM_TIMER, 1, 0);
+            }
+        };
+        Pump(100);
+        const auto initial = plugin.State();
+        const Picture closed = PictureOf(child, false);
+
+        // The menu opens and changes nothing; Escape closes it.
+        RightClickAt(child, layout.x, layout.y);
+        const Picture opened = PictureOf(child, false);
+        save("menu", opened);
+        const POINT caption = SyncMenuPoint(layout, kGridCaption);
+        const COLORREF paper = ColourAt(opened, caption.x + 30, caption.y);
+        const bool opens = ShareApart(closed, opened) > 0.01 && plugin.State() == initial && grid_is(16, false);
+        const bool escapes = view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0) == Steinberg_kResultTrue
+            && ShareApart(closed, PictureOf(child, false)) < 0.001;
+
+        // The grid's step: a setting of the plug-in's, kept with the view.
+        choose(kGrid8);
+        const bool eighth = grid_is(8, false);
+        choose(kTripletItem);
+        const bool eighth_triplet = grid_is(8, true);
+        RightClickAt(child, layout.x, layout.y);
+        save("menu_triplet", PictureOf(child, false));
+        view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0);
+        choose(kGrid16);
+        const bool sixteenth_triplet = grid_is(16, true);
+        choose(kTripletItem);
+        const bool sixteenth = grid_is(16, false);
+        const bool patch_kept = plugin.State() == initial;
+
+        // In time: 732's loops onto its notes (the factory's, its milliseconds being the factory's) - one step of Undo.
+        choose(kInTimeItem);
+        const auto timed = plugin.State();
+        const auto tempo = TempoIn(timed, 732);
+        bool notes = false;
+        for (std::size_t at = 4; at < 12 && tempo.size() == 28; ++at) {
+            notes = notes || tempo[at] != 0;
+        }
+        std::vector<std::pair<int, ud::Patch>> timed_edits;
+        EditedIn(timed, &timed_edits);
+        const bool taps_kept = timed_edits.size() == 1 && timed_edits[0].second.band[3].tap == 3.0f;   // In time keeps TAPs
+        const bool in_time = timed != initial && notes && TakeFloat(tempo.data()) != 120.0f && taps_kept;
+        const Picture said = PictureOf(child, false);
+        save("in_time", said);
+        const bool said_in_time = paper != CLR_INVALID && ColourAt(said, layout.notice_x, layout.notice_y) == paper;
+        let_time_pass(130);
+        const bool time_said_gone = ColourAt(PictureOf(child, false), layout.notice_x, layout.notice_y) != paper;
+        const bool in_time_undone = ctrl_z() && plugin.State() == initial;
+
+        // Snap to grid on 1/16: line 4's TAP 3 % -> 12.5 % of its loop, the loop onto its note first - one step.
+        choose(kSnapItem);
+        std::vector<std::pair<int, ud::Patch>> edits;
+        EditedIn(plugin.State(), &edits);
+        const bool snapped = edits.size() == 1 && edits[0].first == 732 && edits[0].second.band[3].tap == 12.5f;
+        const Picture snap_said = PictureOf(child, false);
+        save("snap", snap_said);
+        const bool said_snap = ColourAt(snap_said, layout.notice_x, layout.notice_y) == paper;
+        let_time_pass(130);
+        const bool snap_undone = ctrl_z() && plugin.State() == initial;
+
+        // The tip over Host sync (it names the right click): it comes after 350 ms of the clock; a picture for the author.
+        SendMessageW(child, WM_MOUSEMOVE, 0, MAKELPARAM(layout.x, layout.y));
+        const Picture hovered = PictureOf(child, false);
+        Sleep(400);
+        let_time_pass(1);
+        const Picture tipped = PictureOf(child, false);
+        save("tip", tipped);
+        const bool tip = ShareApart(hovered, tipped) > 0.002;
+        const bool sync_off = !SyncIn(plugin.State());
+        const bool gone = close();
+        Report(opens && escapes && eighth && eighth_triplet && sixteenth_triplet && sixteenth && patch_kept && in_time && said_in_time
+                   && time_said_gone && in_time_undone && snapped && said_snap && snap_undone && tip && sync_off && gone,
+               "G12 %s: a right click on Host sync opens its menu and changes nothing (%d), Escape closes it (%d); Grid 1/8, Triplet, "
+               "1/16, Triplet: the step in the view's state - 1/8 %d, 1/8 triplet %d, 1/16 triplet %d, 1/16 with 0.7's bytes alone %d -, "
+               "the project's patches untouched (%d); In time: 732's tempo and notes in the project, line 4's TAP still 3 %% (%d), said over the graph (%d) "
+               "for a while (%d), one Ctrl+Z gives the project back to the bit (%d); Snap to grid: line 4's TAP 3 %% -> 12.5 %% (%d), "
+               "said (%d), one Ctrl+Z (%d); the tip over Host sync (%d); Host sync still off (%d); nothing left (%d)",
+               layout.name, opens, escapes, eighth, eighth_triplet, sixteenth_triplet, sixteenth, patch_kept, in_time, said_in_time,
+               time_said_gone, in_time_undone, snapped, said_snap, snap_undone, tip, sync_off, gone);
+    }
+}
+
+
 // ---- checks: the patch's LEVEL ---------------------------------------------------------------------------------------------
 // The pedal's LEVEL, -20 .. +6 dB, kept with the patch (0.6.1): to even out the patches' loudness. In the window the cell
 // in the row under the grid; the wheel moves it 0.5 dB a notch.
@@ -10093,7 +10319,7 @@ int main(int count, char** arguments) {
     }
 #endif
     if (count < 3) {
-        std::printf("vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe> | --check-recall | --check-morph | --check-shared-window]\n"
+        std::printf("vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe> | --check-recall | --check-morph | --check-shared-window | --check-sync-menu]\n"
                     "vst3_check unseen <file for what it prints> <program> [its arguments ...]\n");
         return 2;
     }
@@ -10175,6 +10401,10 @@ int main(int count, char** arguments) {
             CheckMorphWindow(module, host);
             return module.Unload() && !checks_failed ? 0 : 1;
         }
+        if (count == 4 && std::string(arguments[3]) == "--check-sync-menu") {
+            CheckSyncMenu(module, host, paths);
+            return module.Unload() && !checks_failed ? 0 : 1;
+        }
         if (count == 4 && std::string(arguments[3]) == "--check-recall") {
             CheckCompare(module, host, paths, true);
             return module.Unload() && !checks_failed ? 0 : 1;
@@ -10214,7 +10444,8 @@ int main(int count, char** arguments) {
         CheckEditor(module, host, paths);
         CheckUserPatches(module, host, paths);
         CheckTempo(module, host, paths);
-    CheckPatchLevel(module, host, paths);
+        CheckSyncMenu(module, host, paths);
+        CheckPatchLevel(module, host, paths);
         CheckSpeed(module, host);
         CheckBankMove(module, host, paths);
         CheckNewView(module, host, paths);
