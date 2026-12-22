@@ -297,9 +297,10 @@ int main(int count, char** arguments) {
         }
     }
     // ---- S02/G18: a project with U1 active and U7 edited, both named, U1 at 96 BPM, saved by the candidate - opened without
-    // a bank; with another computer's, whose U1 and U7 are other patches under other names; and with one whose U1 and U7
-    // are the project's own patches under other names (3.10, LM-02). Everywhere the project's names and sound; U15, which
-    // the project does not carry, the bank's; open - save - open keeps the project's names; Patch automated to U7 -------
+    // a bank and with another computer's, whose U1 and U7 are other patches under other names: the project's names (3.10,
+    // LM-02), open - save - open keeps them; with one whose U1 and U7 are the project's own patches under other names:
+    // the bank's slots, the bank's names (R-19), open - save - open stable. Everywhere the project's sound; U15, which the
+    // project does not carry, the bank's; Patch automated to U7 ------------------------------------------------------------
     {
         const auto carried = StateBytes(1001, false, 0, std::vector<ControlBytes>(8), {{1001, u1}, {1007, u7}}, 6, 404,
                                         {{1001, u"Project U1"}, {1007, u"Project U7"}}, false, {u1_tempo});
@@ -327,15 +328,18 @@ int main(int count, char** arguments) {
         Run to_u7;
         to_u7.seconds = 2.0;
         to_u7.events = {{48000, kFactoryPlaces + 6}};
-        // What a build shows of U1, U7 and U15 and which it has chosen; whether its state is what was given (open - save);
-        // and that state opened once more saved the same (open - save - open).
+        // What a build shows of U1, U7 and U15 and which it has chosen; whether its state is what was given (open - save)
+        // and that state, opened once more, saves the same (open - save - open: `stable`).
+        bool stable = false;
         const auto labels = [&](Build& build, const std::string& where, bool& same_state) {
             Instance plugin;
             std::string seen;
             same_state = false;
+            stable = false;
             if (MakeWith(build, host, plugin, where) && plugin.RecallState(saved)) {
                 const auto once = plugin.State();
-                same_state = !saved.empty() && once == saved && Resaved(build, host, where, once) == saved;
+                stable = !once.empty() && Resaved(build, host, where, once) == once;
+                same_state = !saved.empty() && once == saved && stable;
                 seen = PatchLabel(plugin, kFactoryPlaces) + "\" / \"" + PatchLabel(plugin, kFactoryPlaces + 6) + "\" / \""
                     + PatchLabel(plugin, kFactoryPlaces + 14) + "\", U" + std::to_string(ShownPlace(plugin) - kFactoryPlaces + 1) + " shown";
             }
@@ -346,10 +350,11 @@ int main(int count, char** arguments) {
         const std::string alone = labels(candidate, empty, kept_alone);
         const std::string other = labels(candidate, bank, kept_other);
         const std::string same = labels(candidate, same_bank, kept_same);
+        const bool stable_same = stable;
         const std::string other_060 = labels(v060, bank, kept_060);
         const bool names_alone = alone == "\"U1 Project U1\" / \"U7 Project U7\" / \"U15 (empty)\", U1 shown";
         const bool names_other = other == "\"U1 Project U1\" / \"U7 Project U7\" / \"U15 Bank U15\", U1 shown";
-        const bool names_same = same == "\"U1 Project U1\" / \"U7 Project U7\" / \"U15 Bank U15\", U1 shown";
+        const bool names_same = same == "\"U1 Same U1\" / \"U7 Same U7\" / \"U15 Bank U15\", U1 shown";
         const auto without_bank = Render(candidate, host, empty, saved, to_u7);
         const auto other_bank = Render(candidate, host, bank, saved, to_u7);
         const auto same_names = Render(candidate, host, same_bank, saved, to_u7);
@@ -362,15 +367,39 @@ int main(int count, char** arguments) {
         const bool from_project = SameBits(without_bank, other_bank) && SameBits(without_bank, same_names)
             && Compare(other_bank, bank_u7).samples > 0;
         const bool by_060_too = SameBits(other_bank, by_060);
-        Report(kept_alone && kept_other && kept_same && names_alone && names_other && names_same && from_project && by_060_too
-                   && FileBytes(same_bank) == same_bytes,
+        // An old project with U1 active as the bank had it then; the slot renamed in the bank since: the new name (R-19).
+        const auto saved_u1 = Resaved(candidate, host, bank, StateBytes(1001, false, 0));
+        const std::string renamed_folder = folder + kSeparator + "renamed";
+        MakeFolder(renamed_folder);
+        const std::string renamed_bank = renamed_folder + kSeparator + "user.bank";
+        auto renamed_bytes = BankBytes();
+        const char* new_name = "Renamed U1";
+        std::fill(renamed_bytes.begin() + 16 + 4, renamed_bytes.begin() + 16 + 100, 0);
+        for (std::size_t sign = 0; new_name[sign] != '\0'; ++sign) renamed_bytes[16 + 4 + 2 * sign] = static_cast<unsigned char>(new_name[sign]);
+        PutFile(renamed_bank, renamed_bytes);
+        std::string renamed_label;
+        bool renamed_stable = false;
+        {
+            Instance plugin;
+            if (MakeWith(candidate, host, plugin, renamed_bank) && plugin.RecallState(saved_u1)) {
+                renamed_label = PatchLabel(plugin, kFactoryPlaces);
+                const auto once = plugin.State();
+                renamed_stable = once != saved_u1 && Resaved(candidate, host, renamed_bank, once) == once;
+            }
+            if (plugin.component != nullptr) plugin.Free();
+        }
+        const bool renamed_right = renamed_label == "U1 Renamed U1" && renamed_stable && FileBytes(renamed_bank) == renamed_bytes;
+        Report(kept_alone && kept_other && !kept_same && stable_same && names_alone && names_other && names_same && from_project && by_060_too
+                   && renamed_right && FileBytes(same_bank) == same_bytes,
                "S02/G18 a project with U1 active and U7 edited, named \"Project U1\" and \"Project U7\", U1 at 96 BPM, saved by the "
-               "candidate where no bank names them; open - save - open keeps the state bytes: without a bank %d, with another computer's "
-               "(U1 and U7 other patches, other names) %d, with one holding the same patches under other names %d. Shown: without a "
-               "bank %s (%d); with the other %s (%d); with the same patches %s (%d). Patch automated to U7: the project's U7 plays, "
-               "the same bits in all three (%d); 0.6.0 with the other bank plays the same bits (%d), its names its own: %s; no bank written",
-               kept_alone, kept_other, kept_same, alone.c_str(), names_alone, other.c_str(), names_other, same.c_str(), names_same,
-               from_project, by_060_too, other_060.c_str());
+               "candidate where no bank names them. Without a bank and with another computer's (U1 and U7 other patches, other names): "
+               "the project's names - %s (%d), %s (%d) -, open - save - open keeps the state bytes (%d, %d). With a bank holding the same "
+               "patches under other names: the bank's slots, the bank's names - %s (%d) -, saved with them, open - save - open stable (%d, "
+               "R-19). Patch automated to U7: the project's U7 plays, the same bits in all three (%d); 0.6.0 with the other bank plays the "
+               "same bits (%d), its names its own: %s. An old project with U1 active, U1 renamed in the bank since: \"%s\", saved with "
+               "it (%d, R-19). No bank written",
+               alone.c_str(), names_alone, other.c_str(), names_other, kept_alone, kept_other, same.c_str(), names_same, stable_same && !kept_same,
+               from_project, by_060_too, other_060.c_str(), renamed_label.c_str(), renamed_right);
     }
     Report(FileBytes(bank) == bank_bytes && !std::filesystem::exists(empty, made),
            "S01/S02 opening projects writes no bank: the shared bank is byte for byte as it was, the missing one stays missing");
@@ -419,6 +448,22 @@ int main(int count, char** arguments) {
         views_sized += size.first == static_cast<int>(std::lround(LayoutWidth(one.mode) * one.zoom))
             && size.second == static_cast<int>(std::lround(LayoutHeight(one.mode) * one.zoom)) ? 1 : 0;
     }
+    // R-24: a view the candidate keeps with Snap to grid's step (1/8 triplet) - 0.7's 60 bytes and the record "GS01": the
+    // candidate keeps it as it is; 0.6.0 opens it and keeps its own 60 bytes - the step dropped, nothing else.
+    bool grid_kept = false, grid_in_060 = false;
+    {
+        auto view = ViewStateAt(3, 1.25f);
+        view[56] = 1;
+        auto with_grid = view;
+        for (const unsigned char letter : {'G', 'S', '0', '1'}) with_grid.push_back(letter);
+        PushNumber(with_grid, 8u);
+        PushNumber(with_grid, 1u);
+        grid_kept = ResavedView(candidate, host, with_grid) == with_grid && ResavedView(candidate, host, view) == view;
+        grid_in_060 = ResavedView(v060, host, with_grid) == view;
+    }
+    Report(grid_kept && grid_in_060,
+           "S05/G06 (R-24) a view with Snap to grid's step 1/8 triplet after 0.7's 60 bytes: kept by the candidate as it is, and without "
+           "it no step written (%d); opened by 0.6.0, its own 60 bytes - the step dropped, nothing else (%d)", grid_kept, grid_in_060);
     Report(views_kept == view_count && views_back == view_count && views_sized == view_count,
            "S05/U02 view states saved by 0.6.0 - the five layouts at 75, 125, 150, 175 and 200 %%, tips and the flow's animation off in "
            "some, motion moved; Modern in its three palettes with the animation off: kept by the candidate %d/%d, back to 0.6.0 unchanged "

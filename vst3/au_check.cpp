@@ -788,14 +788,17 @@ int main(int count, char** arguments) {
     }
 
     // ---- G18 AU (3.10, LM-02): a user patch a project brings keeps the project's name, through ClassInfo. The project is
-    // the AU's own: U1 chosen with a bank naming it "Project U1". Opened with a bank whose U1 is the same patch named
+    // the AU's own: U1 chosen with a bank naming it "Project U1". Opened with a bank whose U1 is another patch named
     // "Other U1", and with no bank: among the Patch parameter's values U1 is "U1 Project U1", U7 - not in the project - the
-    // bank's; saved again, the same state; no bank written ----
+    // bank's; saved again, the same state. With a bank whose U1 is the same patch renamed: the bank's name (R-19). No
+    // bank written ----
     {
         Core core;
         const char* source_variable = std::getenv("MULTITAP_USER_BANK");
         const std::string source = source_variable != nullptr ? source_variable : "";     // a copy: setenv below replaces it
-        const auto bank_named = [](const char* first, const char* seventh) {
+        // A bank of U1 and U7 named so; `effect` the EFFECT LEVEL of U1's patch (the patch's 372 bytes from the slot's 100th:
+        // eight bands of 44, then EFFECT LEVEL) - 0 for all but the other computer's.
+        const auto bank_named = [](const char* first, const char* seventh, float effect) {
             Bytes bank(45016, 0);
             const std::uint32_t header[4] = {0x42554455u /* "UDUB" */, 2, 90, 500};
             std::memcpy(bank.data(), header, sizeof(header));
@@ -807,13 +810,16 @@ int main(int count, char** arguments) {
                 for (std::size_t sign = 0; slot.second[sign] != '\0'; ++sign) bank[at + 4 + 2 * sign] = static_cast<std::uint8_t>(slot.second[sign]);
                 std::memcpy(bank.data() + at + 472, &bpm, sizeof(bpm));
             }
+            std::memcpy(bank.data() + 16 + 100 + 8 * 44, &effect, sizeof(effect));
             return bank;
         };
-        const Bytes project_bank = bank_named("Project U1", "Project U7"), other_bank = bank_named("Other U1", "Other U7");
+        const Bytes project_bank = bank_named("Project U1", "Project U7", 0.0f), other_bank = bank_named("Other U1", "Other U7", 5.0f);
+        const Bytes renamed_bank = bank_named("Renamed U1", "Renamed U7", 0.0f);
         const std::string project_path = folder + "/g18-project.bank", other_path = folder + "/g18-other.bank";
-        const std::string none_path = folder + "/g18-none.bank";
+        const std::string none_path = folder + "/g18-none.bank", renamed_path = folder + "/g18-renamed.bank";
         WriteFile(project_path, project_bank.data(), project_bank.size());
         WriteFile(other_path, other_bank.data(), other_bank.size());
+        WriteFile(renamed_path, renamed_bank.data(), renamed_bank.size());
         std::remove(none_path.c_str());
         // The Patch parameter's values as a host lists them (ParameterValueStrings): U1's and U7's.
         const auto names = [&](AudioUnit one) {
@@ -845,19 +851,22 @@ int main(int count, char** arguments) {
             CloseUnit(t, opened_here);
             return same;
         };
-        std::string with_other, with_none;
+        std::string with_other, with_none, with_renamed;
         const bool kept_other = opened_with(other_path, with_other);
         const bool kept_none = opened_with(none_path, with_none);
+        opened_with(renamed_path, with_renamed);
         if (!source.empty()) {
             setenv("MULTITAP_USER_BANK", source.c_str(), 1);
         } else {
             unsetenv("MULTITAP_USER_BANK");
         }
         Report(chosen && !project.empty() && kept_other && kept_none && with_other == "U1 Project U1 / U7 Other U7"
-                   && with_none == "U1 Project U1 / U7 (empty)" && ReadFile(other_path) == other_bank && ReadFile(none_path).empty(),
-               "G18 AU: a project with U1 chosen, named \"Project U1\" (ClassInfo %zu bytes), opened with a bank whose U1 is the same patch "
-               "named \"Other U1\": \"%s\"; with no bank: \"%s\"; saved again, the same state (%d, %d); no bank written",
-               project.size(), with_other.c_str(), with_none.c_str(), kept_other, kept_none);
+                   && with_none == "U1 Project U1 / U7 (empty)" && with_renamed == "U1 Renamed U1 / U7 Renamed U7"
+                   && ReadFile(other_path) == other_bank && ReadFile(renamed_path) == renamed_bank && ReadFile(none_path).empty(),
+               "G18 AU: a project with U1 chosen, named \"Project U1\" (ClassInfo %zu bytes), opened with a bank whose U1 is another patch "
+               "named \"Other U1\": \"%s\"; with no bank: \"%s\"; saved again, the same state (%d, %d); with the same patch renamed in "
+               "the bank: \"%s\" (R-19); no bank written",
+               project.size(), with_other.c_str(), with_none.c_str(), kept_other, kept_none, with_renamed.c_str());
     }
 
     // ---- its window, as Logic asks for it: the view's bundle and class (CocoaUI), the factory's view ----
