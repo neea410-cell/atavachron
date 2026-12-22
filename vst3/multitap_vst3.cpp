@@ -2258,6 +2258,7 @@ struct CompareState {
     MixHold hold;
     bool side_b = false;
     MorphMemory morph;
+    std::wstring other_name;                        // the other side's user patch's name when not the bank's (3.10): the window's
 };
 struct EditPoint {
     SoundSlot current;
@@ -2265,6 +2266,7 @@ struct EditPoint {
     int output = kLevelZeroStep;
     bool bypass = false;
     bool expression_morph = false;                  // Expression moves Morph (0.7)
+    std::wstring name;                              // the current user patch's name when not the bank's (3.10)
 };
 struct EditStep {
     bool background = false, navigation = false;
@@ -3716,10 +3718,25 @@ class Plugin {
 
     /// The user's bank holds a patch at this place.
     bool user_used(int place) const { return IsUser(place) && user_.slot[UserIndex(place)].used; }
-    /// A user patch's name: the bank's; for an empty slot the one the project brought with it, if any.
+    /// A user patch's name as the window has it: the one a project brought with its version of the patch, while that
+    /// version is the window's (3.10, LM-02) - else the bank's; for an empty slot the project's, if any.
     std::wstring UserName(int place) const {
         const int index = UserIndex(place);
-        return user_.slot[index].used ? user_.slot[index].name : kept_name_[index];
+        return !kept_name_[index].empty() || !user_.slot[index].used ? kept_name_[index] : user_.slot[index].name;
+    }
+    /// The name the window has for a user patch when it is not the bank's - empty: the bank's, also when the two read the
+    /// same (a step of Undo then brings back the bank's name of its time, not an old one).
+    std::wstring NameDraft(int place) const {
+        if (!IsUser(place)) return std::wstring();
+        const int index = UserIndex(place);
+        return user_.slot[index].used && kept_name_[index] == user_.slot[index].name ? std::wstring() : kept_name_[index];
+    }
+    /// The window's patch at `place` is not what is kept: its patch, its tempo - or, of a user patch in the bank, its name.
+    bool Differs(int place) const {
+        if (!SamePatch(bank_view_[place], Stored(place)) || !SameTempo(tempo_view_[place], StoredTempo(place))) return true;
+        if (!IsUser(place)) return false;
+        const int index = UserIndex(place);
+        return user_.slot[index].used && !kept_name_[index].empty() && kept_name_[index] != user_.slot[index].name;
     }
     /// The patch's name alone. An empty user slot has none.
     std::wstring Name(int place) const {
@@ -3784,12 +3801,14 @@ class Plugin {
         LeaveShow(from);
         bank_view_[to] = request.patch;
         tempo_view_[to] = request.tempo;
+        kept_name_[UserIndex(to)].clear();          // the bank holds its name now
         Post(to, false);
         TakeBank(bank);
         draft_base_[UserIndex(to)].reset();
         if (from != to) {
             bank_view_[from] = Stored(from);
             tempo_view_[from] = StoredTempo(from);
+            if (IsUser(from) && user_used(from)) kept_name_[UserIndex(from)].clear();
             Post(from, false);
         }
         return true;
@@ -3809,6 +3828,9 @@ class Plugin {
         auto& base = draft_base_[UserIndex(place)];
         if (base && SameSlot(*base, expected)) base->name = request.name;
         TakeBank(bank);
+        kept_name_[UserIndex(place)].clear();       // the patch shown has the new name (3.10)
+        edited_[place] = Differs(place);
+        if (!edited_[place]) base.reset();
         TitlesChanged();
         return true;
     }
@@ -3882,6 +3904,7 @@ class Plugin {
         LeaveShow(place);
         bank_view_[place] = Stored(place);
         tempo_view_[place] = StoredTempo(place);
+        if (IsUser(place)) kept_name_[UserIndex(place)].clear();
         return true;
     }
 
@@ -4211,6 +4234,7 @@ class Plugin {
         BeginStep(L"Revert preset", place);
         bank_view_[place] = Stored(place);
         tempo_view_[place] = StoredTempo(place);
+        if (IsUser(place) && user_used(place)) kept_name_[UserIndex(place)].clear();     // the bank's name too (3.10)
         if (place == shown_place()) SetupMacros(false);
         LeaveShow(place);
         Post(place, false);
@@ -4443,7 +4467,7 @@ class Plugin {
         return sound;
     }
     EditPoint CapturePoint() const {
-        return {CaptureSound(shown_place()), compare_, shown_level(), shown_bypass(), expression_morph_};
+        return {CaptureSound(shown_place()), compare_, shown_level(), shown_bypass(), expression_morph_, NameDraft(shown_place())};
     }
     // History lives on the UI thread only. Start at the first actual write, not the mouse down:
     // selecting a tap, moving over the editor and incoming DAW automation are not edits.
@@ -4453,6 +4477,7 @@ class Plugin {
         step_.before = CapturePoint();
         if (place >= 0 && place != shown_place()) {
             step_.before.current = CaptureSound(place);
+            step_.before.name = NameDraft(place);
             step_.background = true;
         }
         step_.title = title;
@@ -4464,13 +4489,16 @@ class Plugin {
         auto& a = step_.before;
         auto& b = step_.after;
         b = CapturePoint();
-        if (step_.background) b.current = CaptureSound(a.current.place);
+        if (step_.background) {
+            b.current = CaptureSound(a.current.place);
+            b.name = NameDraft(a.current.place);
+        }
         // A host program change in the middle of a drag is not an editor preset selection.
         if (a.current.place != b.current.place && !step_.navigation) return;
         if (a.output == b.output && a.bypass == b.bypass && a.expression_morph == b.expression_morph && a.compare.side_b == b.compare.side_b
             && a.compare.hold.Same(b.compare.hold) && SameSound(a.compare.other, b.compare.other)
             && SameMorph(a.compare.morph, b.compare.morph)
-            && SameSound(a.current, b.current)) return;
+            && SameSound(a.current, b.current) && a.name == b.name && a.compare.other_name == b.compare.other_name) return;
         history_.resize(cursor_);
         if (history_.size() == 100) history_.erase(history_.begin());
         history_.push_back(step_);
@@ -4522,6 +4550,9 @@ class Plugin {
             bank_view_[target.place] = patch;
             tempo_view_[target.place] = tempo;
         }
+        // A user patch's name comes back with its patch: a project's, or the bank's (3.10).
+        const bool write_name = IsUser(target.place) && kept_name_[UserIndex(target.place)] != to.name;
+        if (write_name) kept_name_[UserIndex(target.place)] = to.name;
         morph_jump_ = morph_jump_ || (!history && compare_.morph.position != morph_kept);   // a command's place: to the processor
         expression_morph_ = to.expression_morph;
         if (target.sync != prior.sync || comparing) sync_base_ = target.sync;
@@ -4545,10 +4576,10 @@ class Plugin {
             BypassInWindow(to.bypass);
         }
         // Publish the snapshot before notifying the host of a program change, never a fresh load.
-        Post(write_patch ? target.place : -1, titles || comparing, false, blend, !history);
+        Post(write_patch || write_name ? target.place : -1, titles || comparing, false, blend, !history);
         if (!background && write_patch && target.place != shown_place()) SwitchProgram(target.place);
         Dirty();
-        if (titles) TitlesChanged();
+        if (titles || write_name) TitlesChanged();
         replaying_ = false;
     }
     bool Traverse(bool redo) {
@@ -4565,14 +4596,19 @@ class Plugin {
         step_.navigation = true;
         const auto from = CapturePoint();
         auto to = from;
-        if (HaveOther()) to.current = compare_.other;
+        if (HaveOther()) {
+            to.current = compare_.other;
+            to.name = compare_.other_name;
+        }
         to.compare.other = from.current;
+        to.compare.other_name = from.name;
         to.compare.side_b = b;
         RestorePoint(to, from);
     }
     void CopySide() {
         BeginStep(SideB() ? L"Copy B to A" : L"Copy A to B");
         compare_.other = CaptureSound(shown_place());
+        compare_.other_name = NameDraft(shown_place());
         Dirty();
     }
     void SwapSides() {
@@ -5298,7 +5334,7 @@ class Plugin {
             solo_mask_.fetch_and(enabled, std::memory_order_relaxed);
         }
         if (place >= 0) {
-            edited_[place] = !SamePatch(bank_view_[place], Stored(place)) || !SameTempo(tempo_view_[place], StoredTempo(place));
+            edited_[place] = Differs(place);
             if (IsUser(place)) {
                 auto& base = draft_base_[UserIndex(place)];
                 if (!edited_[place]) base.reset();
@@ -5388,11 +5424,13 @@ class Plugin {
             kept_name_[index].clear();
             draft_base_[index].reset();
         }
+        // The user patches the project brought keep their names - the project's -, also where this computer's bank holds
+        // something else in their slots (3.10, LM-02).
         for (std::size_t index = 0; index < kept.named_places.size(); ++index) {
             kept_name_[UserIndex(kept.named_places[index])] = kept.names[index];
         }
         for (int place = 0; place < kPlaces; ++place) {
-            edited_[place] = !SamePatch(bank_view_[place], Stored(place)) || !SameTempo(tempo_view_[place], StoredTempo(place));
+            edited_[place] = Differs(place);
         }
         TitlesChanged();
     }
@@ -5444,12 +5482,13 @@ class Plugin {
         user_ = bank;
         for (int index = 0; index < kUserPlaces; ++index) {
             const int place = kFactoryPlaces + index;
+            if (was_kept[index] && user_.slot[index].used) kept_name_[index].clear();   // it follows the bank, its name too
             if (was_kept[index] && (!SamePatch(bank_view_[place], Stored(place)) || !SameTempo(tempo_view_[place], StoredTempo(place)))) {
                 bank_view_[place] = Stored(place);
                 tempo_view_[place] = StoredTempo(place);
                 Post(place, false, false);
             } else {
-                edited_[place] = !SamePatch(bank_view_[place], Stored(place)) || !SameTempo(tempo_view_[place], StoredTempo(place));
+                edited_[place] = Differs(place);
             }
             if (!edited_[place]) draft_base_[index].reset();
         }
@@ -6399,7 +6438,7 @@ class Plugin {
     bool bank_known_ = false;
     BankResult bank_result_ = BankResult::Ok;
     std::optional<UserSlot> draft_base_[kUserPlaces];
-    std::wstring kept_name_[kUserPlaces];           // names a project brought for user patches
+    std::wstring kept_name_[kUserPlaces];           // a user patch's name when not the bank's: a project's (3.10); empty: the bank's
     Tempo tempo_view_[kPlaces];                     // every place's tempo and notes, as the window has them
 
     // What the threads tell each other.
@@ -10431,6 +10470,8 @@ class TapView final : public EditorSurface {
         }
         if (!plugin_.SaveInWindow(place, place, plugin_.UserName(place))) {
             CannotWrite(place);
+        } else {
+            BankWritten();
         }
         OpenList(false);
         Look();
@@ -10494,9 +10535,12 @@ class TapView final : public EditorSurface {
                 : plugin_.SaveInWindow(naming_from_, naming_to_, name, &naming_base_, &pick_sound_);
             if (!written) {
                 CannotWrite(naming_to_);
-            } else if (!naming_rename_) {
-                Choose(naming_to_);
-                CommitAction();
+            } else {
+                BankWritten();
+                if (!naming_rename_) {
+                    Choose(naming_to_);
+                    CommitAction();
+                }
             }
         }
         GiveKeyboard();
@@ -10535,7 +10579,17 @@ class TapView final : public EditorSurface {
             default: notice_ = L"Bank not saved. Check access and retry."; break;
         }
         notice_ticks_ = 125;
+        notice_from_bank_ = true;
         Redraw();
+    }
+
+    /// The bank written: a notice that it could not be is stale now and goes (LM-01) - another kind stays its time.
+    void BankWritten() {
+        if (notice_from_bank_ && notice_ticks_ > 0) {
+            notice_ticks_ = 0;
+            Redraw();
+        }
+        notice_from_bank_ = false;
     }
 
     /// How far a key moves the mark: rows, or 0 for a key the list does not use.
@@ -10720,6 +10774,7 @@ class TapView final : public EditorSurface {
             notice_ = h.spot == Spot::Tempo ? L"Turn off Host sync to edit BPM." : h.spot == Spot::Whole ?
                 L"Send mode keeps Direct at zero." : L"Assign a control before editing its limits.";
             notice_ticks_ = 60;
+            notice_from_bank_ = false;
             Redraw();
             return;
         }
@@ -11124,6 +11179,7 @@ class TapView final : public EditorSurface {
         if (!host_.SwitchView(mode)) {
             notice_ = L"The host did not accept this window size.";
             notice_ticks_ = 75;
+            notice_from_bank_ = false;
             Redraw();
         }
     }
@@ -12531,8 +12587,9 @@ class TapView final : public EditorSurface {
             case Action::Clear:
                 if (!plugin_.ClearInWindow(item.value, menu_.slot_at_open ? &*menu_.slot_at_open : nullptr)) {
                     CannotWrite(item.value);
-                } else if (list_open_) {
-                    Results(false);
+                } else {
+                    BankWritten();
+                    if (list_open_) Results(false);
                 }
                 break;
             case Action::SwitchOn:
@@ -16457,7 +16514,8 @@ class TapView final : public EditorSurface {
     TypedLayout name_layout_, query_layout_, number_layout_;
     bool keys_by_host_ = false, keys_by_window_ = false;   // which way the keys come (IPlugView::onKeyDown, or Windows)
     std::wstring notice_;                           // a word for the user, along the graph's top ...
-    int notice_ticks_ = 0;                          // ... for so many ticks yet
+    int notice_ticks_ = 0;                          // ... for so many ticks yet ...
+    bool notice_from_bank_ = false;                 // ... and whether it says the bank could not be written
 
     // The patch: the grid, the graph, the controls.
     int under_node_ = -1;                           // the band whose circle the mouse is over
