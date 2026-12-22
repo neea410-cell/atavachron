@@ -1037,6 +1037,15 @@ class Unit {
         mac::CFTypeRef kept = a.CFDataCreate(nullptr, values.data(), static_cast<mac::CFIndex>(values.size()));
         a.CFDictionarySetValue(info, values_key.get(), kept);
         m.CFRelease(kept);
+        // The window's view - its layout, sizes, palette, tips, Snap to grid's step (0.8) -: what a VST3 host keeps of the
+        // controller (getState) beside the plug-in's state. 0.6 and 0.7 kept none here, and step over the key.
+        Bytes view;
+        if (controller_->lpVtbl->getState(controller_, view.AsStream()) == Steinberg_kResultOk && !view.bytes.empty()) {
+            const mac::String view_key("atavachron-view");
+            mac::CFTypeRef view_data = a.CFDataCreate(nullptr, view.bytes.data(), static_cast<mac::CFIndex>(view.bytes.size()));
+            a.CFDictionarySetValue(info, view_key.get(), view_data);
+            m.CFRelease(view_data);
+        }
         return info;
     }
     /// What the plug-in's own state does not hold: what a VST3 host keeps for it.
@@ -1081,6 +1090,16 @@ class Unit {
                     Set(*shown, value, true);
                 }
             }
+        }
+        // The window's view, when the project keeps it (0.8 on): given back as a VST3 host gives the controller its state.
+        // A project of 0.6 or 0.7 has none - the view stays as it is.
+        const mac::String view_key("atavachron-view");
+        const void* view = a.CFDictionaryGetValue(info, view_key.get());
+        if (view != nullptr && a.CFGetTypeID(view) == a.CFDataGetTypeID()) {
+            Bytes given;
+            const std::uint8_t* view_at = a.CFDataGetBytePtr(view);
+            given.bytes.assign(view_at, view_at + a.CFDataGetLength(view));
+            controller_->lpVtbl->setState(controller_, given.AsStream());
         }
         const mac::String name_key("name");
         const void* name = a.CFDictionaryGetValue(info, name_key.get());
