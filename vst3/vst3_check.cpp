@@ -32,6 +32,7 @@
 #include "../host/pedal_on_board.h"
 #include "../host/png.h"
 #include "../host/wav.h"
+#include "factory_tempo.h"
 #include "graph_spread.h"
 
 #if defined(__clang__)
@@ -8697,11 +8698,118 @@ void CheckValueNotes(Module& module, HostContext& host, const Paths& paths) {
     }
 }
 
-// ---- checks: Expression as a factor on the host's tempo (0.8, 3.6, the prototype of G16) -----------------------------------
-// 732 from a project, one line alone (band 5, its TIME 1/8 at the patch's 130), Host sync on, the host at 120: Expression at
-// the heel, the middle and the toe - the factory sheet's "Tempo" - plays the note at the host's tempo x1/2, x1 and x2: a
-// click comes back 500, 250 and 125 ms later, to the sample. Without Host sync Expression moves Delay Time as before - not
-// the 125 ms of x2. The host's text of Expression says the factor.
+// ---- checks: what TEMPO and Expression say under the factor (0.8, TP-02 of the G16 test, 22.12.2026) ----------------------
+// The author, live: with Host sync and Expression off its middle, the host's tempo set to 90 - TEMPO said 104, not 90. TEMPO
+// is the tempo the preset follows - the host's with Host sync, else its own -, and the factor belongs to the pedal: its
+// strip says "x1.52" where Expression is the preset's Tempo, where another preset's strip says "80%". Modern, 732 and
+// 511 (Tape Speed), the host at 90, Expression 0.5 and 0.8: TEMPO the same picture at both; the strip's value apart.
+
+void CheckTempoShown(Module& module, HostContext& host, const Paths& paths) {
+    constexpr int kWidth = 1120, kHeight = 700;
+    const RECT tempo_cell = {584, 596, 706, 684};
+    const RECT strip_value = {846, 98, 888, 123};
+    const auto crop = [](const Picture& picture, const RECT& box) {
+        Picture part;
+        part.width = box.right - box.left;
+        part.height = box.bottom - box.top;
+        if (picture.rgb.empty() || box.right > picture.width || box.bottom > picture.height) {
+            return part;
+        }
+        part.rgb.resize(static_cast<std::size_t>(part.width) * part.height * 3);
+        for (int y = 0; y < part.height; ++y) {
+            std::memcpy(part.rgb.data() + static_cast<std::size_t>(y) * part.width * 3,
+                        picture.rgb.data() + (static_cast<std::size_t>(box.top + y) * picture.width + box.left) * 3,
+                        static_cast<std::size_t>(part.width) * 3);
+        }
+        return part;
+    };
+    struct Seen {
+        Picture tempo, strip;
+        bool ok = false;
+    };
+    const auto look = [&](int number, bool sync, double expression, const char* name) {
+        Seen seen;
+        Handler handler;
+        Instance plugin;
+        Stream view_state;
+        view_state.bytes = ViewStateBytes(3);
+        if (!plugin.Make(module, host, &handler) || !plugin.Start(48000.0)
+            || plugin.controller->lpVtbl->setState(plugin.controller, view_state.AsStream()) != Steinberg_kResultOk
+            || !plugin.RecallState(StateBytes(number, false, 0, std::vector<ControlBytes>(8), {}, 6, 404, {}, sync))) {
+            plugin.Free();
+            return seen;
+        }
+        auto* controller = plugin.controller;
+        auto* view = controller->lpVtbl->createView(controller, "editor");
+        Frame frame;
+        frame.window = MakeHostWindow(kWidth, kHeight);
+        if (view != nullptr && frame.window != nullptr) {
+            void* scale_face = nullptr;
+            if (view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &scale_face) == Steinberg_kResultOk) {
+                auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(scale_face);
+                dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
+                dpi->lpVtbl->release(dpi);
+            }
+            view->lpVtbl->setFrame(view, frame.AsFrame());
+            view->lpVtbl->attached(view, frame.window, "HWND");
+            HWND child = GetWindow(frame.window, GW_CHILD);
+            RECT client = {};
+            if (child != nullptr && GetClientRect(child, &client) && client.right == kWidth && client.bottom == kHeight) {
+                Steinberg_Vst_ProcessContext context = {};
+                context.state = Steinberg_Vst_ProcessContext_StatesAndFlags_kTempoValid;
+                context.sampleRate = 48000.0;
+                context.tempo = 90.0;
+                float silence[512] = {}, left[512], right[512];
+                for (int block = 0; block < 8; ++block) {
+                    Changes changes;
+                    if (block == 0) changes.Add(kExpressionParameter, expression);
+                    plugin.Play(silence, silence, left, right, 512, &changes, nullptr, &context);
+                }
+                controller->lpVtbl->setParamNormalized(controller, kExpressionParameter, expression);
+                ClickAt(child, 938, 31);            // Macros: the panel with Expression's strip
+                for (int tick = 0; tick < 3; ++tick) {
+                    SendMessageW(child, WM_TIMER, 1, 0);
+                }
+                Pump(50);
+                const Picture picture = PictureOf(child, false);
+                png::WriteRgb(paths.folder + "\\tempo_shown_" + name + ".png", picture.rgb.data(), picture.width, picture.height);
+                seen.tempo = crop(picture, tempo_cell);
+                seen.strip = crop(picture, strip_value);
+                seen.ok = !seen.tempo.rgb.empty() && !seen.strip.rgb.empty();
+            } else {
+                Note("the screen is not at a scale of 1: TEMPO is not checked here");
+            }
+        }
+        if (view) {
+            view->lpVtbl->removed(view);
+            view->lpVtbl->setFrame(view, nullptr);
+            view->lpVtbl->release(view);
+        }
+        DestroyWindow(frame.window);
+        plugin.Stop();
+        plugin.Free();
+        return seen;
+    };
+    const Seen middle = look(732, true, 0.5, "732_sync_middle"), toe = look(732, true, 0.8, "732_sync_toe");
+    const Seen free_middle = look(732, false, 0.5, "732_free_middle"), free_toe = look(732, false, 0.8, "732_free_toe");
+    const Seen tape = look(511, true, 0.8, "511_sync_toe");
+    const bool ok = middle.ok && toe.ok && free_middle.ok && free_toe.ok && tape.ok;
+    const double tempo_synced = ShareApart(middle.tempo, toe.tempo), tempo_free = ShareApart(free_middle.tempo, free_toe.tempo);
+    const double strip_apart = ShareApart(toe.strip, tape.strip);
+    Report(ok && tempo_synced == 0.0 && tempo_free == 0.0 && strip_apart > 0.02,
+           "TP-02 Modern, 732, the host at 90: TEMPO the same with Expression at 0.5 and 0.8 - with Host sync (%.3f apart), without "
+           "(%.3f apart) -, the factor on Expression's strip: 732's value at 0.8 apart from 511's \"80%%\" (%.3f)",
+           tempo_synced, tempo_free, strip_apart);
+}
+
+// ---- checks: Expression as the preset's Tempo (0.8, 3.6; G16 and TP-01, the author's decision of 22.12.2026) -------------------
+// The factory's "Tempo" (631, 711 .. 732) moves the pace of the loops as in 0.7, by 2^(0.75 e), e = 2 x Expression - 1: the
+// loop at the heel 2^0.75 = 1.68 times as long, at the toe as much shorter. A loop on a note plays at the tempo times the
+// factor - the host's tempo with Host sync, else the preset's own -, a loop in milliseconds is moved as before. 732 from a
+// project, one line alone (band 5, its TIME 1/8 at the patch's 130), a click: with Host sync and the host at 120 it comes
+// back 420.45, 250 and 148.65 ms later at the heel, the middle and the toe; without Host sync 388.13, 230.77 and 137.22 ms -
+// the preset's 130 times the factor (0.8 before: 230.77 at all three, TP-01). The host's text of Expression says the factor.
+// And every factory preset with a recipe of Expression sounds apart at the heel and the toe, the others the same, as in 0.7.
 void CheckTempoFactor(Module& module, HostContext& host) {
     const double rate = 48000.0;
     ud::Patch alone = ud::kPedalPatches.patch[PlaceOfName("011")];
@@ -8752,35 +8860,134 @@ void CheckTempoFactor(Module& module, HostContext& host) {
         plugin.Free();
         return delay;
     };
-    // For the author: the factory's own 732 without Host sync, the pedal at the heel and at the toe - does it move the sound?
-    const auto factory_sweep = [&](double expression) {
-        Instance plugin;
-        Stereo out;
-        if (plugin.Make(module, host, nullptr) && plugin.Recall(PlaceOfName("732")) && plugin.Start(rate)) {
-            const Stereo music = TestSound(rate, 3.0);
-            out.Resize(music.size());
-            for (std::size_t at = 0; at < music.size(); at += 512) {
-                const int count = static_cast<int>(std::min<std::size_t>(512, music.size() - at));
-                Changes changes;
-                if (at == 0) changes.Add(kExpressionParameter, expression);
-                plugin.Play(music.left.data() + at, music.right.data() + at, out.left.data() + at, out.right.data() + at, count, &changes);
+    // An eighth at `bpm` times the factor at `expression`, to within a sample either way.
+    const auto eighth_at = [](double bpm, double expression, double measured) {
+        const double factor = std::exp2(0.75 * (2.0 * expression - 1.0));
+        return std::fabs(measured - 30000.0 / (bpm * factor)) <= 1.0 / 48.0 + 1e-9;
+    };
+    std::string toe_text, unsynced_text;
+    const double heel = echo_after(true, 0.0, nullptr), middle = echo_after(true, 0.5, nullptr), toe = echo_after(true, 1.0, &toe_text);
+    const double free_heel = echo_after(false, 0.0, nullptr), free_middle = echo_after(false, 0.5, nullptr);
+    const double free_toe = echo_after(false, 1.0, &unsynced_text);
+    Report(eighth_at(120.0, 0.0, heel) && middle == 250.0 && eighth_at(120.0, 1.0, toe) && toe_text == "Tempo ?1.68",
+           "3.6 (G16) 732's Expression \"Tempo\" with Host sync, the host at 120: band 5's 1/8 comes back %.2f, %.2f, %.2f ms after a click "
+           "at the heel, the middle and the toe (420.45, 250, 148.65: the host's tempo x 2^(0.75 e)); the host reads \"%s\"",
+           heel, middle, toe, toe_text.c_str());
+    Report(eighth_at(130.0, 0.0, free_heel) && eighth_at(130.0, 0.5, free_middle) && eighth_at(130.0, 1.0, free_toe)
+               && unsynced_text == "Tempo ?1.68",
+           "TP-01 the same without Host sync, the preset at 130: %.2f, %.2f, %.2f ms (388.13, 230.77, 137.22: the preset's tempo x the "
+           "factor, as 0.7 moved its loops); the host reads \"%s\"",
+           free_heel, free_middle, free_toe, unsynced_text.c_str());
+
+    // Every factory preset as the factory has it, without Host sync: the pedal at the heel and at the toe.
+    const Stereo music = TestSound(rate, 1.5);
+    int recipes = 0, moving_recipes = 0, still_others = 0;
+    std::string not_moving, moving_without;
+    for (int place = 0; place < kFactoryPlaces; ++place) {
+        const auto sweep = [&](double expression, bool* recipe) {
+            Instance plugin;
+            Stereo out;
+            if (plugin.Make(module, host, nullptr) && plugin.Recall(place) && plugin.Start(rate)) {
+                out.Resize(music.size());
+                for (std::size_t at = 0; at < music.size(); at += 512) {
+                    const int count = static_cast<int>(std::min<std::size_t>(512, music.size() - at));
+                    Changes changes;
+                    if (at == 0) changes.Add(kExpressionParameter, expression);
+                    plugin.Play(music.left.data() + at, music.right.data() + at, out.left.data() + at, out.right.data() + at, count,
+                                &changes);
+                }
+                if (recipe != nullptr) {
+                    Steinberg_Vst_String128 text = {};
+                    plugin.controller->lpVtbl->getParamStringByValue(plugin.controller, kExpressionParameter, 0.5, text);
+                    const std::string said = Narrow(text);
+                    *recipe = !said.empty() && (said[0] < '0' || said[0] > '9');
+                }
+                plugin.Stop();
             }
+            plugin.Free();
+            return out;
+        };
+        bool recipe = false;
+        const Stereo at_heel = sweep(0.0, &recipe), at_toe = sweep(1.0, nullptr);
+        const bool moved = Compare(at_heel, at_toe).samples > 0;
+        recipes += recipe ? 1 : 0;
+        moving_recipes += recipe && moved ? 1 : 0;
+        still_others += !recipe && !moved ? 1 : 0;
+        if (recipe && !moved) not_moving += " " + LabelOf(place);
+        if (!recipe && moved) moving_without += " " + LabelOf(place);
+    }
+    Report(recipes == 25 && moving_recipes == 25 && still_others == kFactoryPlaces - 25,
+           "TP-01 the factory's presets without Host sync, Expression at the heel and the toe: %d with a recipe, %d of them sound apart "
+           "(not:%s); %d without, %d of them the same (apart:%s)",
+           recipes, moving_recipes, not_moving.empty() ? " none" : not_moving.c_str(), kFactoryPlaces - recipes, still_others,
+           moving_without.empty() ? " none" : moving_without.c_str());
+
+    // Delay Time - the macro C2, and the recipes Delay Time and Tape Speed - moves a loop on a note as one in milliseconds
+    // (the author's decision of 22.12.2026; 0.6 and 0.7 left notes where they were). C2 as the macro at 0.8 on the line
+    // alone above, its 1/8 at the patch's 130 without Host sync: 230.77 ms x 2^0.6 = 349.78 ms. And the 16 rhythmic factory
+    // presets on their notes: C2 at 0 and at 1 sound apart.
+    const auto c2_at = [](float position) {
+        std::vector<ControlBytes> controls(8);
+        controls[1].position = position;
+        controls[1].target = static_cast<ud::ControlTarget>(32 + 1);
+        controls[1].band = 1;
+        return controls;
+    };
+    double c2_note = -1.0;
+    {
+        Instance plugin;
+        if (plugin.Make(module, host, nullptr)
+            && plugin.RecallState(StateBytes(732, false, 0, c2_at(0.8f), {{732, alone}}, 6, 404, {}, false, {TempoBytes(130.0f, 4, kEighth)}))
+            && plugin.Start(rate)) {
+            const std::size_t frames = static_cast<std::size_t>(1.5 * rate);
+            Stereo click, out;
+            click.Resize(frames);
+            out.Resize(frames);
+            click.left[24000] = click.right[24000] = 0.5f;
+            for (std::size_t at = 0; at < frames; at += 512) {
+                const int count = static_cast<int>(std::min<std::size_t>(512, frames - at));
+                plugin.Play(click.left.data() + at, click.right.data() + at, out.left.data() + at, out.right.data() + at, count);
+            }
+            std::size_t loudest = 24001;
+            for (std::size_t n = 24001; n < frames; ++n) {
+                loudest = std::fabs(out.left[n]) > std::fabs(out.left[loudest]) ? n : loudest;
+            }
+            c2_note = (static_cast<double>(loudest) - 24000.0) / 48.0;
             plugin.Stop();
         }
         plugin.Free();
-        return out;
-    };
-    Note("732 as the factory has it, without Host sync: the pedal at the heel and at the toe - %zu samples apart",
-         Compare(factory_sweep(0.0), factory_sweep(1.0)).samples);
-    std::string toe_text, unsynced_text;
-    const double heel = echo_after(true, 0.0, nullptr), middle = echo_after(true, 0.5, nullptr), toe = echo_after(true, 1.0, &toe_text);
-    const double unsynced = echo_after(false, 1.0, &unsynced_text);
-    Report(heel == 500.0 && middle == 250.0 && toe == 125.0 && unsynced != 125.0 && unsynced > 0.0 && toe_text == "Tempo ?2.00"
-               && unsynced_text.rfind("Tempo", 0) == 0 && unsynced_text != "Tempo ?2.00",
-           "3.6 (G16, the prototype) 732's Expression \"Tempo\" with Host sync, the host at 120: band 5's 1/8 comes back %.2f, %.2f, %.2f ms "
-           "after a click at the heel, the middle and the toe (500, 250, 125: x1/2, x1, x2); the host reads \"%s\". Without Host sync the toe "
-           "moves Delay Time as before: %.2f ms, \"%s\"",
-           heel, middle, toe, toe_text.c_str(), unsynced, unsynced_text.c_str());
+    }
+    const double c2_expected = 30000.0 / 130.0 * std::exp2(0.6);
+    int rhythmic = 0, moved_by_c2 = 0;
+    std::string c2_still;
+    for (int place = 0; place < kFactoryPlaces; ++place) {
+        if (factory_tempo::RecordOf(NumberOf(place)) == nullptr) {
+            continue;
+        }
+        ++rhythmic;
+        const auto at = [&](float position) {
+            Instance plugin;
+            Stereo out;
+            if (plugin.Make(module, host, nullptr) && plugin.RecallState(StateBytes(NumberOf(place), false, 0, c2_at(position)))
+                && plugin.Start(rate)) {
+                out.Resize(music.size());
+                for (std::size_t from = 0; from < music.size(); from += 512) {
+                    const int count = static_cast<int>(std::min<std::size_t>(512, music.size() - from));
+                    plugin.Play(music.left.data() + from, music.right.data() + from, out.left.data() + from, out.right.data() + from, count);
+                }
+                plugin.Stop();
+            }
+            plugin.Free();
+            return out;
+        };
+        const bool moved = Compare(at(0.0f), at(1.0f)).samples > 0;
+        moved_by_c2 += moved ? 1 : 0;
+        if (!moved) c2_still += " " + LabelOf(place);
+    }
+    Report(std::fabs(c2_note - c2_expected) <= 1.0 / 48.0 + 1e-9 && rhythmic == 16 && moved_by_c2 == 16,
+           "TP-01 Delay Time on notes: C2 at 0.8 on a line on 1/8 at 130 - the echo %.2f ms after the click (%.2f: the note's 230.77 x 2^0.6); "
+           "the %d rhythmic factory presets, C2 at 0 and 1: %d sound apart (not:%s)",
+           c2_note, c2_expected, rhythmic, moved_by_c2, c2_still.empty() ? " none" : c2_still.c_str());
 }
 
 // ---- checks: the patch's LEVEL ---------------------------------------------------------------------------------------------
@@ -11160,7 +11367,7 @@ int main(int count, char** arguments) {
     }
 #endif
     if (count < 3) {
-        std::printf("vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe> | --check-recall | --check-morph | --check-shared-window | --check-sync-menu | --check-value-notes | --check-midi | --check-midi-steps | --check-tempo-factor]\n"
+        std::printf("vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe> | --check-recall | --check-morph | --check-shared-window | --check-sync-menu | --check-value-notes | --check-tempo-shown | --check-midi | --check-midi-steps | --check-tempo-factor]\n"
                     "vst3_check unseen <file for what it prints> <program> [its arguments ...]\n");
         return 2;
     }
@@ -11265,6 +11472,10 @@ int main(int count, char** arguments) {
             CheckValueNotes(module, host, paths);
             return module.Unload() && !checks_failed ? 0 : 1;
         }
+        if (count == 4 && std::string(arguments[3]) == "--check-tempo-shown") {
+            CheckTempoShown(module, host, paths);
+            return module.Unload() && !checks_failed ? 0 : 1;
+        }
         if (count == 4 && std::string(arguments[3]) == "--check-recall") {
             CheckCompare(module, host, paths, true);
             return module.Unload() && !checks_failed ? 0 : 1;
@@ -11306,6 +11517,7 @@ int main(int count, char** arguments) {
         CheckTempo(module, host, paths);
         CheckSyncMenu(module, host, paths);
         CheckValueNotes(module, host, paths);
+        CheckTempoShown(module, host, paths);
         CheckPatchLevel(module, host, paths);
         CheckSpeed(module, host);
         CheckBankMove(module, host, paths);
