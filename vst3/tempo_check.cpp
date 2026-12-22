@@ -22,6 +22,8 @@
 //      moves nothing: the state then is the one given, and back again the first. The candidate's save reopens in
 //      0.6.0 unchanged. And (R-27, the author's decision 19) a project of 0.7 or 0.6.0 with a loop on a note and Delay Time as a macro:
 //      at the middle the bits of the build that saved it, at 0.8 the loop longer by 2^0.6.
+// M11 (Atavachron-MIDI-Input-Spec-RU.md 3.1): a project of 0.7 with a lane on Patch - factory and user presets - plays
+//      the bits of 0.7; the same changes as program changes (CC0 the bank: 0 the factory's, 1 the user's) play them too.
 //
 // The checks' machinery (instances, test sound, comparison) is vst3_check's own.
 #define main vst3_check_main
@@ -688,6 +690,64 @@ int main(int count, char** arguments) {
         }
         Report(FileBytes(bank) == bank_bytes && FileBytes(bank_halved) == halved_bytes && !std::filesystem::exists(empty, made),
                "G08 opening and saving the projects writes no bank: byte for byte as it was, the missing one still missing");
+    }
+
+    // ---- M11: a lane on Patch from a project of 0.7, and the same as program changes ---------------------------------------
+    {
+        // The project: a new one saved by 0.7. The lane: 011, 533, U3 (mixed, at its own 140), 431, U1 (0.6.0's 511), 922 -
+        // a change every 80 blocks of 512, Host sync off, the host giving no tempo.
+        std::vector<unsigned char> project;
+        {
+            Instance plugin;
+            if (MakeWith(v070, host, plugin, bank)) project = plugin.State();
+            if (plugin.component != nullptr) plugin.Free();
+        }
+        const std::vector<std::pair<int, int>> lane = {{0, PlaceOfName("011")}, {60, PlaceOfName("533")}, {140, kFactoryPlaces + 2},
+                                                       {220, PlaceOfName("431")}, {300, kFactoryPlaces}, {380, PlaceOfName("922")}};
+        const auto program_of_place = [](int place, int* bank_of) {
+            *bank_of = place >= kFactoryPlaces ? 1 : 0;
+            if (place >= kFactoryPlaces) return place - kFactoryPlaces;
+            for (int program = 0; program < kFactoryPlaces; ++program) {
+                if (ud::PlaceOfProgram(ud::kPedalPatches, program) == place) return program;
+            }
+            return -1;
+        };
+        const auto play_lane = [&](Build& build, bool by_program) {
+            Instance plugin;
+            Stereo out;
+            constexpr int kBlock = 512;
+            if (MakeWith(build, host, plugin, bank) && plugin.RecallState(project) && plugin.Start(48000.0, kBlock)) {
+                const Stereo in = TestSound(48000.0, 5.0);
+                out.Resize(in.size());
+                for (std::size_t at = 0, block = 0; at < in.size(); at += kBlock, ++block) {
+                    const int count = static_cast<int>(std::min<std::size_t>(kBlock, in.size() - at));
+                    Changes changes;
+                    for (const auto& point : lane) {
+                        if (static_cast<std::size_t>(point.first) != block) continue;
+                        if (!by_program) {
+                            changes.Set(point.second);
+                            continue;
+                        }
+                        int bank_of = 0;
+                        const int program = program_of_place(point.second, &bank_of);
+                        changes.Add(kBankByCc0, bank_of / 127.0);
+                        changes.Add(kProgramParameter, static_cast<double>(program) / static_cast<double>(kFactoryPlaces - 1));
+                    }
+                    plugin.Play(in.left.data() + at, in.right.data() + at, out.left.data() + at, out.right.data() + at, count, &changes);
+                }
+                plugin.Stop();
+            }
+            if (plugin.component != nullptr) plugin.Free();
+            return out;
+        };
+        const Stereo then = play_lane(v070, false);
+        const Stereo now = play_lane(candidate, false);
+        const Stereo by_program = play_lane(candidate, true);
+        const Difference lane_apart = Compare(now, then), program_apart = Compare(by_program, then);
+        Report(!project.empty() && SameBits(now, then) && SameBits(by_program, then),
+               "M11 a project of 0.7 with a lane on Patch (011, 533, U3, 431, U1, 922, Host sync off): the bits of 0.7 (%zu apart); "
+               "the same changes as program changes - CC0 0 or 1, then the program - the bits of 0.7's lane (%zu apart)",
+               lane_apart.samples, program_apart.samples);
     }
 
     for (Build* build : builds) {
