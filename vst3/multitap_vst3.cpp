@@ -794,6 +794,26 @@ void CountOf(int place, wchar_t* to, std::size_t room) {
     }
 }
 
+/// Revert's item (3.9): a factory preset goes back to the factory - its values, tempo and notes: "Revert to factory"
+/// ("Revert 71 to factory" in a row of the list, which names its preset); a user preset to what the bank keeps, as
+/// before.
+std::wstring RevertWords(int place, bool row) {
+    wchar_t count[16], line[64];
+    CountOf(place, count, 16);
+    if (IsUser(place)) {
+        WideFormat(line, 64, L"%ls back to the saved", count);
+    } else if (row) {
+        WideFormat(line, 64, L"Revert %ls to factory", count);
+    } else {
+        WideFormat(line, 64, L"Revert to factory");
+    }
+    return line;
+}
+/// Revert's tip, in the menus and on the list's button.
+const wchar_t* RevertTip(int place) {
+    return IsUser(place) ? L"Discard edits and restore the stored preset." : L"Discard edits and restore the factory preset.";
+}
+
 /// How large the window is drawn against its size for the screen: 75 % .. 200 %, in steps of 5 % - a number beyond
 /// that is brought to its end of the range, one that is not a number is 100 %.
 constexpr float kZoomLeast = 0.75f, kZoomMost = 2.0f, kZoomSteps = 20.0f;
@@ -1667,18 +1687,65 @@ bool FactoryLoopAsKept(int place, const ud::Patch& raw, const Tempo& tempo, doub
 /// pattern stays in time, its repeats twice as often, rather than being cut at the end of the memory (3.5, the author's
 /// decision 5.4). Every note: the factory's, a user's, a project's (the author's decision 5.11 of 21.12.2026 - 0.6 and
 /// 0.7 cut them; G08 hears them halved).
-int HalvingsOf(const ud::Patch& patch, const Tempo& tempo, double bpm, int band) {
-    if (tempo.time[band] == 0 || ud::GroupHead(patch, band) != band) {
-        return 0;
-    }
-    const double longest = LongestTimeMs(patch, band);
-    double ms = NoteMs(tempo.time[band], bpm);
+int HalvingsToFit(double ms, double longest) {
     int halvings = 0;
     while (ms > longest && halvings < 16) {
         ms *= 0.5;
         ++halvings;
     }
     return halvings;
+}
+int HalvingsOf(const ud::Patch& patch, const Tempo& tempo, double bpm, int band) {
+    if (tempo.time[band] == 0 || ud::GroupHead(patch, band) != band) {
+        return 0;
+    }
+    return HalvingsToFit(NoteMs(tempo.time[band], bpm), LongestTimeMs(patch, band));
+}
+
+/// How a note halved to fit is marked in the window (3.5): "½", "¼", then "1/8" ... - no sign of its own besides.
+std::wstring HalvedMark(int halvings) {
+    if (halvings <= 0) {
+        return L"";
+    }
+    if (halvings <= 2) {
+        return halvings == 1 ? L"\u00bd" : L"\u00bc";
+    }
+    wchar_t mark[16];
+    WideFormat(mark, 16, L"1/%d", 1 << (halvings < 16 ? halvings : 16));
+    return mark;
+}
+/// The tip over a note that does not fit at the tempo of now - in the notes' list and over TIME (3.5, G07).
+constexpr const wchar_t* kHalvedTip = L"\u00bd - does not fit at this tempo: halved until it fits, still in time.";
+constexpr const wchar_t* kHalvedTimeTip = L"\u00bd - does not fit at this tempo: halved until it fits, still in time. Double-click for notes.";
+
+/// One note of the notes' list as the window writes it: its name and what it comes to at `bpm` - for TIME, a note too
+/// long for the group's memory (`limit_ms`) halved as it plays, its name marked; for TAP, a note longer than the loop
+/// grey, as before; SPEED in Hz.
+struct NoteWords {
+    wchar_t name[32] = {};
+    wchar_t amount[32] = {};
+    bool too_long = false;
+    int halvings = 0;
+};
+NoteWords WordsOfNote(Field field, int note, double bpm, float limit_ms) {
+    NoteWords words;
+    double ms = NoteMs(note, bpm);
+    if (field == Field::Time) {
+        words.halvings = HalvingsToFit(ms, limit_ms);
+        ms = words.halvings == 0 ? ms : std::ldexp(ms, -words.halvings);
+    }
+    if (words.halvings > 0) {
+        WideFormat(words.name, 32, L"%ls  %ls", kNotes[note - 1].name, HalvedMark(words.halvings).c_str());
+    } else {
+        WideFormat(words.name, 32, L"%ls", kNotes[note - 1].name);
+    }
+    if (field == Field::Speed) {
+        WideFormat(words.amount, 32, L"%.2f", 1000.0 / ms);
+    } else {
+        WideFormat(words.amount, 32, ms < 100.0 ? L"%.1f" : L"%.0f", ms);
+        words.too_long = field == Field::Tap && ms > static_cast<double>(limit_ms) + 0.05;
+    }
+    return words;
 }
 
 ud::Patch Resolve(const ud::Patch& raw, const Tempo& tempo, double bpm, int place) {
@@ -3535,6 +3602,27 @@ class Plugin {
             }
         }
         Post(place, false);
+    }
+
+    /// A parameter of the shown patch back to the kept patch's - the factory's, or the bank's (the right button's "The
+    /// factory's value", 3.9): its value and, for TIME, TAP and SPEED, its note too - or a number again where it kept
+    /// none. One step of Undo.
+    void StoredInWindow(int band, Field field) {
+        const int place = shown_place();
+        const float value = ValueOf(Stored(place), band, field);
+        const int owner = OwnerOf(bank_view_[place], band, field);
+        if (!CanBeNote(field) || owner < 0 || owner >= ud::kBands) {
+            EditInWindow(band, field, value, true, true);
+            return;
+        }
+        const int kept_note = NoteOf(StoredTempo(place), owner, field);
+        if (kept_note == 0 && NoteOf(tempo_view_[place], owner, field) != 0) {
+            NoteInWindow(band, field, 0);
+        }
+        EditInWindow(band, field, value, true, true);
+        if (kept_note != 0) {
+            NoteInWindow(band, field, kept_note);
+        }
     }
 
     /// The patch's own tempo, moved in the window.
@@ -8768,7 +8856,8 @@ namespace expert {
 // The row under the grid: EFFECT LEVEL, DIRECT LEVEL, DIRECT PAN and the patch's LEVEL (dB, -20 .. +6 in steps of
 // 0.5 - the pedal's own LEVEL, kept with the patch, to even out the patches' loudness; the bar at the top is the
 // project's, over all patches) as the grid's values; TEMPO - the patch's own, the
-// notes go by it - dragged (0.5 a pixel, with Shift 0.1), the wheel 1 a notch (with Shift 0.1), a double click 120;
+// notes go by it - dragged (0.5 a pixel, with Shift 0.1), the wheel 1 a notch (with Shift 0.1), a double click the
+// tempo the preset keeps (0.8: the factory's or the bank's; 120 before);
 // Sync to host: the notes go by the host's tempo instead (TEMPO grey, not to be moved), and the LFOs keep to the
 // host's song position while its transport runs.
 // The graph: a band dragged moves its time (its TAP, inside a group) and its pan; dragged with Shift onto another
@@ -11171,6 +11260,10 @@ class TapView final : public EditorSurface {
 
     /// The longest DELAY TIME of the group a band is in.
     float Longest(int band) const { return LongestTimeMs(state_.seen.patch, ud::GroupHead(state_.seen.patch, band)); }
+    /// How many times the note of a band's TIME - its group's head's - is halved to fit at the tempo of now (3.5).
+    int TimeHalvings(int band) const {
+        return HalvingsOf(state_.seen.patch, state_.seen.tempo, state_.seen.bpm, ud::GroupHead(state_.seen.patch, band));
+    }
 
     /// The note a value of the grid is - of the band that owns it (TIME: its group's head) -, 0: a number.
     int NoteAt(int band, Field field) const {
@@ -11733,8 +11826,8 @@ class TapView final : public EditorSurface {
                 if (plugin_.sync_host()) {          // the host's tempo: not the window's to move
                     return;
                 }
-                if (twice) {
-                    plugin_.TempoInWindow(kTempoAtFirst);
+                if (twice) {                        // the tempo the preset keeps: the factory's, the bank's (3.9)
+                    plugin_.TempoInWindow(plugin_.StoredTempo(state_.seen.place).bpm);
                 } else {
                     drag_ = Drag::Tempo;
                     drag_start_value_ = state_.seen.tempo.bpm;
@@ -12392,7 +12485,12 @@ class TapView final : public EditorSurface {
         }
         wchar_t text[32], line[64];
         const ud::Patch kept = plugin_.Stored(state_.seen.place);
-        ValueText(field, ValueOf(kept, band, field), text, 32, OwnerOf(kept, band, field));
+        const int kept_note = CanBeNote(field) ? NoteOf(plugin_.StoredTempo(state_.seen.place), OwnerOf(kept, band, field), field) : 0;
+        if (kept_note != 0) {                       // a note the preset keeps: its name (3.9)
+            WideFormat(text, 32, L"%ls", kNotes[kept_note - 1].name);
+        } else {
+            ValueText(field, ValueOf(kept, band, field), text, 32, OwnerOf(kept, band, field));
+        }
         WideFormat(line, 64, IsUser(state_.seen.place) ? L"The saved value: %ls" : L"The factory's value: %ls", text);
         Add(line, Action::Factory, 0);
         if (!IsChoice(field)) {
@@ -12512,8 +12610,7 @@ class TapView final : public EditorSurface {
             Add(plugin_.user_used(place) ? L"Save" : L"Save (as a user patch)", plugin_.user_used(place) ? Action::Save : Action::SaveAs, place);
             Add(L"Save as ...", Action::SaveAs, place);
             Add(L"Rename ...", Action::Rename, place, plugin_.user_used(place));
-            WideFormat(line, 64, IsUser(place) ? L"%ls back to the saved" : L"%ls back to the factory's", count);
-            Add(line, Action::Revert, place, plugin_.edited(place));
+            Add(RevertWords(place, false).c_str(), Action::Revert, place, plugin_.edited(place));
         }
         WideFormat(line, 64, L"Empty %ls - its patch is gone", count);
         Add(line, Action::Clear, place, plugin_.user_used(place));
@@ -12597,8 +12694,7 @@ class TapView final : public EditorSurface {
                 if (IsUser(hit.place)) menu_.slot_at_open = plugin_.SavedSlot(hit.place);
                 wchar_t count[16], line[64];
                 CountOf(hit.place, count, 16);
-                WideFormat(line, 64, IsUser(hit.place) ? L"%ls back to the saved" : L"%ls back to the factory's", count);
-                Add(line, Action::Revert, hit.place, plugin_.edited(hit.place));
+                Add(RevertWords(hit.place, true).c_str(), Action::Revert, hit.place, plugin_.edited(hit.place));
                 if (IsUser(hit.place)) {
                     WideFormat(line, 64, L"Empty %ls - its patch is gone", count);
                     Add(line, Action::Clear, hit.place, plugin_.user_used(hit.place));
@@ -12660,7 +12756,7 @@ class TapView final : public EditorSurface {
                 plugin_.ReleaseInWindow(item.value, state_.seen);
                 break;
             case Action::Factory:
-                plugin_.EditInWindow(menu_.band, menu_.field, ValueOf(plugin_.Stored(state_.seen.place), menu_.band, menu_.field), true, true);
+                plugin_.StoredInWindow(menu_.band, menu_.field);
                 break;
             case Action::Revert:
                 plugin_.RevertInWindow(item.value);
@@ -14654,7 +14750,7 @@ class TapView final : public EditorSurface {
             case Action::Tools: return L"Compare or copy sounds without changing global output.";
             case Action::Lock: return item.value ? L"Override the preset without writing into the bank." : L"Restore this preset's own values.";
             case Action::History: return item.value < 0 ? L"Undo through this change." : L"Redo through this change.";
-            case Action::Revert: return L"Discard edits and restore the stored preset.";
+            case Action::Revert: return RevertTip(item.value);
             case Action::SwitchOn: return L"Turn this tap on or off.";
             case Action::Listen: return L"Use this source for the delay input.";
             case Action::WholeRange: return L"Reset both ends of this control's range.";
@@ -14688,6 +14784,9 @@ class TapView final : public EditorSurface {
         const Hit& hit = hover_;
         if ((list_open_ && !OfList(hit.spot)) || (notes_open_ && hit.spot != Spot::Note)) {
             return {};
+        }
+        if (hit.spot == Spot::Cell && hit.field == Field::Time && TimeHalvings(hit.band) > 0) {     // 3.5: halved to fit
+            return {OnNumber(hit, mouse_x_, mouse_y_) ? ValueBox(hit) : FieldRect(hit.band, hit.field), kHalvedTimeTip};
         }
         if (OnNumber(hit, mouse_x_, mouse_y_)) {
             return {ValueBox(hit), hit.spot == Spot::Cell && CanBeNote(hit.field)
@@ -14871,7 +14970,7 @@ class TapView final : public EditorSurface {
                                                                                        : L"Save a copy in the user bank."};
                     case ListDo::SaveAs: return {box, L"Choose a user slot and name the new preset."};
                     case ListDo::Rename: return {box, enabled ? L"Rename this user preset." : L"Select a saved user preset to rename it."};
-                    case ListDo::Revert: return {box, enabled ? L"Discard edits and restore the stored preset." : L"No changes to undo in this preset."};
+                    case ListDo::Revert: return {box, enabled ? RevertTip(plugin_.shown_place()) : L"No changes to undo in this preset."};
                     case ListDo::Clear: return {box, enabled ? L"Ask before emptying this user slot." : L"Select a saved user preset to empty its slot."};
                 }
                 break;
@@ -14899,6 +14998,9 @@ class TapView final : public EditorSurface {
                                                            : L"Drag the upper limit. Double-click for the full range."};
             }
             case Spot::Note:
+                if (hit.note > 0 && notes_field_ == Field::Time && HalvingsToFit(NoteMs(hit.note, state_.seen.bpm), Longest(notes_band_)) > 0) {
+                    return {NoteEntry(hit.note), kHalvedTip};
+                }
                 if (hit.note >= 0) {
                     return {NoteEntry(hit.note), hit.note == 0 ? L"Use a numeric value instead of tempo sync." : L"Use this note duration at the current tempo."};
                 }
@@ -16363,15 +16465,11 @@ class TapView final : public EditorSurface {
             if (index == 0) {
                 WideFormat(name, 32, L"%ls", field == Field::Time ? L"time ms" : (field == Field::Tap ? L"TAP %" : L"SPEED"));
                 ValueText(field, ValueOf(state_.seen.patch, band, field), amount, 32, band);
-            } else {
-                WideFormat(name, 32, L"%ls", kNotes[index - 1].name);
-                const double ms = NoteMs(index, bpm);
-                if (field == Field::Speed) {
-                    WideFormat(amount, 32, L"%.2f", 1000.0 / ms);
-                } else {
-                    WideFormat(amount, 32, ms < 100.0 ? L"%.1f" : L"%.0f", ms);
-                    too_long = ms > static_cast<double>(limit_ms) + 0.05;
-                }
+            } else {                                // TIME: a note too long halved, as it plays, and marked (3.5)
+                const NoteWords words = WordsOfNote(field, index, bpm, limit_ms);
+                WideFormat(name, 32, L"%ls", words.name);
+                WideFormat(amount, 32, L"%ls", words.amount);
+                too_long = words.too_long;
             }
             const unsigned ink = too_long ? DimInkColour() : (chosen ? TempoInkColour() : InkColour());
             VWrite(name, RECT{entry.left + Px(6), entry.top, entry.right - Px(40), entry.bottom}, ink, kLeft);
