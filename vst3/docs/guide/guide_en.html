@@ -663,11 +663,11 @@ call factory preset <i>n</i>+1 – value 0 is preset 1, value 64 is <i>65 Rhythm
 reload it. The host is told of the change as a change of <b>Patch</b>, so the window and Patch's lane show the new
 preset.</p>
 <h3>Program Change</h3>
-<p>Atavachron answers <b>Program Change</b> as well. Programs 0–89 call factory presets 1–90 (program 0 is preset 1),
-and its list of programs is the factory list by name. For the user presets send <b>Bank Select CC0</b> with value 1
+<p>Atavachron answers <b>Program Change</b> as well. Programs 0–89 call factory presets 1–90 (program 0 is preset 1);
+programs 90–127 are empty for now, kept for presets to come, and do nothing. For the user presets send <b>Bank Select CC0</b> with value 1
 before the program – programs 0–89 then call U1–U90 – and CC0 with value 0 to go back to the factory presets. The bank
 holds until the next CC0, so let each button send CC0 with its program; most foot controllers can. CC32 (Bank Select
-LSB) is ignored, after CC0 = 2 or more a program does nothing, and programs above 89 are outside the list. As with CC70,
+LSB) is ignored, and after CC0 = 2 or more a program does nothing. As with CC70,
 the preset already playing is not reloaded, and the host is told of a change of <b>Patch</b>.</p>
 <p>Cubase 16 passes Program Change from a MIDI track to Atavachron. On stop and when the cursor moves it sends the last
 program, bank and controllers again (chase), which calls that preset back, as Patch automation would. If you pick
