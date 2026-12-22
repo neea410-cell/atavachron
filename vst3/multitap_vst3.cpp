@@ -1292,7 +1292,36 @@ constexpr Steinberg_Vst_ParamID kExpressionParameter = kFirstControlParameter + 
 /// The thirteenth (0.7): Morph, from the sound captured as A (0) to the one captured as B (1). The audio thread blends.
 constexpr Steinberg_Vst_ParamID kMorphParameter = kExpressionParameter + 1;                    // 12
 constexpr int kParameterCount = 3 + kControls + 2;
+/// MIDI in (0.8, Atavachron-MIDI-Input-Spec-RU.md): CC70 and CC71 choose a preset by their value n = round(127 v) - the
+/// factory's n+1 and U(n+1); 90..127 nothing. Each is given to a parameter of its own by IMidiMapping: not automated and not
+/// hidden (as JUCE's MIDI CC parameters, so that a host may set it), 127 steps, 1.0 - nothing - at first. 13 is kept for
+/// the program change (3.1). The AU has neither: it keeps to the first kParameterCount.
+constexpr Steinberg_Vst_ParamID kFactoryByCcParameter = 14;
+constexpr Steinberg_Vst_ParamID kUserByCcParameter = 15;
+constexpr int kHostParameterCount = kParameterCount + 2;
+constexpr Steinberg_Vst_ParamID kNoParameter = 0xFFFFFFFFu;
+constexpr bool IsPresetByCc(Steinberg_Vst_ParamID id) { return id == kFactoryByCcParameter || id == kUserByCcParameter; }
 static_assert(sizeof(ExpressionRecipe::macro) / sizeof(float) == kControls, "a recipe moves each macro");
+
+/// The place a value of CC70's or CC71's parameter chooses; -1: none (90..127).
+int PlaceOfPresetCc(Steinberg_Vst_ParamID id, double normalized) {
+    const long n = std::lround((normalized < 0.0 ? 0.0 : (normalized > 1.0 ? 1.0 : normalized)) * 127.0);
+    if (n < 0 || n >= kFactoryPlaces) {
+        return -1;
+    }
+    return id == kUserByCcParameter ? kFactoryPlaces + static_cast<int>(n) : static_cast<int>(n);
+}
+/// The parameter a MIDI CC moves, on every channel of the MIDI input - a fixed table (the spec's 3; the author's decision of
+/// 22.12.2026): CC11 and CC4 Expression, CC1 Morph, CC20-27 Control 1-8, CC70 and CC71 a preset. Nothing else: not 0 and 32
+/// (the bank), 7 and 10 (a MIDI track's volume and pan, which would move LEVEL), 64, 120-127, aftertouch, pitch bend.
+Steinberg_Vst_ParamID ParameterOfCc(int cc) {
+    if (cc == 11 || cc == 4) return kExpressionParameter;
+    if (cc == 1) return kMorphParameter;
+    if (cc >= 20 && cc < 20 + kControls) return kFirstControlParameter + static_cast<Steinberg_Vst_ParamID>(cc - 20);
+    if (cc == 70) return kFactoryByCcParameter;
+    if (cc == 71) return kUserByCcParameter;
+    return kNoParameter;
+}
 
 ud::ControlTarget TargetOf(Field field) {
     switch (field) {
@@ -3492,6 +3521,20 @@ class Plugin {
 
     // ---- for the window (the user-interface thread) -----------------------------------------------------------------------
     int shown_place() const { return shown_place_.load(std::memory_order_relaxed); }
+    /// A preset the processor chose by MIDI (CC70, CC71) reaches the controller and the window, once for each choice - also
+    /// where the host does not pass on to the controller the Patch it was told with the block.
+    void FollowMidiPlace() {
+        const unsigned serial = midi_serial_.load(std::memory_order_acquire);
+        if (serial == midi_serial_seen_) {
+            return;
+        }
+        midi_serial_seen_ = serial;
+        const int place = midi_place_.load(std::memory_order_relaxed);
+        if (place != shown_place()) {
+            ClearSolo();
+            shown_place_.store(place, std::memory_order_relaxed);
+        }
+    }
     bool shown_bypass() const { return shown_bypass_.load(std::memory_order_relaxed); }
     int shown_level() const { return shown_level_.load(std::memory_order_relaxed); }
     float shown_position(int control) const { return shown_position_[control].load(std::memory_order_relaxed); }
@@ -4788,6 +4831,8 @@ class Plugin {
             found = &plugin.controller_;
         } else if (SameId(iid, Steinberg_Vst_IProcessContextRequirements_iid)) {
             found = &plugin.requirements_;
+        } else if (SameId(iid, Steinberg_Vst_IMidiMapping_iid)) {
+            found = &plugin.midi_mapping_;
         }
         *object = found;
         if (found == nullptr) {
@@ -4824,11 +4869,25 @@ class Plugin {
         return Steinberg_kNotImplemented;           // there is no second class: ask this object for IEditController
     }
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE SetIoMode(void*, Steinberg_Vst_IoMode) { return Steinberg_kNotImplemented; }
-    static Steinberg_int32 SMTG_STDMETHODCALLTYPE GetBusCount(void*, Steinberg_Vst_MediaType type, Steinberg_Vst_BusDirection) {
+    /// Stereo in and out; and (0.8) MIDI in, 16 channels - its CCs come as the parameters IMidiMapping names, its events
+    /// are not read.
+    static Steinberg_int32 SMTG_STDMETHODCALLTYPE GetBusCount(void*, Steinberg_Vst_MediaType type, Steinberg_Vst_BusDirection direction) {
+        if (type == Steinberg_Vst_MediaTypes_kEvent) {
+            return direction == Steinberg_Vst_BusDirections_kInput ? 1 : 0;
+        }
         return type == Steinberg_Vst_MediaTypes_kAudio ? 1 : 0;
     }
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetBusInfo(void*, Steinberg_Vst_MediaType type, Steinberg_Vst_BusDirection direction,
                                                              Steinberg_int32 index, Steinberg_Vst_BusInfo* bus) {
+        if (type == Steinberg_Vst_MediaTypes_kEvent && direction == Steinberg_Vst_BusDirections_kInput && index == 0 && bus != nullptr) {
+            bus->mediaType = Steinberg_Vst_MediaTypes_kEvent;
+            bus->direction = direction;
+            bus->channelCount = 16;
+            PutText(bus->name, "MIDI In");
+            bus->busType = Steinberg_Vst_BusTypes_kMain;
+            bus->flags = Steinberg_Vst_BusInfo_BusFlags_kDefaultActive;
+            return Steinberg_kResultOk;
+        }
         if (type != Steinberg_Vst_MediaTypes_kAudio || index != 0 || bus == nullptr
             || (direction != Steinberg_Vst_BusDirections_kInput && direction != Steinberg_Vst_BusDirections_kOutput)) {
             return Steinberg_kInvalidArgument;
@@ -4844,10 +4903,13 @@ class Plugin {
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetRoutingInfo(void*, Steinberg_Vst_RoutingInfo*, Steinberg_Vst_RoutingInfo*) {
         return Steinberg_kNotImplemented;
     }
-    static Steinberg_tresult SMTG_STDMETHODCALLTYPE ActivateBus(void*, Steinberg_Vst_MediaType type, Steinberg_Vst_BusDirection,
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE ActivateBus(void*, Steinberg_Vst_MediaType type, Steinberg_Vst_BusDirection direction,
                                                               Steinberg_int32 index, Steinberg_TBool) {
-        // A bus switched off simply comes without channels: process() plays silence in, or nowhere.
-        return type == Steinberg_Vst_MediaTypes_kAudio && index == 0 ? Steinberg_kResultOk : Steinberg_kInvalidArgument;
+        // A bus switched off simply comes without channels: process() plays silence in, or nowhere. MIDI in on or off:
+        // the host sends its CCs or not.
+        const bool audio = type == Steinberg_Vst_MediaTypes_kAudio && index == 0;
+        const bool midi = type == Steinberg_Vst_MediaTypes_kEvent && direction == Steinberg_Vst_BusDirections_kInput && index == 0;
+        return audio || midi ? Steinberg_kResultOk : Steinberg_kInvalidArgument;
     }
     /// Active: the pedal's power comes on, at the sample rate setupProcessing() gave, with the patch that is wanted - as
     /// the window has edited it - and its effect off when the host's bypass is on. What the controls do is asked for
@@ -5093,9 +5155,9 @@ class Plugin {
         return state->lpVtbl->write(state, grid, kGridBytes, &written) == Steinberg_kResultOk && written == kGridBytes
                    ? Steinberg_kResultOk : Steinberg_kResultFalse;
     }
-    static Steinberg_int32 SMTG_STDMETHODCALLTYPE GetParameterCount(void*) { return kParameterCount; }
+    static Steinberg_int32 SMTG_STDMETHODCALLTYPE GetParameterCount(void*) { return kHostParameterCount; }
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetParameterInfo(void* face, Steinberg_int32 index, Steinberg_Vst_ParameterInfo* info) {
-        if (index < 0 || index >= kParameterCount || info == nullptr) {
+        if (index < 0 || index >= kHostParameterCount || info == nullptr) {
             return Steinberg_kInvalidArgument;
         }
         std::memset(info, 0, sizeof(*info));
@@ -5125,6 +5187,15 @@ class Plugin {
             info->stepCount = kLevelSteps - 1;
             info->defaultNormalizedValue = NormalizedOfLevelStep(kLevelZeroStep);
             info->flags = Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate;
+        } else if (index >= kParameterCount) {
+            // CC70's and CC71's (0.8): a preset by its number, for a MIDI controller - not to be automated.
+            const bool user = index == kParameterCount + 1;
+            info->id = user ? kUserByCcParameter : kFactoryByCcParameter;
+            PutText(info->title, user ? "User preset by CC71" : "Factory preset by CC70");
+            PutText(info->shortTitle, user ? "CC71" : "CC70");
+            info->stepCount = 127;
+            info->defaultNormalizedValue = 1.0;
+            info->flags = 0;
         } else if (index == kParameterCount - 1) {
             // Morph (0.7): from A to B, 0..1 without steps. Each end is a sound the user captured (or a demo's).
             info->id = kMorphParameter;
@@ -5173,8 +5244,17 @@ class Plugin {
                                                                         Steinberg_Vst_TChar* text) {
         const bool control = IsControlParameter(id);
         if ((id != kPatchParameter && id != kBypassParameter && id != kLevelParameter && !control && id != kExpressionParameter
-             && id != kMorphParameter) || text == nullptr) {
+             && id != kMorphParameter && !IsPresetByCc(id)) || text == nullptr) {
             return Steinberg_kInvalidArgument;
+        }
+        if (IsPresetByCc(id)) {                     // the preset the value chooses, as Patch names it; None
+            const int place = PlaceOfPresetCc(id, normalized);
+            if (place < 0) {
+                PutText(text, 128, "None");
+            } else {
+                PutWide(text, 128, Of<Plugin>(face).Label(place).c_str());
+            }
+            return Steinberg_kResultOk;
         }
         if (id == kMorphParameter) {                // "A", "37%", "B"; "—" while it has no two ends
             const float t = PositionOfNormalized(normalized);
@@ -5227,8 +5307,35 @@ class Plugin {
                                                                         Steinberg_Vst_ParamValue* normalized) {
         const bool control = IsControlParameter(id);
         if ((id != kPatchParameter && id != kBypassParameter && id != kLevelParameter && !control && id != kExpressionParameter
-             && id != kMorphParameter) || text == nullptr || normalized == nullptr) {
+             && id != kMorphParameter && !IsPresetByCc(id)) || text == nullptr || normalized == nullptr) {
             return Steinberg_kInvalidArgument;
+        }
+        if (IsPresetByCc(id)) {                     // "None"; otherwise a preset read as Patch reads it, if it is of this kind
+            int at = 0;
+            while (text[at] == u' ') {
+                ++at;
+            }
+            const char16_t none[] = u"none";
+            bool is_none = true;
+            for (int sign = 0; sign < 4; ++sign) {
+                const char16_t letter = text[at + sign] >= u'A' && text[at + sign] <= u'Z' ? static_cast<char16_t>(text[at + sign] + 32) : text[at + sign];
+                is_none = is_none && letter == none[sign];
+            }
+            if (is_none) {
+                *normalized = 1.0;
+                return Steinberg_kResultOk;
+            }
+            Steinberg_Vst_ParamValue patch = 0.0;
+            if (GetParamValueByString(face, kPatchParameter, text, &patch) != Steinberg_kResultOk) {
+                return Steinberg_kResultFalse;
+            }
+            const int place = PlaceOf(patch);
+            const bool user = place >= kFactoryPlaces;
+            if (user != (id == kUserByCcParameter)) {
+                return Steinberg_kResultFalse;
+            }
+            *normalized = static_cast<double>(user ? place - kFactoryPlaces : place) / 127.0;
+            return Steinberg_kResultOk;
         }
         if (id == kMorphParameter) {                // "A" and "B" too; any other text as Expression's: a percentage
             int at = 0;
@@ -5327,6 +5434,9 @@ class Plugin {
         if (id == kLevelParameter) {
             return static_cast<double>(DbOfLevelStep(LevelStepOf(normalized)));
         }
+        if (IsPresetByCc(id)) {
+            return static_cast<double>(std::lround((normalized < 0.0 ? 0.0 : (normalized > 1.0 ? 1.0 : normalized)) * 127.0));
+        }
         return id == kPatchParameter ? static_cast<double>(PlaceOf(normalized)) : normalized;
     }
     static Steinberg_Vst_ParamValue SMTG_STDMETHODCALLTYPE PlainParamToNormalized(void*, Steinberg_Vst_ParamID id, Steinberg_Vst_ParamValue plain) {
@@ -5336,6 +5446,9 @@ class Plugin {
         if (id == kLevelParameter) {
             return NormalizedOfLevelStep(LevelStepOfDb(plain));
         }
+        if (IsPresetByCc(id)) {
+            return (plain < 0.0 ? 0.0 : (plain > 127.0 ? 127.0 : plain)) / 127.0;
+        }
         if (id != kPatchParameter) {
             return plain;
         }
@@ -5344,6 +5457,9 @@ class Plugin {
     }
     static Steinberg_Vst_ParamValue SMTG_STDMETHODCALLTYPE GetParamNormalized(void* face, Steinberg_Vst_ParamID id) {
         const Plugin& plugin = Of<Plugin>(face);
+        if (IsPresetByCc(id)) {
+            return plugin.by_cc_shown_[id == kUserByCcParameter ? 1 : 0].load(std::memory_order_relaxed);
+        }
         if (IsControlParameter(id)) {
             return plugin.shown_position(static_cast<int>(id - kFirstControlParameter));
         }
@@ -5365,7 +5481,9 @@ class Plugin {
     /// button). The processor hears of the same through process(): this one only moves what the window shows.
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE SetParamNormalized(void* face, Steinberg_Vst_ParamID id, Steinberg_Vst_ParamValue normalized) {
         Plugin& plugin = Of<Plugin>(face);
-        if (id == kPatchParameter) {
+        if (IsPresetByCc(id)) {                     // where the host's CC stands: the processor chooses the preset
+            plugin.by_cc_shown_[id == kUserByCcParameter ? 1 : 0].store(normalized, std::memory_order_relaxed);
+        } else if (id == kPatchParameter) {
             if (PlaceOf(normalized) != plugin.shown_place()) {
                 plugin.ClearSolo();
             }
@@ -5409,6 +5527,20 @@ class Plugin {
         return Steinberg_kResultOk;
     }
     static Steinberg_IPlugView* SMTG_STDMETHODCALLTYPE CreateView(void* face, Steinberg_FIDString name);
+
+    // ---- IMidiMapping (0.8): the host turns a MIDI CC on the MIDI input into a parameter's change ---------------------------
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetMidiControllerAssignment(void*, Steinberg_int32 bus, Steinberg_int16 channel,
+                                                                              Steinberg_Vst_CtrlNumber cc, Steinberg_Vst_ParamID* id) {
+        if (id == nullptr || bus != 0 || channel < 0 || channel >= 16) {
+            return Steinberg_kResultFalse;
+        }
+        const Steinberg_Vst_ParamID mapped = ParameterOfCc(cc);
+        if (mapped == kNoParameter) {
+            return Steinberg_kResultFalse;
+        }
+        *id = mapped;
+        return Steinberg_kResultOk;
+    }
 
   private:
     /// A parameter moved in the window: begin, perform, end - one gesture.
@@ -5691,7 +5823,8 @@ class Plugin {
             if (id == kExpressionParameter) {
                 expression_queue_ = queue;          // and its last value, as ever
             }
-            if (id != kPatchParameter && id != kBypassParameter && id != kLevelParameter && !IsControlParameter(id) && id != kExpressionParameter) {
+            if (id != kPatchParameter && id != kBypassParameter && id != kLevelParameter && !IsControlParameter(id) && id != kExpressionParameter
+                && !IsPresetByCc(id)) {
                 continue;
             }
             const Steinberg_int32 points = queue->lpVtbl->getPointCount(queue);
@@ -5703,6 +5836,17 @@ class Plugin {
                         ClearSolo();
                     }
                     wanted_place_.store(PlaceOf(value), std::memory_order_relaxed);
+                } else if (IsPresetByCc(id)) {
+                    // CC70, CC71 (0.8): a preset chosen as Patch's automation chooses it - the one playing again reloads
+                    // nothing. The host is told Patch's new value with the block; the window follows (FollowMidiPlace).
+                    const int place = PlaceOfPresetCc(id, value);
+                    if (place >= 0 && place != wanted_place_.load(std::memory_order_relaxed)) {
+                        ClearSolo();
+                        wanted_place_.store(place, std::memory_order_relaxed);
+                        report_patch_ = place;
+                        midi_place_.store(place, std::memory_order_relaxed);
+                        midi_serial_.fetch_add(1, std::memory_order_release);
+                    }
                 } else if (id == kBypassParameter) {
                     if (BypassOf(value)) {
                         ClearSolo();
@@ -5717,6 +5861,24 @@ class Plugin {
                 }
             }
         }
+    }
+
+    /// A preset chosen by MIDI is told to the host as Patch's value, at the block's start (outputParameterChanges): its lane
+    /// and the controller follow, as they do a preset chosen in the window.
+    void ReportPatch(Steinberg_Vst_IParameterChanges* reported) {
+        if (report_patch_ < 0) {
+            return;
+        }
+        if (reported != nullptr) {
+            const Steinberg_Vst_ParamID patch = kPatchParameter;
+            Steinberg_int32 index = 0;
+            Steinberg_Vst_IParamValueQueue* queue = reported->lpVtbl->addParameterData(reported, &patch, &index);
+            if (queue != nullptr) {
+                Steinberg_int32 point = 0;
+                queue->lpVtbl->addPoint(queue, 0, NormalizedOf(report_patch_), &point);
+            }
+        }
+        report_patch_ = -1;
     }
 
     /// The lane that moves Morph in this block: Morph's own - or, while Expression moves Morph (0.7), Expression's;
@@ -6399,6 +6561,7 @@ class Plugin {
             return Steinberg_kInvalidArgument;
         }
         TakeChanges(data->inputParameterChanges);   // also when the host only passes values on and no sound
+        ReportPatch(data->outputParameterChanges);
         const Steinberg_int32 frames = data->numSamples;
         ReadTransport(data->processContext, frames > 0 ? frames : 0);
         if (frames <= 0 || data->symbolicSampleSize != Steinberg_Vst_SymbolicSampleSizes_kSample32) {
@@ -6550,7 +6713,7 @@ class Plugin {
         return Steinberg_kResultOk;
     }
 
-    Face component_, processor_, controller_, requirements_;
+    Face component_, processor_, controller_, requirements_, midi_mapping_;
     std::atomic<std::uint32_t> references_{1};
 
     // The user-interface thread's.
@@ -6600,6 +6763,11 @@ class Plugin {
     float view_zoom_[5] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};     // indexed by UiMode, UI thread only
     std::atomic<int> shown_level_{kLevelZeroStep};
     std::atomic<float> shown_position_[kControls];
+    std::atomic<double> by_cc_shown_[2] = {{1.0}, {1.0}};  // where the host's CC70 and CC71 stand, as told the controller
+    int report_patch_ = -1;                         // the audio thread's: a preset MIDI chose, for the host this block
+    std::atomic<int> midi_place_{0};                // ... and for the window: the place, and a count of the choices
+    std::atomic<unsigned> midi_serial_{0};
+    unsigned midi_serial_seen_ = 0;                 // the window's: the last choice it has followed
     std::atomic<int> wanted_place_{0};              // ... and as the processor has them: what the pedal is to do
     std::atomic<bool> wanted_bypass_{false};
     std::atomic<int> wanted_level_{kLevelZeroStep};
@@ -6730,11 +6898,17 @@ const Steinberg_Vst_IProcessContextRequirementsVtbl kRequirementsTable = {
     &Plugin::GetProcessContextRequirements,
 };
 
+const Steinberg_Vst_IMidiMappingVtbl kMidiMappingTable = {
+    &Plugin::Query, &Plugin::AddRef, &Plugin::Release,
+    &Plugin::GetMidiControllerAssignment,
+};
+
 Plugin::Plugin() {
     component_ = Face{&kComponentTable, this};
     processor_ = Face{&kProcessorTable, this};
     controller_ = Face{&kControllerTable, this};
     requirements_ = Face{&kRequirementsTable, this};
+    midi_mapping_ = Face{&kMidiMappingTable, this};
     bank_path_ = BankPath();
     bank_stamp_ = BankStamp(bank_path_);
     std::vector<unsigned char> bank_bytes;
@@ -8775,6 +8949,7 @@ class EditorSurface {
     virtual bool KeyUp(int code, int modifiers) const = 0;
 
     void Tick() {
+        plugin_.FollowMidiPlace();                  // a preset MIDI chose (0.8)
         plugin_.SyncAppliedMorph();                 // Morph where the host's lane has taken the processor
         const EditorState::Changes changes = state_.Poll(plugin_);
         if (changes.place) {
