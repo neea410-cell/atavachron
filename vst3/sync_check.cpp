@@ -455,6 +455,74 @@ int main(int count, char** arguments) {
                tiny.Words(L"In time", L"on notes").c_str(), still.Words(L"In time", L"on notes").c_str());
     }
 
+    // ---- G15, G07 and G12 in the window's words: Revert to factory (3.9), the notes' list and TIME's tip (3.5), the kept
+    // value of a parameter with its note -------------------------------------------------------------------------------------
+    {
+        const int rhythm5 = PlaceOfNumber(732);
+        const bool revert_words = RevertWords(rhythm5, false) == L"Revert to factory" && RevertWords(rhythm5, true) == L"Revert 71 to factory"
+            && RevertWords(user1, false) == L"U1 back to the saved" && RevertWords(user1, true) == L"U1 back to the saved"
+            && std::wstring(RevertTip(rhythm5)) == L"Discard edits and restore the factory preset."
+            && std::wstring(RevertTip(user1)) == L"Discard edits and restore the stored preset.";
+
+        // The notes' list: a whole note on TIME at 40 BPM is 6000 ms, more than a group of eight holds (5890): halved,
+        // as it plays - Resolve gives the same 3000 ms. On a group of two (1430) three times: 750 ms, "1/8". At 120 it
+        // fits. A TAP's note longer than its loop stays as it was: grey, not halved.
+        const ud::Patch rhythm = PatchOf("732");
+        Tempo whole;
+        whole.bpm = 40.0f;
+        whole.time[0] = static_cast<std::uint8_t>(NoteOfFraction(1, 1));
+        const float played = Resolve(rhythm, whole, 40.0, rhythm5).band[0].time_ms;
+        const NoteWords slow = WordsOfNote(Field::Time, NoteOfFraction(1, 1), 40.0, LongestTimeMs(rhythm, 0));
+        const NoteWords short_group = WordsOfNote(Field::Time, NoteOfFraction(1, 1), 40.0, 1430.0f);
+        const NoteWords fits = WordsOfNote(Field::Time, NoteOfFraction(1, 1), 120.0, LongestTimeMs(rhythm, 0));
+        const NoteWords tap = WordsOfNote(Field::Tap, NoteOfFraction(1, 1), 120.0, 1000.0f);
+        const bool list_words = played == 3000.0f && slow.halvings == 1 && std::wstring(slow.name) == L"1  \u00bd"
+            && std::wstring(slow.amount) == L"3000" && !slow.too_long && short_group.halvings == 3
+            && std::wstring(short_group.name) == L"1  1/8" && std::wstring(short_group.amount) == L"750" && fits.halvings == 0
+            && std::wstring(fits.name) == L"1" && std::wstring(fits.amount) == L"2000" && tap.halvings == 0 && tap.too_long
+            && std::wstring(tap.name) == L"1" && HalvedMark(2) == L"\u00bc"
+            && std::wstring(kHalvedTip).rfind(L"\u00bd - does not fit at this tempo", 0) == 0;
+
+        // The kept value of a parameter (the right button's "The factory's value"): 732's TIME, made a number, gets the
+        // factory's note 1/2 back - 732 as the factory has it; a TAP made a note gets its number back, no note; FEEDBACK
+        // as before. One step of Undo each.
+        load(rhythm5);
+        plugin->NoteInWindow(0, Field::Time, 0);
+        plugin->EndStep();
+        const bool made_number = plugin->tempo_view(rhythm5).time[0] == 0 && plugin->edited(rhythm5);
+        const int steps = plugin->HistoryCount(false);
+        plugin->StoredInWindow(0, Field::Time);
+        plugin->EndStep();
+        const bool note_back = plugin->tempo_view(rhythm5).time[0] == NoteOfFraction(1, 2) && !plugin->edited(rhythm5)
+            && plugin->HistoryCount(false) == steps + 1;
+        plugin->NoteInWindow(3, Field::Tap, NoteOfFraction(1, 8));
+        plugin->EndStep();
+        const bool tap_note = plugin->tempo_view(rhythm5).tap[3] != 0;
+        plugin->StoredInWindow(3, Field::Tap);
+        plugin->EndStep();
+        const bool number_back = tap_note && plugin->tempo_view(rhythm5).tap[3] == 0 && !plugin->edited(rhythm5)
+            && plugin->patch_view(rhythm5).band[3].tap == FactoryPatch(rhythm5).band[3].tap;
+        plugin->EditInWindow(0, Field::Feedback, 5.0f, true, true);    // the group's FEEDBACK: its head's, line 1
+        plugin->EndStep();
+        const float set_feedback = plugin->patch_view(rhythm5).band[0].feedback;
+        plugin->StoredInWindow(0, Field::Feedback);
+        plugin->EndStep();
+        const float factory_feedback = FactoryPatch(rhythm5).band[0].feedback;
+        const bool plain_back = set_feedback == 5.0f && factory_feedback != 5.0f && !plugin->edited(rhythm5)
+            && plugin->patch_view(rhythm5).band[0].feedback == factory_feedback;
+        const bool undone = plugin->Traverse(false) && plugin->patch_view(rhythm5).band[0].feedback == 5.0f;
+        plugin->RevertInWindow(rhythm5);
+        plugin->EndStep();
+        Report(revert_words && list_words && made_number && note_back && number_back && plain_back && undone,
+               "G15 Revert's words: \"%ls\" on 732, \"%ls\" in its row, \"%ls\" on U1; tips by kind (%d). G07 the notes' list: a whole "
+               "note at 40 BPM halved %d time(s), marked 1/2, %ls ms - as it plays, %.0f ms; on a group of two \"%ls\" %ls; at 120 \"%ls\" %ls; a TAP longer "
+               "than its loop grey (%d) (%d). The factory's value: 732's TIME made a number gets its note 1/2 back, the preset as the "
+               "factory's, one step (%d); a TAP's note its number (%d); FEEDBACK (%d); Undo (%d)",
+               RevertWords(rhythm5, false).c_str(), RevertWords(rhythm5, true).c_str(), RevertWords(user1, false).c_str(), revert_words,
+               slow.halvings, slow.amount, static_cast<double>(played), short_group.name, short_group.amount, fits.name, fits.amount,
+               tap.too_long, list_words, made_number && note_back, number_back, plain_back, undone);
+    }
+
     // ---- G07: the rule of memory, on the factory's notes -----------------------------------------------------------------
     {
         int halved = 0, all = 0, fits = 0, fits_all = 0;

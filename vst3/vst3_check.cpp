@@ -8081,14 +8081,16 @@ struct SyncMenuLayout {
     int width, height;                              // the window at a scale of 1
     int x, y;                                       // the middle of Host sync
     int notice_x, notice_y;                         // a point of the line over the graph that no words reach
+    int tempo_x, tempo_y;                           // TEMPO
+    int name_x, name_y;                             // the preset's name
 };
 
 constexpr SyncMenuLayout kSyncMenuLayouts[] = {
-    {0, "compact", 628, 608, 574, 584, 603, 57},
-    {1, "wide", 1120, 700, 1024, 662, 700, 73},     // (Modern's panel on the right has a menu's paper itself)
-    {2, "matrix", 1120, 700, 764, 640, 700, 73},
-    {3, "modern", 1120, 700, 764, 640, 700, 73},
-    {4, "vintage", 1120, 700, 705, 177, 700, 73},
+    {0, "compact", 628, 608, 574, 584, 603, 57, 503, 584, 200, 25},
+    {1, "wide", 1120, 700, 1024, 662, 700, 73, 844, 662, 330, 31},  // (Modern's panel on the right has a menu's paper itself)
+    {2, "matrix", 1120, 700, 764, 640, 700, 73, 645, 640, 330, 31},
+    {3, "modern", 1120, 700, 764, 640, 700, 73, 645, 640, 330, 31},
+    {4, "vintage", 1120, 700, 705, 177, 700, 73, 704, 128, 220, 120},
 };
 
 enum SyncMenuItem { kInTimeItem, kSnapItem, kGridCaption, kGrid4, kGrid8, kGrid16, kGrid32, kGrid64, kTripletItem };
@@ -8132,8 +8134,10 @@ double ShareApart(const Picture& one, const Picture& other) {
 
 /// In each layout, on 732 from a project with line 4's TAP at 3 % of its loop of 1/2 (a number, kept at 120 without
 /// notes, as 0.6 and 0.7 keep an edit): the menu opens and changes nothing; the grid's step goes into the view's state;
-/// In time and Snap to grid are one step of Undo each and say what they did. Pictures of the menu and of what is said
-/// are left in the folder for the author (G12).
+/// In time and Snap to grid are one step of Undo each and say what they did. Then (G15, 3.9) a double click on TEMPO
+/// gives the tempo 732 keeps - the factory's, not 120 - and the preset's menu reverts it to the factory, one step each;
+/// in Compact "The factory's value" on TIME gives the factory's note back, and a note that does not fit at the tempo
+/// (3.5) is named in TIME's tip. Pictures are left in the folder for the author (G12).
 void CheckSyncMenu(Module& module, HostContext& host, const Paths& paths) {
     const int rhythm = PlaceOfName("732");
     ud::Patch tapped = ud::kPedalPatches.patch[rhythm];
@@ -8253,6 +8257,7 @@ void CheckSyncMenu(Module& module, HostContext& host, const Paths& paths) {
         EditedIn(timed, &timed_edits);
         const bool taps_kept = timed_edits.size() == 1 && timed_edits[0].second.band[3].tap == 3.0f;   // In time keeps TAPs
         const bool in_time = timed != initial && notes && TakeFloat(tempo.data()) != 120.0f && taps_kept;
+        const float design_bpm = tempo.size() == 28 ? TakeFloat(tempo.data()) : 0.0f;   // 732's, the factory's
         const Picture said = PictureOf(child, false);
         save("in_time", said);
         const bool said_in_time = paper != CLR_INVALID && ColourAt(said, layout.notice_x, layout.notice_y) == paper;
@@ -8270,6 +8275,56 @@ void CheckSyncMenu(Module& module, HostContext& host, const Paths& paths) {
         const bool said_snap = ColourAt(snap_said, layout.notice_x, layout.notice_y) == paper;
         let_time_pass(130);
         const bool snap_undone = ctrl_z() && plugin.State() == initial;
+
+        // A double click on TEMPO: the tempo the preset keeps - for 732 the factory's - not 120; one step of Undo.
+        DoubleClickAt(child, layout.tempo_x, layout.tempo_y);
+        const auto doubled = TempoIn(plugin.State(), 732);
+        const bool kept_tempo = doubled.size() == 28 && design_bpm != 0.0f && TakeFloat(doubled.data()) == design_bpm;
+        view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0);          // whatever the click may have opened
+        const bool tempo_undone = ctrl_z() && plugin.State() == initial;
+
+        // The preset's own menu, the fourth item: "Revert to factory" - the factory's patch, tempo and notes; one step.
+        RightClickAt(child, layout.name_x, layout.name_y);
+        save("revert_menu", PictureOf(child, false));
+        const int row = layout.mode == 0 ? 20 : 24;
+        ClickAt(child, std::min(layout.name_x + 40, layout.width - 60), layout.name_y + 3 + 3 * row + row / 2);
+        const bool reverted = EditedIn(plugin.State()) == 0;
+        const bool revert_undone = ctrl_z() && plugin.State() == initial;
+
+        // Compact: "The factory's value" on line 1's TIME (the head of its group of eight) - the factory's note 1/2, not
+        // its milliseconds alone; one step. Then the line on a whole note: 2000 ms at 120 fits the group's 5890 ms, 6000
+        // at 40 does not - it plays halved, and TIME's tip says so (a longer tip than the plain one).
+        bool factory_note = true, factory_undone = true, half_tip = true;
+        if (layout.mode == 0) {
+            RightClickAt(child, CellX(0), CellY(kTimeRow));
+            const POINT factory_item = MenuItemOf(CellX(0), CellY(kTimeRow), kControls, kControls + 2);
+            save("factory_value_menu", PictureOf(child, false));
+            ClickAt(child, factory_item.x, factory_item.y);
+            const auto restored = TempoIn(plugin.State(), 732);
+            factory_note = restored.size() == 28 && restored[4] == kHalf;
+            factory_undone = ctrl_z() && plugin.State() == initial;
+            DoubleClickAt(child, CellX(0), CellY(kTimeRow));
+            ClickAt(child, NoteX(1), NoteY(1));                        // the whole note
+            const auto tip_share = [&](const char* name) {
+                SendMessageW(child, WM_MOUSEMOVE, 0, MAKELPARAM(CellX(0), CellY(kTimeRow)));
+                const Picture plain = PictureOf(child, false);
+                Sleep(400);
+                let_time_pass(1);
+                const Picture tipped = PictureOf(child, false);
+                save(name, tipped);
+                SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+                SendMessageW(child, WM_MOUSEMOVE, 0, MAKELPARAM(5, 5));
+                return ShareApart(plain, tipped);
+            };
+            const double fits = tip_share("time_tip_fits");
+            TurnWheelAt(child, kTempoX, kWholeY, -80);                 // 120 -> 40
+            const double halved = tip_share("time_tip_half");
+            DoubleClickAt(child, CellX(0), CellY(kTimeRow));
+            save("notes_half", PictureOf(child, false));
+            view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0);
+            half_tip = fits > 0.0 && halved > 1.3 * fits;
+            Note("TIME's tip on a whole note: %.4f of the window at 120 BPM, %.4f at 40", fits, halved);
+        }
 
         // The tip over Host sync (it names the right click): it comes after 350 ms of the clock; a picture for the author.
         SendMessageW(child, WM_MOUSEMOVE, 0, MAKELPARAM(layout.x, layout.y));
@@ -8290,6 +8345,12 @@ void CheckSyncMenu(Module& module, HostContext& host, const Paths& paths) {
                "said (%d), one Ctrl+Z (%d); the tip over Host sync (%d); Host sync still off (%d); nothing left (%d)",
                layout.name, opens, escapes, eighth, eighth_triplet, sixteenth_triplet, sixteenth, patch_kept, in_time, said_in_time,
                time_said_gone, in_time_undone, snapped, said_snap, snap_undone, tip, sync_off, gone);
+        Report(kept_tempo && tempo_undone && reverted && revert_undone && factory_note && factory_undone && half_tip,
+               "G15 %s: a double click on TEMPO gives 732's own tempo %.2f, not 120 (%d), one Ctrl+Z (%d); the preset's menu, "
+               "Revert to factory: the factory's patch, tempo and notes (%d), one Ctrl+Z (%d); Compact alone: The factory's value on "
+               "TIME gives the factory's note 1/2 (%d), one Ctrl+Z (%d), a whole note at 40 BPM named halved in TIME's tip (%d)",
+               layout.name, static_cast<double>(design_bpm), kept_tempo, tempo_undone, reverted, revert_undone, factory_note,
+               factory_undone, half_tip);
     }
 }
 
