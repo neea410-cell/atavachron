@@ -9423,7 +9423,7 @@ class TapView final : public EditorSurface {
     enum class Drag : std::uint8_t { None, Level, ListBar, Value, Choice, Node, Connect, ControlBar, Range, Grip, Note, Tempo, Motion, Morph, Expression };
     /// What an item of a menu does.
     enum class Action : std::uint8_t { None, Choose, Assign, Release, Factory, Revert, SwitchOn, Listen, WholeRange, Zoom, SwitchView, ToggleTooltips, ToggleFlow, Palette, Save, SaveAs, Rename, Clear, Tools, Lock, History, Number, About,
-                                       InTime, Snap, Grid, Triplet };
+                                       InTime, Snap, Grid, Triplet, Notes, NoNote };
     struct Item {
         wchar_t text[64] = {};
         Action action = Action::None;
@@ -12701,6 +12701,13 @@ class TapView final : public EditorSurface {
             numeric_menu_ = HitAt(x, y);
             Add(L"Enter value...   Ctrl+click", Action::Number, 0, !Blocked(numeric_menu_));
         }
+        // TIME, TAP and SPEED: a note or a number, from here in every layout (UI-02, the author's decision 22.12.2026) -
+        // the notes' list, and the number the note comes to now, which lets go of the note.
+        if (CanBeNote(field)) {
+            Add(L"Notes...", Action::Notes, 0);
+            Add(field == Field::Time ? L"Milliseconds" : field == Field::Tap ? L"Percent" : L"Free speed", Action::NoNote, 0,
+                NoteAt(band, field) != 0);
+        }
         ShowMenu(x, y);
     }
 
@@ -12961,6 +12968,12 @@ class TapView final : public EditorSurface {
                 break;
             case Action::Factory:
                 plugin_.StoredInWindow(menu_.band, menu_.field);
+                break;
+            case Action::Notes:
+                OpenNotes(menu_.band, menu_.field);
+                return;
+            case Action::NoNote:
+                plugin_.NoteInWindow(menu_.band, menu_.field, 0);
                 break;
             case Action::Revert:
                 plugin_.RevertInWindow(item.value);
@@ -14951,6 +14964,8 @@ class TapView final : public EditorSurface {
             case Action::Assign: return L"Map this parameter to a host automation control.";
             case Action::Release: return L"Remove the control assignment and keep the current value.";
             case Action::Factory: return L"Restore the saved value of this parameter.";
+            case Action::Notes: return L"Choose a note value: it follows the tempo.";
+            case Action::NoNote: return L"Use a plain value instead of the note. It stays as it sounds now.";
             case Action::Tools: return L"Compare or copy sounds without changing global output.";
             case Action::Lock: return item.value ? L"Override the preset without writing into the bank." : L"Restore this preset's own values.";
             case Action::History: return item.value < 0 ? L"Undo through this change." : L"Redo through this change.";
@@ -14994,7 +15009,7 @@ class TapView final : public EditorSurface {
         }
         if (OnNumber(hit, mouse_x_, mouse_y_)) {
             return {ValueBox(hit), hit.spot == Spot::Cell && CanBeNote(hit.field)
-                ? L"Click to type. Double-click for notes." : L"Click to type. Drag right or up to increase, left or down to decrease."};
+                ? L"Click to type. Double-click or right-click for notes." : L"Click to type. Drag right or up to increase, left or down to decrease."};
         }
         switch (hit.spot) {
             case Spot::Previous:
