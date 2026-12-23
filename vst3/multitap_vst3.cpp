@@ -1881,7 +1881,12 @@ bool GroupSounds(const ud::Patch& patch, int head) {
 /// dotted, 1/2: the loop and every TAP in it stay on notes. A loop in milliseconds goes smoothly, by up to twice.
 constexpr double kDelaySteps[] = {0.5, 0.75, 1.0, 1.5, 2.0};
 constexpr int kDelayStepAsKept = 2;
-int DelayStepOf(float offset) { return Within(static_cast<int>(std::floor((static_cast<double>(offset) + 1.0) * 2.5)), 0, 4); }
+/// A step begins at its left edge: 20 % of the way is the second already, 40, 60 and 80 % likewise (R-36). The offset comes from
+/// a position in float, so that an edge can be a hair to the left of itself.
+int DelayStepOf(float offset) {
+    constexpr double kHair = 1e-6;
+    return Within(static_cast<int>(std::floor((static_cast<double>(offset) + 1.0) * 2.5 + kHair)), 0, 4);
+}
 
 /// The note of the list `wholes` whole notes long; 0: none.
 int NoteOfWholes(double wholes) {
@@ -2973,27 +2978,35 @@ bool ReadNames(Steinberg_IBStream* stream, Kept& kept) {
     return true;
 }
 
-/// The marks EXP by preset (EP01, 0.8) from the settings `rest`: the record behind those this version writes before it.
-/// False: none, `marks` untouched.
-bool TakeMarks(const std::vector<unsigned char>& rest, std::uint16_t* marks) {
+/// The marks EXP by preset (EP01, 0.8) from the settings `rest`, which end in EX01: the record behind those this version writes
+/// before it. None: a project of 0.7 or before, EX01 right behind them. Damaged: something else stands there, or a record that
+/// does not come out at EX01 or another record's name - `marks` untouched then, too (R-35).
+enum class MarksRecord { None, Read, Damaged };
+MarksRecord TakeMarks(const std::vector<unsigned char>& rest, std::uint16_t* marks) {
     const auto is = [&](std::size_t at, const char* name) { return rest.size() >= at + 4 && std::memcmp(rest.data() + at, name, 4) == 0; };
+    const std::size_t end = rest.size() - kExpressionBytes;
     std::size_t at = is(0, "AB01") ? kCompareBytes : 0;
     if (at != 0 && is(at, "MR01")) at += kMorphBytes;
     if (is(at, "SC01")) at += 8;
     if (is(at, "MS01")) at += kBarsBytes;
-    if (!is(at, "EP01") || rest.size() < at + kMarksHeadBytes) {
-        return false;
+    if (at == end) {
+        return MarksRecord::None;
+    }
+    if (!is(at, "EP01") || at + kMarksHeadBytes > end) {
+        return MarksRecord::Damaged;
     }
     const std::uint32_t count = TakeNumber(rest.data() + at + 4);
-    if (count > static_cast<std::uint32_t>(kPlaces) || rest.size() < at + kMarksHeadBytes + count * kMarksEntryBytes) {
-        return false;
+    const std::size_t entries = at + kMarksHeadBytes, behind = entries + static_cast<std::size_t>(count) * kMarksEntryBytes;
+    const auto capital = [&](std::size_t sign) { return rest[sign] >= 'A' && rest[sign] <= 'Z'; };
+    if (count > static_cast<std::uint32_t>(kPlaces) || behind > end || (behind != end && !(capital(behind) && capital(behind + 1)))) {
+        return MarksRecord::Damaged;
     }
     for (std::uint32_t index = 0; index < count; ++index) {
-        const std::uint32_t entry = TakeNumber(rest.data() + at + kMarksHeadBytes + index * kMarksEntryBytes);
+        const std::uint32_t entry = TakeNumber(rest.data() + entries + index * kMarksEntryBytes);
         const int place = PlaceOfNumber(static_cast<int>(entry & 0xFFFFu));
         if (place >= 0) marks[place] = static_cast<std::uint16_t>(kMarksOwn | (entry >> 16 & (kMarksOwn - 1u)));
     }
-    return true;
+    return MarksRecord::Read;
 }
 
 /// False, and `kept` untouched, when the stream holds something else or a patch the list does not have. Of a version 4
@@ -3054,8 +3067,11 @@ bool ReadState(Steinberg_IBStream* stream, Kept& kept) {
                     const float position = TakeFloat(record + 4);
                     read.expression = position >= 0.0f && position <= 1.0f ? position : 0.5f;
                     read.expression_morph = (TakeNumber(record + 8) & kExpressionMorphBit) != 0;
-                    if (!TakeMarks(rest, read.expression_marks)) {
-                        const unsigned marks = TakeNumber(record + 8) & (kMarksOwn - 1u);
+                    const MarksRecord by_preset = TakeMarks(rest, read.expression_marks);
+                    const unsigned marks = TakeNumber(record + 8) & (kMarksOwn - 1u);
+                    if (by_preset == MarksRecord::Damaged) {        // EX01's are the marks of the preset that plays: its alone
+                        read.expression_marks[read.place] = static_cast<std::uint16_t>(marks == FirstMarks(read.place, read.scene) ? 0u : kMarksOwn | marks);
+                    } else if (by_preset == MarksRecord::None) {
                         for (int place = 0; place < kPlaces; ++place) {
                             const bool from_the_start = !IsUser(place) && ExpressionDefaultOf(NumberOf(place)) != nullptr;
                             read.expression_marks[place] = static_cast<std::uint16_t>(marks != 0 && !from_the_start ? kMarksOwn | marks : 0u);
@@ -4240,6 +4256,9 @@ class Plugin {
     static constexpr int kStripTabs = 6;
     int strip_tab() const { return strip_tab_; }
     void set_strip_tab(int tab) { strip_tab_ = tab; }
+    /// The view's state brought a strip (SetControllerState): a window that is open goes there at its next tick (R-33).
+    bool strip_given() const { return strip_given_.load(std::memory_order_relaxed); }
+    void StripFollowed() { strip_given_.store(false, std::memory_order_relaxed); }
 
     // Only an explicit load from the editor reads the saved sound. A/B and history install
     // snapshots instead, and automation of the host's Patch parameter is not a browser click.
@@ -5412,6 +5431,7 @@ class Plugin {
         plugin.grid_denominator_ = denominator;
         plugin.grid_triplet_ = triplet;
         plugin.set_strip_tab(strip);
+        plugin.strip_given_.store(true, std::memory_order_relaxed);
         if (wheel != plugin.mod_wheel() || !wheel) plugin.SetModWheel(wheel);
         return Steinberg_kResultOk;
     }
@@ -7292,6 +7312,7 @@ class Plugin {
     bool tooltips_ = true;                         // editor preference, not an audio parameter
     float view_zoom_[5] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};     // indexed by UiMode, UI thread only
     int strip_tab_ = 0;                             // the strip under the window: closed, or its tab; UI thread only
+    std::atomic<bool> strip_given_{false};          // ... from a view's state, for an open window to follow
     std::atomic<int> shown_level_{kLevelZeroStep};
     std::atomic<float> shown_position_[kControls];
     std::atomic<double> by_cc_shown_[2] = {{1.0}, {1.0}};  // where the host's CC70 and CC71 stand, as told the controller
@@ -7767,6 +7788,17 @@ struct EditorLayout {
         const float by_height = static_cast<float>(h) / (static_cast<float>(content_height + bottom_margin) * base_scale);
         // Use the side the user moved further, even when the frame moves only horizontally or vertically.
         return ZoomWithin(std::fabs(by_width - from) >= std::fabs(by_height - from) ? by_width : by_height);
+    }
+
+    /// Whether a window of `size` lies within w x h; a few pixels short are a host's rounding, not less room.
+    static bool Fits(const Steinberg_ViewRect& size, int w, int h) { return size.right <= w + 4 && size.bottom <= h + 4; }
+    /// The zoom for w x h that a host has given - not more than fits, down to the smallest (R-34).
+    float ZoomInside(int w, int h, float base_scale, float from) const {
+        float zoom = ZoomFor(w, h, base_scale, from);
+        while (zoom > kZoomLeast && !Fits(SizeAt(base_scale * zoom), w, h)) {
+            zoom = ZoomWithin(zoom - 1.0f / kZoomSteps);
+        }
+        return zoom;
     }
 };
 
@@ -9495,6 +9527,7 @@ class EditorSurface {
     virtual bool KeyUp(int code, int modifiers) const = 0;
 
     void Tick() {
+        FollowStrip();                              // the strip as a view's state given meanwhile has it (R-33)
         plugin_.FollowMidiPlace();                  // a preset MIDI chose (0.8)
         plugin_.SyncAppliedMorph();                 // Morph where the host's lane has taken the processor
         const EditorState::Changes changes = state_.Poll(plugin_);
@@ -9517,6 +9550,7 @@ class EditorSurface {
     EditorSurface(EditorHost& host, Plugin& plugin, EditorState& state) : host_(host), plugin_(plugin), state_(state) {}
     ~EditorSurface() = default;                     // the concrete surface is owned by value, not by a base pointer
     virtual void OnTick(bool place_changed) = 0;
+    virtual void FollowStrip() = 0;
 
     EditorHost& host_;
     Plugin& plugin_;
@@ -11345,6 +11379,19 @@ class TapView final : public EditorSurface {
         if (Strip()) plugin_.set_strip_tab(page + 1);
         hover_ = Hit{};
         Redraw();
+    }
+    /// A view's state was given to the plug-in while the window is open: the strip goes where it says - the host is asked for the
+    /// room, and may refuse it -, and what the project keeps is then what is shown. No step of Undo. While the mouse is down
+    /// or something is typed it waits.
+    void FollowStrip() override {
+        if (!plugin_.strip_given() || drag_ != Drag::None || Typing()) return;
+        plugin_.StripFollowed();
+        const int tab = plugin_.strip_tab();
+        if (tab == (Strip() ? Page() + 1 : 0)) return;
+        CloseMenu();
+        if (tab != 0) ShowPage(tab - 1);
+        if (Strip() != (tab != 0)) OpenStrip(tab != 0);
+        plugin_.set_strip_tab(Strip() ? Page() + 1 : 0);
     }
     /// The Macros button (UI-04): Macros, wherever the strip stands - and closed from there.
     void MacrosButton() {
@@ -17875,9 +17922,11 @@ class View final : private EditorHost {
         if (size == nullptr) {
             return Steinberg_kInvalidArgument;
         }
-        // The host's size - after checkSizeConstraint() one of the window's own - says the zoom.
+        // The host's size - after checkSizeConstraint() one of the window's own, else whatever it has - says the zoom.
         const int width = size->right - size->left, height = size->bottom - size->top;
-        view.ApplyZoom(view.ZoomFor(width, height, view.zoom_));
+        view.given_width_ = width;
+        view.given_height_ = height;
+        view.ApplyZoom(view.surface_->Layout().ZoomInside(width, height, view.base_scale_, view.zoom_));
         view.ResizeWindow(width, height);
         return Steinberg_kResultOk;
     }
@@ -18317,6 +18366,7 @@ class View final : private EditorHost {
         const bool accepted = same_size || !frame_ || frame_->lpVtbl->resizeView(frame_, AsPlugView(), &size) == Steinberg_kResultTrue;
         if (accepted && Shown()) {
             old->Finish();
+            shrunk_to_ = 0.0f;
             plugin_.RememberView(mode, old->Mode());
             plugin_.set_view_zoom(mode, zoom_);
             size = Size();
@@ -18370,10 +18420,16 @@ class View final : private EditorHost {
             return;
         }
         Steinberg_ViewRect size = SizeAt(zoom);
+        given_width_ = given_height_ = 0;
         if (frame_ != nullptr && frame_->lpVtbl->resizeView(frame_, AsPlugView(), &size) != Steinberg_kResultTrue) {
             return;
         }
-        ApplyZoom(zoom);
+        shrunk_to_ = 0.0f;                          // the user's own zoom from now on
+        if (given_height_ > 0 && !EditorLayout::Fits(SizeAt(zoom), given_width_, given_height_)) {
+            size = Size();                          // it gave less: onSize() has set the zoom that fits
+        } else {
+            ApplyZoom(zoom);
+        }
         ResizeWindow(size.right, size.bottom);
     }
 
@@ -18387,8 +18443,9 @@ class View final : private EditorHost {
     }
 
     /// The strip under the layout (UI-03): the window grows by it at the same zoom, or gives the room back. A host that
-    /// gives no room has the same strip over the layout's lower part (UI-04); one that takes none back leaves it open. The
-    /// host may ask for the size, or give it, before resizeView() returns.
+    /// gives no room has the same strip over the layout's lower part (UI-04); one that takes none back leaves it open. One that
+    /// gives some of the room (R-34) has the whole window smaller, within it, until the strip is closed. The host may ask for the
+    /// size, or give it, before resizeView() returns.
     bool AskStrip(bool open) override {
         if (open == strip_) {
             return true;
@@ -18402,15 +18459,29 @@ class View final : private EditorHost {
             RepaintAll();
             return true;
         }
+        const Steinberg_ViewRect before = Size();
+        const float old_zoom = zoom_;
+        const int old_width = told_width_, old_height = told_height_;
+        if (!open && zoom_ == shrunk_to_) {
+            ApplyZoom(shrunk_from_);                // as large as it was before the strip
+        }
         strip_ = strip_room_ = open;
         Steinberg_ViewRect size = Size();
-        const int old_width = told_width_, old_height = told_height_;
-        if (frame_ != nullptr && frame_->lpVtbl->resizeView(frame_, AsPlugView(), &size) != Steinberg_kResultTrue) {
+        given_width_ = given_height_ = 0;
+        const bool accepted = frame_ == nullptr || frame_->lpVtbl->resizeView(frame_, AsPlugView(), &size) == Steinberg_kResultTrue;
+        const bool no_room = accepted && open && given_height_ > 0
+            && (given_height_ <= before.bottom || !EditorLayout::Fits(Size(), given_width_, given_height_));
+        if (!accepted || no_room) {
             strip_ = true;
             strip_room_ = !open;
+            ApplyZoom(old_zoom);
             told_width_ = old_width;
             told_height_ = old_height;
             size = Size();
+            if (no_room && (given_width_ != size.right || given_height_ != size.bottom)) {
+                frame_->lpVtbl->resizeView(frame_, AsPlugView(), &size);       // what it gave is not the window's: its old size again
+                size = Size();
+            }
             if (Shown()) {
                 ResizeWindow(size.right, size.bottom);
                 RepaintAll();
@@ -18420,6 +18491,8 @@ class View final : private EditorHost {
             }
             return open;
         }
+        shrunk_from_ = old_zoom;
+        shrunk_to_ = open && zoom_ < old_zoom ? zoom_ : 0.0f;
         plugin_.set_strip_tab(open ? state_.strip_page + 1 : 0);
         size = Size();
         told_width_ = size.right;
@@ -19482,6 +19555,8 @@ class View final : private EditorHost {
     float base_scale_ = 1.0f;
     bool scale_named_ = false;                      // by the host: then its word counts, not the window's
     int told_width_ = 0, told_height_ = 0;          // the size the host was given last
+    int given_width_ = 0, given_height_ = 0;        // ... and the one it gave (onSize); 0: none since it was asked
+    float shrunk_from_ = 0.0f, shrunk_to_ = 0.0f;   // the zoom before the strip had to make do with less room, and with it; 0: it had not
 
     EditorState state_;
 #if defined(_WIN32)
