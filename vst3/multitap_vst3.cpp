@@ -1893,9 +1893,10 @@ int NoteOfWholes(double wholes) {
     return 0;
 }
 
-/// The note a loop on `note` plays where Delay Time - the macro's, Expression's, or both - has moved it from `kept_ms` to
-/// `heard_ms`; 0: a length the list has no note for.
-int HeardNote(int note, float kept_ms, float heard_ms) {
+/// The note a loop on `note`, halved `halvings` times to fit its memory (HalvingsOf), plays where Delay Time - the macro's,
+/// Expression's, or both - has moved it from `kept_ms` to `heard_ms`; 0: a length the list has no note for. Not moved, it is
+/// the note as it is set, halved or not.
+int HeardNote(int note, int halvings, float kept_ms, float heard_ms) {
     if (note == 0 || kept_ms <= 0.0f || heard_ms == kept_ms) {
         return note;
     }
@@ -1903,7 +1904,7 @@ int HeardNote(int note, float kept_ms, float heard_ms) {
     for (const double by_macro : kDelaySteps) {
         for (const double by_pedal : kDelaySteps) {
             if (std::fabs(ratio / (by_macro * by_pedal) - 1.0) < 1e-4) {
-                return NoteOfWholes(NoteWholes(note) * by_macro * by_pedal);
+                return NoteOfWholes(std::ldexp(NoteWholes(note), -halvings) * by_macro * by_pedal);
             }
         }
     }
@@ -2440,6 +2441,7 @@ struct EditPoint {
 };
 struct EditStep {
     bool background = false, navigation = false;
+    bool pedal = false;                             // the step put Expression in its middle (Save as): Undo gives its place back
     EditPoint before, after;
     std::wstring title;
 };
@@ -4099,31 +4101,38 @@ class Plugin {
     }
     BankResult bank_result() const { return bank_result_; }
 
-    // Capture the original, including audible macro offsets, before the picker can refresh
+    // Capture the original as it is heard, with what the macros and Expression do to it, before the picker can refresh
     // the source from disk. The destination gets its own concurrency check at selection.
     UserSlot CaptureForSave(int from) const {
         UserSlot captured{true, DraftName(from), bank_view_[from], tempo_view_[from]};
         if (from == shown_place()) {
-            // A loop on a note that Delay Time has moved (0.8) is kept as it sounds: on the note it plays, or in
-            // milliseconds where the list has none; the TAPs of its group in per cent of it.
             const double bpm = ShownBpm(from);
-            ud::Patch heard = Resolve(captured.patch, captured.tempo, bpm, from);
-            const ud::Patch resolved = heard;
-            PreviewMacros(heard, captured.tempo, from);
-            PreviewMacros(captured.patch, captured.tempo, from);
-            for (int band = 0; band < ud::kBands; ++band) {
-                const float kept_ms = resolved.band[band].time_ms, heard_ms = heard.band[band].time_ms;
-                if (captured.tempo.time[band] == 0 || ud::GroupHead(captured.patch, band) != band || heard_ms == kept_ms) {
+            const ud::Patch raw = captured.patch;
+            const ud::Patch kept = Resolve(raw, captured.tempo, bpm, from);
+            const Tempo notes = captured.tempo;
+            captured.patch = kept;
+            ShapeAsHeard(captured.patch, notes, from);
+            for (int head = 0; head < ud::kBands; ++head) {
+                if (ud::GroupHead(raw, head) != head) {
                     continue;
                 }
-                const int note = HeardNote(captured.tempo.time[band], kept_ms, heard_ms);
-                const double note_ms = std::ldexp(NoteMs(note, bpm), -HalvingsToFit(NoteMs(note, bpm), LongestTimeMs(captured.patch, band)));
-                captured.tempo.time[band] = static_cast<std::uint8_t>(note != 0 && std::fabs(note_ms - heard_ms) < 0.01 ? note : 0);
-                captured.patch.band[band].time_ms = heard_ms;
-                for (int member = band; member <= ud::GroupEnd(captured.patch, band); ++member) {
-                    if (captured.tempo.tap[member] != 0) {
+                const float heard_ms = captured.patch.band[head].time_ms;
+                const bool moved = heard_ms != kept.band[head].time_ms;
+                // A loop on a note that nothing has moved keeps its note, and its milliseconds of when that was set; one that
+                // Delay Time has moved (0.8) goes onto the note it plays, or to milliseconds where the list has none.
+                if (notes.time[head] != 0 && !moved) {
+                    captured.patch.band[head].time_ms = raw.band[head].time_ms;
+                } else if (notes.time[head] != 0) {
+                    const int note = HeardNote(notes.time[head], HalvingsOf(raw, notes, bpm, head), kept.band[head].time_ms, heard_ms);
+                    const bool plays_it = note != 0 && std::fabs(NoteMs(note, bpm) - heard_ms) < 0.01 && NoteMs(note, bpm) <= LongestTimeMs(raw, head);
+                    captured.tempo.time[head] = static_cast<std::uint8_t>(plays_it ? note : 0);
+                }
+                // The TAPs on notes likewise: in a loop that has moved they are where they sound, in per cent of it.
+                for (int member = head; member <= ud::GroupEnd(raw, head); ++member) {
+                    if (notes.tap[member] != 0 && moved) {
                         captured.tempo.tap[member] = 0;
-                        captured.patch.band[member].tap = heard.band[member].tap;
+                    } else if (notes.tap[member] != 0) {
+                        captured.patch.band[member].tap = raw.band[member].tap;
                     }
                 }
             }
@@ -4140,7 +4149,10 @@ class Plugin {
         bank_result_ = ChangeBank(bank_path_, bank_known_, UserIndex(to), seen ? *seen : SaveBase(to),
                                   BankAction::Save, request, bank, bank_stamp_);
         if (bank_result_ != BankResult::Ok) return false;
-        if (from == shown_place()) SetupMacros(false);
+        if (from == shown_place()) {                // their doing is in the patch now: not a second time
+            SetupMacros(false);
+            CentreExpression();
+        }
         const unsigned marks = MarksOf(from, scene_[from], expression_marks_[from]);
         LeaveShow(from);
         SetMarks(to, marks);                        // the preset's pedal goes with it - in this project: the bank keeps none
@@ -4315,9 +4327,10 @@ class Plugin {
     /// Expression -> Morph (0.7), as the window has it: the switch, and whether it moves Morph now (both ends).
     bool expression_morph() const { return expression_morph_; }
     bool ExpressionMorphShown() const { return expression_morph_ && compare_.morph.Ready(); }
-    /// The switch: a step of Undo, the project changed. It moves no sound (EX-01, the author's report of 23.12.2026): switched
-    /// on with both ends, Expression goes to where Morph stands; switched off, to its middle, where it shapes nothing - Morph
-    /// stays in both. The pedal, or its lane, takes over from there.
+    /// The switch: a step of Undo, the project changed. It does not move Morph (EX-01, the author's report of 23.12.2026):
+    /// switched on with both ends, Expression goes to where Morph stands; switched off, to its middle, where it shapes nothing -
+    /// Morph stays in both. The pedal, or its lane, takes over from there. The sound may change (R-31, taken so by the author on
+    /// 23.12.2026): what Expression did by its marks goes when it is switched on.
     void ToggleExpressionMorph() {
         BeginStep(L"Expression to Morph");
         const bool led = ExpressionMorphShown();
@@ -4325,7 +4338,7 @@ class Plugin {
         HandMorphOver(led, 0.5f, [this] { Post(-1, false); });
         ParamValuesChanged();                       // the texts of Expression and Morph say who moves Morph
     }
-    /// Who moves Morph has changed (`led`: Expression did until now): Expression is put where nothing jumps - on Morph's
+    /// Who moves Morph has changed (`led`: Expression did until now): Expression is put where Morph does not jump - on Morph's
     /// place when it moves Morph from now on, on `resting` when it no longer does. `post` hands the switch to the audio
     /// thread. The processor has the switch and the value that goes with it before any block can play one with the other's
     /// meaning: the value first when the switch goes off (while it is on, only a point of a lane moves Morph), last when it
@@ -4360,6 +4373,22 @@ class Plugin {
             return;
         }
         Gesture(kExpressionParameter, position, begin, end);
+    }
+    /// Whether Expression shapes the shown preset now: it has marks, stands off its middle and does not move Morph.
+    bool ExpressionShapes() const { return !ExpressionMorphShown() && shown_expression() != 0.5f && expression_plan(shown_place()).marks != 0; }
+    /// Expression put in its middle once what it did is in the patch (Save as), as the macros are (SetupMacros): one gesture the
+    /// host hears, and part of the step - Undo gives it its place back. A pedal, or its lane, goes on from there: moved again,
+    /// it moves the sound that was kept.
+    void CentreExpression() {
+        if (!ExpressionShapes()) return;
+        BeginStep(L"Center Expression");
+        step_.pedal = true;
+        PutExpression(0.5f);
+    }
+    /// The processor has the value before the host gives it back: nothing sounds with the new patch and the old value.
+    void PutExpression(float position) {
+        wanted_expression_.store(position, std::memory_order_relaxed);
+        ExpressionInWindow(position, true, true);
     }
     /// The mark EXP of a macro in the shown preset, set or taken back - in every preset alike (decision 24): a step of Undo,
     /// kept with the project.
@@ -4514,6 +4543,14 @@ class Plugin {
         for (int i = 0; i < kControls; ++i) positions[i] = shown_position(i);
         ShapeVoices(patch, tempo, place, assignment_, positions);
     }
+    /// What is heard of the shown preset, its notes worked out (Resolve): the macros' doing, then Expression's - unless that
+    /// moves Morph. One rule for what the window shows, what Save as keeps and, in ReloadPlaying, what plays (R-30).
+    void ShapeAsHeard(ud::Patch& patch, const Tempo& tempo, int place) const {
+        PreviewMacros(patch, tempo, place);
+        if (!ExpressionMorphShown()) {
+            ShapeExpression(patch, tempo, place, expression_plan(place), shown_expression());
+        }
+    }
     // Mapping never takes a host lane away from a manual assignment. Centering is
     // one undoable action. Keep host IDs even when the preset changes the recipe.
     void SetupMacros(bool map, int only = -1) {
@@ -4560,15 +4597,13 @@ class Plugin {
         latch_.Give();
         compare_.hold.Apply(now.patch);
         if (!now.playing) {
-            PreviewMacros(now.patch, now.tempo, now.place);
-            if (!ExpressionMorphShown()) {
-                ShapeExpression(now.patch, now.tempo, now.place, expression_plan(now.place), shown_expression());
-            }
+            ShapeAsHeard(now.patch, now.tempo, now.place);
         }
         if (AnyNote(now.tempo)) {
             const ud::Patch kept = Resolve(bank_view_[now.place], now.tempo, now.bpm, now.place);
             for (int band = 0; band < ud::kBands; ++band) {
-                now.heard_note[band] = static_cast<std::uint8_t>(HeardNote(now.tempo.time[band], kept.band[band].time_ms, now.patch.band[band].time_ms));
+                now.heard_note[band] = static_cast<std::uint8_t>(HeardNote(now.tempo.time[band], HalvingsOf(bank_view_[now.place], now.tempo, now.bpm, band),
+                                                                           kept.band[band].time_ms, now.patch.band[band].time_ms));
             }
         }
         now.edited |= OffsetActive();
@@ -4891,7 +4926,7 @@ class Plugin {
         }
         // A host program change in the middle of a drag is not an editor preset selection.
         if (a.current.place != b.current.place && !step_.navigation) return;
-        if (a.output == b.output && a.bypass == b.bypass && a.expression_morph == b.expression_morph && a.mod_wheel == b.mod_wheel
+        if (!step_.pedal && a.output == b.output && a.bypass == b.bypass && a.expression_morph == b.expression_morph && a.mod_wheel == b.mod_wheel
             && a.marks == b.marks
             && a.compare.side_b == b.compare.side_b
             && a.compare.hold.Same(b.compare.hold) && SameSound(a.compare.other, b.compare.other)
@@ -4991,6 +5026,7 @@ class Plugin {
         if (replaying_ || pending_ || (redo ? !CanRedo() : !CanUndo())) return false;
         SyncAppliedMorph();                         // first where the processor's Morph is: what plays now
         const auto& step = history_[redo ? cursor_++ : --cursor_];
+        if (step.pedal && !ExpressionMorphShown()) PutExpression(redo ? 0.5f : step.before.expression);
         RestorePoint(redo ? step.after : step.before, redo ? step.before : step.after, step.background, true);
         ++history_revision_;
         return true;
@@ -12017,9 +12053,11 @@ class TapView final : public EditorSurface {
 
     /// The longest DELAY TIME of the group a band is in.
     float Longest(int band) const { return LongestTimeMs(state_.seen.patch, ud::GroupHead(state_.seen.patch, band)); }
-    /// How many times the note of a band's TIME - its group's head's - is halved to fit at the tempo of now (3.5).
+    /// How many times the note of a band's TIME - its group's head's - is halved to fit at the tempo of now (3.5); 0 where
+    /// Delay Time has moved it: the note shown is then the one that plays, whole.
     int TimeHalvings(int band) const {
-        return HalvingsOf(state_.seen.patch, state_.seen.tempo, state_.seen.bpm, ud::GroupHead(state_.seen.patch, band));
+        return NoteShownAt(band, Field::Time) != NoteAt(band, Field::Time) ? 0
+            : HalvingsOf(state_.seen.patch, state_.seen.tempo, state_.seen.bpm, ud::GroupHead(state_.seen.patch, band));
     }
 
     /// The note a value of the grid is - of the band that owns it (TIME: its group's head) -, 0: a number.
@@ -15556,7 +15594,7 @@ class TapView final : public EditorSurface {
             case Action::About: return L"Version and a quick guide to the controls.";
             case Action::ExpressionMorph:
                 return plugin_.expression_morph() ? L"Give Expression its macros back. Morph stays where it is."
-                    : L"Expression moves Morph instead of the macros: heel A, toe B. Nothing jumps: it starts where Morph is.";
+                    : L"Expression moves Morph instead of the macros: heel A, toe B. Morph stays where it is; what the EXP marks did to the sound goes.";
             case Action::ModWheel: return L"The controller's mod wheel, CC1. While Expression moves Morph it rests.";
             case Action::ToggleFlow: return L"Show signal moving along active routes. Short delays are slowed for clarity.";
             case Action::Number: return L"Type an exact value. Enter to apply, Esc to cancel.";
