@@ -8649,7 +8649,8 @@ void CheckSyncMenu(Module& module, HostContext& host, const Paths& paths) {
 
         // Compact: "The factory's value" on line 1's TIME (the head of its group of eight) - the factory's note 1/2, not
         // its milliseconds alone; one step. Then the line on a whole note: 2000 ms at 120 fits the group's 5890 ms, 6000
-        // at 40 does not - it plays halved, and TIME's tip says so (a longer tip than the plain one).
+        // at 40 does not - it plays halved, and TIME's tip says so (a longer tip than the plain one). R-32: with the pedal at the
+        // heel TIME shows the note that plays, 1/4 - whole, so the plain tip.
         bool factory_note = true, factory_undone = true, half_tip = true;
         if (layout.mode == 0) {
             RightClickAt(child, CellX(0), CellY(kTimeRow));
@@ -8675,11 +8676,18 @@ void CheckSyncMenu(Module& module, HostContext& host, const Paths& paths) {
             const double fits = tip_share("time_tip_fits");
             TurnWheelAt(child, kTempoX, kWholeY, -80);                 // 120 -> 40
             const double halved = tip_share("time_tip_half");
+            const auto pedal_to = [&](double expression) {
+                plugin.controller->lpVtbl->setParamNormalized(plugin.controller, kExpressionParameter, expression);
+                let_time_pass(1);
+            };
+            pedal_to(0.0);
+            const double moved = tip_share("time_tip_moved");
+            pedal_to(0.5);
             DoubleClickAt(child, CellX(0), CellY(kTimeRow));
             save("notes_half", PictureOf(child, false));
             view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0);
-            half_tip = fits > 0.0 && halved > 1.3 * fits;
-            Note("TIME's tip on a whole note: %.4f of the window at 120 BPM, %.4f at 40", fits, halved);
+            half_tip = fits > 0.0 && halved > 1.3 * fits && moved > 0.0 && moved < 1.15 * fits;
+            Note("TIME's tip on a whole note: %.4f of the window at 120 BPM, %.4f at 40, %.4f there with the pedal at the heel", fits, halved, moved);
         }
 
         // The tip over Host sync (it names the right click): it comes after 350 ms of the clock; a picture for the author.
@@ -8704,7 +8712,7 @@ void CheckSyncMenu(Module& module, HostContext& host, const Paths& paths) {
         Report(kept_tempo && tempo_undone && reverted && revert_undone && factory_note && factory_undone && half_tip,
                "G15 %s: a double click on TEMPO gives 732's own tempo %.2f, not 120 (%d), one Ctrl+Z (%d); the preset's menu, "
                "Revert to factory: the factory's patch, tempo and notes (%d), one Ctrl+Z (%d); Compact alone: The factory's value on "
-               "TIME gives the factory's note 1/2 (%d), one Ctrl+Z (%d), a whole note at 40 BPM named halved in TIME's tip (%d)",
+               "TIME gives the factory's note 1/2 (%d), one Ctrl+Z (%d), a whole note at 40 BPM named halved in TIME's tip, moved by the pedal not (%d)",
                layout.name, static_cast<double>(design_bpm), kept_tempo, tempo_undone, reverted, revert_undone, factory_note,
                factory_undone, half_tip);
     }
@@ -12279,6 +12287,73 @@ void CheckExpressionSwitch(Module& module, HostContext& host, const Paths& paths
                there_led, lit_led, dimmed_led, counted, dimmed_both, there_after, lit_after, dimmed_after);
     }
 }
+
+/// R-30 (the review of f2fb5b5, 23.12.2026), as a user does it, in Compact with its mouse and keys: 732 from a project with line
+/// 5 alone on 1/8 at 130 (231 ms), the pedal at the toe - its mark makes that 1/4, 462 ms -, Save as ... from the browser, a slot,
+/// a name, Return. The bank has the line on 1/4; the host is told of Expression at 50 % in a gesture that is in order; the slot
+/// shown sounds as before, and so with the values given back to process() as a host does. One Ctrl+Z: 732 with the pedal at the
+/// toe again.
+void CheckSaveAsHeard(Module& module, HostContext& host, const Paths& paths) {
+    ud::Patch alone = ud::kPedalPatches.patch[PlaceOfName("011")];
+    for (int band = 0; band < ud::kBands; ++band) alone.band[band].on = band == 4;
+    alone.band[4].depth = alone.band[4].feedback = alone.band[4].pan = 0.0f;
+    alone.band[4].time_ms = NoteMsAt(0.125, 130.0);
+    alone.direct_level = 0.0f;
+    Stereo click;
+    click.Resize(512 * 150);
+    click.left[24000] = click.right[24000] = 0.5f;
+    const auto echo = [](const Stereo& out) {
+        std::size_t loudest = 24001;
+        for (std::size_t n = loudest; n < out.size(); ++n) {
+            loudest = std::fabs(out.left[n]) > std::fabs(out.left[loudest]) ? n : loudest;
+        }
+        return (static_cast<double>(loudest) - 24000.0) / 48.0;
+    };
+    MorphWindow window;
+    const auto value = [&](Steinberg_Vst_ParamID id) {
+        return window.plugin.controller->lpVtbl->getParamNormalized(window.plugin.controller, id);
+    };
+    int first_empty = 0;
+    while (first_empty < 89 && SlotOf(paths.bank, first_empty).used) ++first_empty;
+    double before = -1.0, after = -1.0, given_back = -1.0, undone = -1.0, pedal_after = -1.0, pedal_undone = -1.0;
+    bool in_bank = false, told = false, shown = false, back = false;
+    if (window.Open(module, host, StateBytes(732, false, 0, std::vector<ControlBytes>(8), {{732, alone}}, 6, 404, {}, false,
+                                             {TempoBytes(130.0f, 4, kEighth)}), 0)) {
+        window.plugin.controller->lpVtbl->setParamNormalized(window.plugin.controller, kExpressionParameter, 1.0);
+        before = echo(window.Play(click, 1.0, kExpressionParameter));
+        Pump(150);
+        window.handler.Forget();
+        ClickAt(window.child, kNameX, kTopMiddle);
+        ClickAt(window.child, ActionX(1), kActionY);
+        ClickRow(window.child, first_empty < 2 ? first_empty : 2);
+        TypeKeys(window.view, "Toe");
+        window.view->lpVtbl->onKeyDown(window.view, 0, kKeyReturn, 0);
+        Pump(150);
+        ud::Patch heard = alone;
+        heard.band[4].time_ms = NoteMsAt(0.25, 130.0);
+        const BankSlot slot = SlotOf(paths.bank, first_empty);
+        in_bank = slot.used && slot.name == u"Toe" && slot.patch == PatchBytes(heard) && slot.tempo == TempoBytes(130.0f, 4, kQuarter);
+        pedal_after = value(kExpressionParameter);
+        shown = value(kPatchParameter) == NormalizedOf(kFactoryPlaces + first_empty);
+        told = window.handler.in_order && window.handler.begun == window.handler.ended && window.handler.begun == 2;    // Expression, Patch
+        after = echo(window.Play(click, value(kPatchParameter), kPatchParameter));
+        given_back = echo(window.Play(click, pedal_after, kExpressionParameter));
+        back = window.Undo();
+        Pump(100);
+        pedal_undone = value(kExpressionParameter);
+        back = back && value(kPatchParameter) == NormalizedOf(PlaceOfName("732"));
+        window.Play(click, value(kPatchParameter), kPatchParameter);
+        undone = echo(window.Play(click, pedal_undone, kExpressionParameter));
+    }
+    window.Close();
+    const auto lasts = [](double ms, double wholes) { return std::fabs(ms - NoteMsAt(wholes, 130.0)) < 0.1; };
+    Report(lasts(before, 0.25) && in_bank && told && shown && pedal_after == 0.5 && lasts(after, 0.25) && lasts(given_back, 0.25) && back
+               && pedal_undone == 1.0 && lasts(undone, 0.25),
+           "R-30 Save as in the window with the pedal at the toe, line 5 on 1/8 at 130: the bank has 1/4 (%d), the host told in order (%d), the slot "
+           "shown (%d), Expression at %.2f; %.1f ms before, %.1f after, %.1f with the host's value back; one Ctrl+Z: 732 (%d), Expression at "
+           "%.2f, %.1f ms",
+           in_bank, told, shown, pedal_after, before, after, given_back, back, pedal_undone, undone);
+}
 #endif
 
 #if defined(_WIN32)
@@ -13631,6 +13706,7 @@ int main(int count, char** arguments) {
         }
         if (count == 4 && std::string(arguments[3]) == "--check-expression-switch") {
             CheckExpressionSwitch(module, host, paths);
+            CheckSaveAsHeard(module, host, paths);
             return module.Unload() && !checks_failed ? 0 : 1;
         }
         if (count == 4 && std::string(arguments[3]) == "--check-strip") {
@@ -13708,6 +13784,7 @@ int main(int count, char** arguments) {
         CheckMidiWindow(module, host);
         CheckModWheelMenu(module, host, paths);
         CheckExpressionSwitch(module, host, paths);
+        CheckSaveAsHeard(module, host, paths);
         CheckExpressionNotes(module, host);
         CheckStrip(module, host, paths);
         CheckTabs(module, host, paths);

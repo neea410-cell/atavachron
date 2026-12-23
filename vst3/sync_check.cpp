@@ -122,11 +122,13 @@ struct MemoryStream {
 };
 
 /// A host's component handler that counts what the plug-in says has changed in the project (IComponentHandler2::
-/// setDirty) and that the CCs' table has (M14); edits and other restarts it takes and forgets.
+/// setDirty) and that the CCs' table has (M14), and writes down what it is told of Expression - "[", each value, "]" -; other
+/// edits and restarts it takes and forgets.
 struct DirtyCounter {
     Face face, second;
     int dirty = 0;
     int midi = 0;                                   // restartComponent(kMidiCCAssignmentChanged)
+    std::string pedal;                              // beginEdit, performEdit and endEdit of Expression
     DirtyCounter() : face{&kTable, this}, second{&kSecondTable, this} {}
     Steinberg_Vst_IComponentHandler* AsHandler() { return reinterpret_cast<Steinberg_Vst_IComponentHandler*>(&face); }
     static DirtyCounter& Self(void* face) { return *static_cast<DirtyCounter*>(static_cast<Face*>(face)->self); }
@@ -142,8 +144,20 @@ struct DirtyCounter {
         return found != nullptr ? Steinberg_kResultOk : Steinberg_kNoInterface;
     }
     static Steinberg_uint32 SMTG_STDMETHODCALLTYPE Count(void*) { return 1; }
-    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Edit(void*, Steinberg_Vst_ParamID) { return Steinberg_kResultOk; }
-    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Perform(void*, Steinberg_Vst_ParamID, Steinberg_Vst_ParamValue) { return Steinberg_kResultOk; }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Begin(void* face, Steinberg_Vst_ParamID id) {
+        if (id == kExpressionParameter) Self(face).pedal += "[";
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE End(void* face, Steinberg_Vst_ParamID id) {
+        if (id == kExpressionParameter) Self(face).pedal += "]";
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Perform(void* face, Steinberg_Vst_ParamID id, Steinberg_Vst_ParamValue value) {
+        char text[32];
+        std::snprintf(text, sizeof(text), "%.3f", value);
+        if (id == kExpressionParameter) Self(face).pedal += text;
+        return Steinberg_kResultOk;
+    }
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE Restart(void* face, Steinberg_int32 flags) {
         Self(face).midi += (flags & Steinberg_Vst_RestartFlags_kMidiCCAssignmentChanged) != 0 ? 1 : 0;
         return Steinberg_kResultOk;
@@ -157,7 +171,7 @@ struct DirtyCounter {
     static const Steinberg_Vst_IComponentHandlerVtbl kTable;
     static const Steinberg_Vst_IComponentHandler2Vtbl kSecondTable;
 };
-const Steinberg_Vst_IComponentHandlerVtbl DirtyCounter::kTable = {&Query, &Count, &Count, &Edit, &Perform, &Edit, &Restart};
+const Steinberg_Vst_IComponentHandlerVtbl DirtyCounter::kTable = {&Query, &Count, &Count, &Begin, &Perform, &End, &Restart};
 const Steinberg_Vst_IComponentHandler2Vtbl DirtyCounter::kSecondTable = {&Query, &Count, &Count, &SetDirty, &OpenEditor, &Group, &Group};
 
 /// The plug-in given a host's component handler.
@@ -218,6 +232,65 @@ std::vector<std::pair<int, std::wstring>> NamesIn(const std::vector<unsigned cha
 std::vector<unsigned char> FileOf(const fs::path& path) {
     std::ifstream input(path, std::ios::binary);
     return std::vector<unsigned char>(std::istreambuf_iterator<char>(input), {});
+}
+
+/// The plug-in made to sound at 48 kHz, in blocks of 512.
+void StartSound(Plugin& plugin) {
+    Face face{nullptr, &plugin};
+    Steinberg_Vst_ProcessSetup setup{};
+    setup.sampleRate = 48000;
+    setup.maxSamplesPerBlock = 512;
+    Plugin::SetupProcessing(&face, &setup);
+    Plugin::SetActive(&face, true);
+}
+
+/// What a plug-in that sounds answers a click with, its left side from the click on for 1.6 s; before the click it settles
+/// for 0.64 s. `host_bpm`: the tempo the host gives.
+std::vector<float> AnswerOf(Plugin& plugin, double host_bpm) {
+    constexpr int kBlock = 512, kSettle = 60, kHeard = 150;
+    Face face{nullptr, &plugin};
+    std::vector<float> in[2] = {std::vector<float>(kBlock), std::vector<float>(kBlock)}, out[2] = {in[0], in[0]};
+    float* from[] = {in[0].data(), in[1].data()};
+    float* to[] = {out[0].data(), out[1].data()};
+    Steinberg_Vst_AudioBusBuffers input{}, output{};
+    input.numChannels = output.numChannels = 2;
+    input.Steinberg_Vst_AudioBusBuffers_channelBuffers32 = from;
+    output.Steinberg_Vst_AudioBusBuffers_channelBuffers32 = to;
+    Steinberg_Vst_ProcessContext context{};
+    context.sampleRate = 48000;
+    context.state = Steinberg_Vst_ProcessContext_StatesAndFlags_kTempoValid;
+    context.tempo = host_bpm;
+    Steinberg_Vst_ProcessData data{};
+    data.processContext = &context;
+    data.inputs = &input;
+    data.outputs = &output;
+    data.numInputs = data.numOutputs = 1;
+    data.numSamples = kBlock;
+    std::vector<float> answer;
+    for (int block = 0; block < kSettle + kHeard; ++block) {
+        in[0][0] = in[1][0] = block == kSettle ? 0.5f : 0.0f;
+        Plugin::Process(&face, &data);
+        if (block >= kSettle) answer.insert(answer.end(), out[0].begin(), out[0].end());
+    }
+    return answer;
+}
+
+/// When the loudest of an answer comes, in ms after the click; -1: silence.
+double EchoMs(const std::vector<float>& answer) {
+    std::size_t at = 0;
+    for (std::size_t sample = 1; sample < answer.size(); ++sample) {
+        if (std::fabs(answer[sample]) > std::fabs(answer[at])) at = sample;
+    }
+    return answer.empty() || std::fabs(answer[at]) < 1e-3f ? -1.0 : static_cast<double>(at) / 48.0;
+}
+/// Whether two answers are the same sound: nowhere apart by more than a hundredth of the louder one's peak.
+bool SameAnswer(const std::vector<float>& one, const std::vector<float>& other) {
+    float peak = 0.0f, apart = 0.0f;
+    for (std::size_t sample = 0; sample < one.size() && sample < other.size(); ++sample) {
+        peak = std::max({peak, std::fabs(one[sample]), std::fabs(other[sample])});
+        apart = std::max(apart, std::fabs(one[sample] - other[sample]));
+    }
+    return one.size() == other.size() && peak > 1e-3f && apart <= 0.01f * peak;
 }
 
 std::string Narrow(const std::wstring& wide) {
@@ -1051,6 +1124,367 @@ int main(int count, char** arguments) {
                notes, static_cast<double>(toe.bpm), tempo_stays, static_cast<double>(ms_middle.patch.band[0].time_ms),
                static_cast<double>(ms_up.patch.band[0].time_ms), smoothly);
         saver.reset();
+    }
+
+    // ---- R-30, R-32 (the review of f2fb5b5, 23.12.2026): Save as writes what is heard ---------------------------------------
+    // 732 with line 5 alone, at 120: a click's echo is timed before Save as, in the slot shown right after - the macros and
+    // Expression are then in their middle: a shift that is in the patch is not made twice - and in another instance that has
+    // the slot from the bank. R-30: what Expression does by its marks counts as what the macros do. R-32: a note halved to fit
+    // the memory and moved by Delay Time is kept as the note that plays: the slot follows another tempo.
+    {
+        const int rhythm = PlaceOfNumber(732), slot = kFactoryPlaces + 5;
+        const int fourth = NoteOfFraction(1, 4), eighth = NoteOfFraction(1, 8), sixteenth = NoteOfFraction(1, 16);
+        struct Setup {
+            int note = 0;                           // line 5's TIME ...
+            float ms = 250.0f;                      // ... or its milliseconds
+            float c2 = 0.5f, expression = 0.5f;
+            int tap = 0;                            // not 0: line 6 in its group, its TAP this note
+            bool sync = false;
+            int marks = -1;                         // of 732; -1: its own, Delay Time
+        };
+        const auto single = [&](const Setup& setup) {
+            auto plugin = std::make_unique<Plugin>();
+            Kept kept;
+            kept.place = rhythm;
+            kept.expression = setup.expression;
+            kept.sync = setup.sync;
+            for (float& position : kept.position) position = 0.5f;
+            if (setup.marks >= 0) kept.expression_marks[rhythm] = static_cast<std::uint16_t>(kMarksOwn | static_cast<unsigned>(setup.marks));
+            ud::Patch patch = PatchOf("011");
+            for (int band = 0; band < ud::kBands; ++band) {
+                patch.band[band].on = band == 4 || (band == 5 && setup.tap != 0);
+                patch.band[band].depth = patch.band[band].feedback = patch.band[band].pan = 0.0f;
+                patch.band[band].tap = 100.0f;
+                patch.band[band].group_first = patch.band[band].group_last = static_cast<std::uint8_t>(band + 1);
+            }
+            patch.band[4].time_ms = setup.ms;
+            patch.direct_level = 0.0f;
+            Tempo tempo;
+            tempo.time[4] = static_cast<std::uint8_t>(setup.note);
+            if (setup.tap != 0) {
+                patch.band[4].group_last = 6;
+                patch.band[5].group_first = 5;
+                patch.band[5].group_last = 6;
+                patch.band[5].level = 0.8f * patch.band[4].level;
+                tempo.tap[5] = static_cast<std::uint8_t>(setup.tap);
+            }
+            kept.edited_places = {rhythm};
+            kept.edited_patches = {patch};
+            kept.edited_tempos = {tempo};
+            GiveState(*plugin, StateOf(kept));
+            plugin->SetupMacros(true);
+            plugin->EndStep();
+            plugin->ControlInWindow(1, setup.c2, true, true);
+            plugin->EndStep();
+            StartSound(*plugin);
+            return plugin;
+        };
+        /// Another instance with the slot as the bank has it, Host sync as given.
+        const auto opened = [&](bool sync) {
+            auto plugin = std::make_unique<Plugin>();
+            Kept kept;
+            kept.sync = sync;
+            for (float& position : kept.position) position = 0.5f;
+            GiveState(*plugin, StateOf(kept));
+            plugin->LoadPresetInWindow(slot);
+            plugin->EndStep();
+            StartSound(*plugin);
+            return plugin;
+        };
+        /// Save as in the window: the slot written, then shown, one step of Undo.
+        const auto save_as = [&](Plugin& plugin) {
+            const bool written = plugin.SaveInWindow(rhythm, slot, L"As heard");
+            plugin.LoadPresetInWindow(slot);
+            plugin.EndStep();
+            return written;
+        };
+
+        struct Row {
+            float c2, expression;
+            int note;                               // that plays, and is to be kept
+            double ms;                              // at 120
+        };
+        // The third is back where it was set: kept as that, with the milliseconds of then.
+        const Row kRows[] = {{1.0f, 0.5f, fourth, 500.0}, {0.5f, 1.0f, fourth, 500.0}, {0.0f, 1.0f, eighth, 250.0}};
+        for (const double host : {0.0, 120.0, 96.0}) {                      // 0: without Host sync
+            int heard = 0, kept_right = 0, here = 0, elsewhere = 0, centred = 0, undone = 0, redone = 0, goes_on = 0;
+            std::string words;
+            for (const Row& row : kRows) {
+                Setup setup;
+                setup.note = eighth;
+                setup.c2 = row.c2;
+                setup.expression = row.expression;
+                setup.sync = host > 0.0;
+                const double bpm = host > 0.0 ? host : 120.0, ms = row.ms * 120.0 / bpm;
+                auto plugin = single(setup);
+                const auto before = AnswerOf(*plugin, bpm);
+                Seen seen;
+                plugin->Look(seen);
+                heard += seen.heard_note[4] == row.note && std::fabs(EchoMs(before) - ms) < 1.0 ? 1 : 0;
+                const bool written = save_as(*plugin);
+                const UserSlot& saved = plugin->SavedSlot(slot);
+                kept_right += written && saved.tempo.time[4] == row.note
+                    && std::fabs(saved.patch.band[4].time_ms - (row.note == eighth ? 250.0 : ms)) < 0.01 ? 1 : 0;
+                centred += plugin->shown_expression() == 0.5f && plugin->shown_position(1) == 0.5f ? 1 : 0;
+                const auto after = AnswerOf(*plugin, bpm);
+                here += SameAnswer(before, after) ? 1 : 0;
+                const auto from_bank = AnswerOf(*opened(setup.sync), bpm);
+                elsewhere += SameAnswer(before, from_bank) ? 1 : 0;
+                words += " " + std::to_string(EchoMs(before)).substr(0, 5) + "/" + std::to_string(EchoMs(after)).substr(0, 5) + "/"
+                    + std::to_string(EchoMs(from_bank)).substr(0, 5);
+                // One Undo: the preset of before, its macros and Expression where they stood; Redo: the slot again.
+                const bool back = plugin->Traverse(false) && plugin->shown_place() == rhythm && plugin->shown_expression() == row.expression
+                    && plugin->shown_position(1) == row.c2;
+                undone += back && SameAnswer(before, AnswerOf(*plugin, bpm)) ? 1 : 0;
+                const bool forth = plugin->Traverse(true) && plugin->shown_place() == slot && plugin->shown_expression() == 0.5f;
+                redone += forth && SameAnswer(before, AnswerOf(*plugin, bpm)) ? 1 : 0;
+                // The slot has the mark: the heel halves its loop.
+                plugin->ExpressionInWindow(0.0f, true, true);
+                goes_on += std::fabs(EchoMs(AnswerOf(*plugin, bpm)) - 0.5 * ms) < 1.0 ? 1 : 0;
+            }
+            Report(heard == 3 && kept_right == 3 && here == 3 && elsewhere == 3 && centred == 3 && undone == 3 && redone == 3 && goes_on == 3,
+                   "R-30 a 1/8 moved by C2 up, by Expression up, by C2 down and Expression up, %s: heard and shown (%d/3), kept as that note "
+                   "(%d/3), the slot shown sounds the same (%d/3), macros and Expression in the middle (%d/3), from the bank elsewhere the "
+                   "same (%d/3), Undo (%d/3) and Redo (%d/3), the pedal goes on in the slot (%d/3) - ms before/after/elsewhere%s",
+                   host == 0.0 ? "without Host sync" : host == 120.0 ? "the host at 120" : "the host at 96", heard, kept_right, here, centred,
+                   elsewhere, undone, redone, goes_on, words.c_str());
+        }
+
+        // What else its marks move goes along: FEEDBACK (C5) and DEPTH (C3) - and nothing where it moves nothing, or moves Morph.
+        {
+            Setup setup;
+            setup.note = eighth;
+            setup.expression = 0.8f;
+            setup.marks = 1 << 4 | 1 << 2;
+            auto plugin = single(setup);
+            const auto before = AnswerOf(*plugin, 120.0);
+            Seen seen;
+            plugin->Look(seen);
+            const float feedback = seen.patch.band[4].feedback, depth = seen.patch.band[4].depth;
+            const bool written = save_as(*plugin);
+            const UserSlot saved = plugin->SavedSlot(slot);
+            const bool both = written && feedback > 1.0f && depth > 1.0f && std::fabs(saved.patch.band[4].feedback - feedback) < 1e-4f
+                && std::fabs(saved.patch.band[4].depth - depth) < 1e-4f && saved.tempo.time[4] == eighth
+                && plugin->shown_expression() == 0.5f;
+            const float heard_elsewhere = opened(false)->patch_view(slot).band[4].feedback;
+
+            setup.marks = 0;
+            auto idle = single(setup);
+            const ud::Patch own = idle->patch_view(rhythm);
+            const bool untouched = save_as(*idle) && SamePatch(idle->SavedSlot(slot).patch, own) && idle->shown_expression() == 0.8f;
+
+            // Expression moves Morph, between two ends that are the same sound: its marks shape nothing, none of it is kept.
+            setup.marks = -1;
+            setup.expression = 1.0f;
+            auto led = single(setup);
+            for (const int end : {0, 1}) {
+                led->PinMorph(end);
+                led->EndStep();
+            }
+            led->MorphInWindow(0.25f, true, true);
+            led->EndStep();
+            led->ToggleExpressionMorph();
+            led->EndStep();
+            const float morph = led->morph_position(), pedal = led->shown_expression();
+            const double led_ms = EchoMs(AnswerOf(*led, 120.0));
+            const bool led_written = led->SaveInWindow(rhythm, slot, L"Led");
+            const UserSlot led_saved = led->SavedSlot(slot);
+            const bool led_right = led_written && led->ExpressionMorphShown() && std::fabs(led_ms - 250.0) < 1.0 && morph == 0.25f && pedal == 0.25f
+                && led_saved.tempo.time[4] == eighth && std::fabs(led_saved.patch.band[4].time_ms - 250.0f) < 0.01f
+                && led->shown_expression() == pedal && led->morph_position() == morph;
+            Report(both && heard_elsewhere == saved.patch.band[4].feedback && untouched && led_right,
+                   "R-30 FEEDBACK and DEPTH moved by Expression are kept as heard, %.2f and %.2f (%d); marks that move nothing: the patch as it "
+                   "is, Expression left alone (%d); while it moves Morph: nothing of it kept, Morph and Expression stay at %.2f (%d)",
+                   static_cast<double>(feedback), static_cast<double>(depth), both, untouched, static_cast<double>(pedal), led_right);
+        }
+
+        // R-31, taken so by the author on 23.12.2026: Expression moves Morph switched on with the pedal up and both ends the same
+        // sound - Morph stays to the bit, Expression goes to it, what the mark did goes (500 ms to 250); Undo and Redo likewise.
+        {
+            Setup setup;
+            setup.note = eighth;
+            setup.expression = 1.0f;
+            auto plugin = single(setup);
+            for (const int end : {0, 1}) {
+                plugin->PinMorph(end);
+                plugin->EndStep();
+            }
+            plugin->MorphInWindow(0.25f, true, true);
+            plugin->EndStep();
+            std::string words;
+            int right = 0;
+            const auto stands = [&](float pedal, double ms) {
+                const double echo = EchoMs(AnswerOf(*plugin, 120.0));
+                words += " " + std::to_string(echo).substr(0, 5);
+                right += plugin->morph_position() == 0.25f && plugin->shown_expression() == pedal && std::fabs(echo - ms) < 1.0 ? 1 : 0;
+            };
+            stands(1.0f, 500.0);
+            plugin->ToggleExpressionMorph();
+            plugin->EndStep();
+            stands(0.25f, 250.0);
+            plugin->Traverse(false);
+            stands(1.0f, 500.0);
+            plugin->Traverse(true);
+            stands(0.25f, 250.0);
+            plugin->ToggleExpressionMorph();
+            plugin->EndStep();
+            stands(0.5f, 250.0);
+            Report(right == 5, "R-31 Expression moves Morph switched on with the pedal up, both ends one sound; Undo, Redo, switched off: Morph stays at 0.25, "
+                   "the mark's doing goes and comes (%d/5) - ms%s", right, words.c_str());
+        }
+
+        // The host: Expression goes to its middle in one gesture, not silently - and is told of nothing when it need not go. The
+        // slot saved over itself: the sound at once, before the host has given the value back to the processor. 1/16, so that the
+        // memory has room for the pedal's doing a second time.
+        {
+            Setup setup;
+            setup.note = sixteenth;
+            auto plugin = single(setup);
+            save_as(*plugin);
+            plugin->ExpressionInWindow(1.0f, true, true);
+            DirtyCounter counter;
+            Attach(*plugin, counter);
+            const auto before = AnswerOf(*plugin, 120.0);
+            const bool written = plugin->SaveInWindow(slot, slot, L"As heard");
+            plugin->EndStep();
+            const std::string first = counter.pedal;
+            const auto after = AnswerOf(*plugin, 120.0);
+            const bool again = plugin->SaveInWindow(slot, slot, L"As heard");
+            plugin->EndStep();
+            Report(written && again && first == "[0.500]" && counter.pedal == first && std::fabs(EchoMs(before) - 250.0) < 1.0 && SameAnswer(before, after)
+                       && plugin->SavedSlot(slot).tempo.time[4] == eighth,
+                   "R-30 a slot saved over itself with the pedal up: the host told \"%s\" once, the second time nothing more (\"%s\"), %.1f ms before and "
+                   "%.1f after, kept as 1/8 (%d)",
+                   first.c_str(), counter.pedal.c_str(), EchoMs(before), EchoMs(after), plugin->SavedSlot(slot).tempo.time[4] == eighth);
+            plugin.reset();
+        }
+
+        // R-32: notes too long for line 5's memory (697 ms), halved, then moved.
+        {
+            struct Long {
+                int note;
+                float c2, expression;
+                int plays;
+                double ms;                          // at 120
+            };
+            const int half = NoteOfFraction(1, 2), whole = NoteOfFraction(1, 1), dotted = NoteOfFraction(3, 16);
+            const Long kLong[] = {{half, 0.0f, 0.5f, eighth, 250.0}, {half, 0.5f, 0.0f, eighth, 250.0}, {half, 0.3f, 0.5f, dotted, 375.0},
+                                  {whole, 0.0f, 0.5f, eighth, 250.0}, {whole, 0.0f, 0.0f, sixteenth, 125.0}};
+            int shown = 0, kept_right = 0, same = 0, follows = 0, by_host = 0;
+            std::string words;
+            for (const Long& row : kLong) {
+                Setup setup;
+                setup.note = row.note;
+                setup.c2 = row.c2;
+                setup.expression = row.expression;
+                auto plugin = single(setup);
+                const auto before = AnswerOf(*plugin, 120.0);
+                Seen seen;
+                plugin->Look(seen);
+                shown += seen.heard_note[4] == row.plays && std::fabs(EchoMs(before) - row.ms) < 1.0 ? 1 : 0;
+                const bool written = save_as(*plugin);
+                kept_right += written && plugin->SavedSlot(slot).tempo.time[4] == row.plays ? 1 : 0;
+                auto elsewhere = opened(false);
+                same += SameAnswer(before, AnswerOf(*elsewhere, 120.0)) ? 1 : 0;
+                elsewhere->TempoInWindow(100.0f);
+                elsewhere->EndStep();
+                const double slower = EchoMs(AnswerOf(*elsewhere, 120.0));
+                follows += std::fabs(slower - 1.2 * row.ms) < 1.0 ? 1 : 0;
+                by_host += std::fabs(EchoMs(AnswerOf(*opened(true), 100.0)) - 1.2 * row.ms) < 1.0 ? 1 : 0;
+                words += " " + std::to_string(EchoMs(before)).substr(0, 5) + "->" + std::to_string(slower).substr(0, 5);
+            }
+            Report(shown == 5 && kept_right == 5 && same == 5 && follows == 5 && by_host == 5,
+                   "R-32 1/2 and 1 at 120 on line 5, halved to fit, then moved by C2, Expression and both: the note that plays shown (%d/5) and kept "
+                   "(%d/5), the same from the bank elsewhere (%d/5); at 100 a fifth later, by the preset's tempo (%d/5) and the host's (%d/5) - ms%s",
+                   shown, kept_right, same, follows, by_host, words.c_str());
+
+            // Not moved: the note as it was set and its milliseconds stay, halved or not - of every factory preset too.
+            Setup setup;
+            setup.note = half;
+            auto still = single(setup);
+            Seen seen;
+            still->Look(seen);
+            const UserSlot kept = still->CaptureForSave(rhythm);
+            const bool still_half = seen.heard_note[4] == half && kept.tempo.time[4] == half && SamePatch(kept.patch, still->patch_view(rhythm))
+                && SameTempo(kept.tempo, still->tempo_view(rhythm));
+            still->ControlInWindow(1, 1.0f, true, true);        // no room for a step up: it stays
+            still->Look(seen);
+            const UserSlot full = still->CaptureForSave(rhythm);
+            const bool no_room = seen.heard_note[4] == half && full.tempo.time[4] == half && full.patch.band[4].time_ms == still->patch_view(rhythm).band[4].time_ms;
+            int factory = 0;
+            auto all = std::make_unique<Plugin>();
+            for (int place = 0; place < kFactoryPlaces; ++place) {
+                all->LoadPresetInWindow(place);
+                all->EndStep();
+                const UserSlot one = all->CaptureForSave(place);
+                factory += SamePatch(one.patch, all->patch_view(place)) && SameTempo(one.tempo, all->tempo_view(place)) ? 1 : 0;
+            }
+            Report(still_half && no_room && factory == kFactoryPlaces,
+                   "R-32 what Delay Time does not move is kept as set: 1/2 halved (%d), and with no room for a step up (%d); the factory presets %d/%d",
+                   still_half, no_room, factory, kFactoryPlaces);
+        }
+
+        // With a TAP on a note in the group: where it sounds in the loop, at another tempo too; a loop in milliseconds likewise.
+        {
+            struct Group {
+                int note, tap;
+                float ms, c2, expression;
+                int plays;
+                double loop, tapped;                // where the two echoes come at 120
+            };
+            const Group kGroups[] = {{eighth, sixteenth, 250.0f, 0.5f, 1.0f, fourth, 500.0, 250.0},
+                                     {NoteOfFraction(1, 1), NoteOfFraction(1, 2), 250.0f, 0.0f, 0.5f, 0, 0.0, 0.0},
+                                     {0, sixteenth, 300.0f, 0.5f, 1.0f, 0, 600.0, 250.0}};
+            int same = 0, kept_right = 0, follows = 0;
+            std::string words;
+            for (Group row : kGroups) {
+                Setup setup;
+                setup.note = row.note;
+                setup.ms = row.ms;
+                setup.tap = row.tap;
+                setup.c2 = row.c2;
+                setup.expression = row.expression;
+                auto plugin = single(setup);
+                if (row.loop == 0.0) {              // the group's memory, its own: 1 whole halved to fit it, then by C2
+                    double loop = 2000.0;
+                    int below = 1;
+                    while (loop > LongestTimeMs(plugin->patch_view(rhythm), 4)) {
+                        loop *= 0.5;
+                        below *= 2;
+                    }
+                    row.plays = NoteOfFraction(1, 2 * below);
+                    row.loop = 0.5 * loop;
+                    row.tapped = 0.25 * loop;
+                }
+                const auto before = AnswerOf(*plugin, 120.0);
+                const auto at = [](const std::vector<float>& answer, double ms) {
+                    float peak = 0.0f;
+                    for (int sample = -96; sample <= 96; ++sample) {
+                        peak = std::max(peak, std::fabs(answer[static_cast<std::size_t>(ms * 48.0 + sample)]));
+                    }
+                    return peak;
+                };
+                const float loud = at(before, row.loop), soft = at(before, row.tapped);
+                const bool heard = std::fabs(EchoMs(before) - row.loop) < 1.0 && soft > 0.3f * loud;
+                const bool written = save_as(*plugin);
+                const UserSlot saved = plugin->SavedSlot(slot);
+                kept_right += heard && written && saved.tempo.time[4] == row.plays && saved.tempo.tap[5] == 0
+                    && std::fabs(saved.patch.band[5].tap - 100.0 * row.tapped / row.loop) < 0.01 ? 1 : 0;
+                auto elsewhere = opened(false);
+                same += SameAnswer(before, AnswerOf(*plugin, 120.0)) && SameAnswer(before, AnswerOf(*elsewhere, 120.0)) ? 1 : 0;
+                elsewhere->TempoInWindow(100.0f);
+                elsewhere->EndStep();
+                const auto slower = AnswerOf(*elsewhere, 120.0);
+                const double by = row.plays != 0 ? 1.2 : 1.0;
+                follows += std::fabs(EchoMs(slower) - by * row.loop) < 1.0 && at(slower, by * row.tapped) > 0.3f * at(slower, by * row.loop) ? 1 : 0;
+                words += " " + std::to_string(row.tapped).substr(0, 5) + "+" + std::to_string(EchoMs(before)).substr(0, 5) + "->"
+                    + std::to_string(EchoMs(slower)).substr(0, 5);
+            }
+            Report(kept_right == 3 && same == 3 && follows == 3,
+                   "R-30, R-32 a group with a TAP on a note - moved by Expression; halved and moved by C2; its loop in milliseconds: the loop's note and the "
+                   "TAP's place kept (%d/3), the same after and elsewhere (%d/3), at 100 in proportion (%d/3) - ms%s",
+                   kept_right, same, follows, words.c_str());
+        }
     }
 
     // ---- EX-02 (the author's decision 24): the marks EXP are each preset's own ----------------------------------------------
