@@ -19,8 +19,9 @@ WHAT'S NEW IN 0.8.0 (since 0.6.0; 0.7 was not released)
 - MIDI pedal (VST3). An expression pedal on CC11 or CC4 moves Expression, CC1 moves Morph,
   CC20 - 27 move Control 1 - 8, and a button sending CC70 or CC71 with value n calls factory
   preset n+1 or user preset U(n+1). Program Change 0 - 89 calls them too: factory presets,
-  or U1 - U90 after Bank Select CC0 = 1. Nothing to set up: send MIDI to the plug-in. The
-  Audio Unit has no MIDI input - in Logic assign the pedal with Learn.
+  or U1 - U90 after Bank Select CC0 = 1. Nothing to set up: send MIDI to the plug-in. If
+  you do not want the mod wheel (CC1) on Morph, right-click Morph's bar and switch it off.
+  The Audio Unit has no MIDI input - in Logic assign the pedal with Learn.
 - Revert to factory: Revert on a factory preset brings back its values, tempo and notes.
   Double-click Tempo for the tempo the preset keeps.
 - Morph is a host parameter. Draw a line on its automation lane and the blend from end A to
