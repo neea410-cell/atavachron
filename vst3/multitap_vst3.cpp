@@ -17,7 +17,7 @@
 //                   "Assign"), and moves it as the firmware's MoveControl does. All can be automated; all are what
 //                   a project keeps - with every patch the window has changed.
 //   The window      along its top the patch - its list drops down, small arrows step to the one before and
-//                   after -, the level and the button of the controls' panel; the parameters of the eight bands as
+//                   after -, the level and the button of the strip's macros; the parameters of the eight bands as
 //                   on the original's panel; CONNECT as a graph. A star marks unsaved edits. Selecting a preset
 //                   loads the saved sound. Undo/Redo, A/B and project recall restore the sound including edits.
 //                   Save or Save As writes a user preset, shared with other projects.
@@ -2406,10 +2406,12 @@ constexpr unsigned MorphSecondsKept(unsigned duration) {
     return duration < kMorphDurations ? kNearest[duration] : 1;
 }
 constexpr int MorphBars(unsigned duration) { return duration >= kMorphFirstBars && duration < kMorphDurations ? 1 << (duration - kMorphFirstBars) : 0; }
-// What Morph costs, in the window: under its bar and in the tips of what moves it (the author's words, 0.7).
-constexpr const wchar_t* kMorphCpuNote = L"While Morph moves, this instance uses about twice the CPU. Standing still, it costs nothing.";
+// The tips of Morph's bar (UI-04): what it costs is the author's words (0.7); its menu says what moves it.
+constexpr const wchar_t* kMorphBarTip = L"Drag to blend A and B: the host's Morph parameter, like its knob - no step of Undo. Right-click: what moves Morph.\n"
+                                        L"While Morph moves, this instance uses about twice the CPU. Standing still, it costs nothing.";
+constexpr const wchar_t* kMorphNoEndsTip = L"Capture a sound on each side first, or use both snapshots from Compare A/B. Right-click: what moves Morph.";
 // While Expression moves it: what is not heard, and where to switch that.
-constexpr const wchar_t* kMorphByExpressionNote = L"Expression moves Morph; the mod wheel and Morph's lane rest until \u2192 Morph is switched off.";
+constexpr const wchar_t* kMorphByExpressionNote = L"Expression moves Morph; the mod wheel and Morph's lane rest. Right-click: what moves Morph.";
 
 struct MorphMemory {
     SoundSlot pin[2];
@@ -4221,9 +4223,11 @@ class Plugin {
     }
     float view_zoom(UiMode mode) const { return view_zoom_[static_cast<unsigned>(mode)]; }
     void set_view_zoom(UiMode mode, float zoom) { view_zoom_[static_cast<unsigned>(mode)] = ZoomWithin(zoom); }
-    /// The macros' strip under the window (0.8, UI-03), open in every layout alike; the project keeps it with the view.
-    bool macro_strip() const { return macro_strip_; }
-    void set_macro_strip(bool open) { macro_strip_ = open; }
+    /// The strip under the window (0.8, UI-03 and UI-04), open in every layout alike: 0 closed, 1..6 its tab - Macros,
+    /// Patterns, Randomize, Morph, Demos, Routing. The project keeps it with the view.
+    static constexpr int kStripTabs = 6;
+    int strip_tab() const { return strip_tab_; }
+    void set_strip_tab(int tab) { strip_tab_ = tab; }
 
     // Only an explicit load from the editor reads the saved sound. A/B and history install
     // snapshots instead, and automation of the host's Patch parameter is not a browser click.
@@ -5309,8 +5313,9 @@ class Plugin {
     // Read and validate all layout indices before using them in the independent per-view zoom array.
     // 0.8: after v9's bytes, records known by their names, in any order - "GS01" (R-24), Snap to grid's step, its denominator
     // and 1 for triplets, written only when the step is not 1/16 straight; "MW01" (the author's decision 23), the number 0,
-    // written only when the mod wheel is let go of Morph; "SP01" (UI-03) and the number 1, written only while the macros'
-    // strip is open under the window. A view as 0.7 keeps it is byte for byte the same, and a reader that
+    // written only when the mod wheel is let go of Morph; "SP01" (UI-03) and the strip's tab, written only while the strip is
+    // open under the window: 1 Macros, 2..6 Patterns, Randomize, Morph, Demos and Routing (UI-04); another number leaves it
+    // closed. A view as 0.7 keeps it is byte for byte the same, and a reader that
     // does not know the records (0.6, 0.7) never reads that far. Without them, or with a value not known: 1/16, and the wheel
     // moves Morph. The host is told of the wheel when it changes, and always when a project has it off.
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE SetControllerState(void* face, Steinberg_IBStream* state) {
@@ -5350,7 +5355,8 @@ class Plugin {
         plugin.set_view_zoom(UiMode::Vintage, version >= 8 ? TakeFloat(bytes + 52) : 1.0f);
         plugin.RememberView(mode, previous);
         int denominator = 16;
-        bool triplet = false, wheel = true, strip = false;
+        bool triplet = false, wheel = true;
+        int strip = 0;
         unsigned char record[kGridBytes] = {};
         while (version >= 9 && ReadBytes(state, record, 4)) {
             if (std::memcmp(record, "GS01", 4) == 0 && ReadBytes(state, record + 4, kGridBytes - 4)) {
@@ -5361,14 +5367,15 @@ class Plugin {
             } else if (std::memcmp(record, "MW01", 4) == 0 && ReadBytes(state, record + 4, kWheelBytes - 4)) {
                 wheel = TakeNumber(record + 4) != 0;
             } else if (std::memcmp(record, "SP01", 4) == 0 && ReadBytes(state, record + 4, kStripBytes - 4)) {
-                strip = TakeNumber(record + 4) == 1;
+                const std::uint32_t tab = TakeNumber(record + 4);
+                strip = tab <= static_cast<std::uint32_t>(kStripTabs) ? static_cast<int>(tab) : 0;
             } else {
                 break;                              // not a record of this version: nothing after it is known either
             }
         }
         plugin.grid_denominator_ = denominator;
         plugin.grid_triplet_ = triplet;
-        plugin.set_macro_strip(strip);
+        plugin.set_strip_tab(strip);
         if (wheel != plugin.mod_wheel() || !wheel) plugin.SetModWheel(wheel);
         return Steinberg_kResultOk;
     }
@@ -5412,8 +5419,9 @@ class Plugin {
                 return Steinberg_kResultFalse;
             }
         }
-        if (plugin.macro_strip()) {
-            unsigned char strip[kStripBytes] = {'S', 'P', '0', '1', 1};
+        if (plugin.strip_tab() != 0) {
+            unsigned char strip[kStripBytes] = {'S', 'P', '0', '1'};
+            PutNumber(strip + 4, static_cast<std::uint32_t>(plugin.strip_tab()));
             if (state->lpVtbl->write(state, strip, kStripBytes, &written) != Steinberg_kResultOk || written != kStripBytes) {
                 return Steinberg_kResultFalse;
             }
@@ -7247,7 +7255,7 @@ class Plugin {
     unsigned theme_ = 1;                           // Modern only (0 mint, 1 sunset, 2 Atavachron); no audio or preset state
     bool tooltips_ = true;                         // editor preference, not an audio parameter
     float view_zoom_[5] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};     // indexed by UiMode, UI thread only
-    bool macro_strip_ = false;                      // the macros' strip under the window, UI thread only
+    int strip_tab_ = 0;                             // the strip under the window: closed, or its tab; UI thread only
     std::atomic<int> shown_level_{kLevelZeroStep};
     std::atomic<float> shown_position_[kControls];
     std::atomic<double> by_cc_shown_[2] = {{1.0}, {1.0}};  // where the host's CC70 and CC71 stand, as told the controller
@@ -7740,9 +7748,10 @@ class EditorHost {
   public:
     float Scale() const { return scale_; }
     float Zoom() const { return zoom_; }
-    bool StripOpen() const { return strip_; }        // the macros' strip under the layout (0.8, UI-03): the window is that much taller
+    bool StripOpen() const { return strip_; }        // the strip of pages is open (0.8, UI-03) ...
+    bool StripRoom() const { return strip_ && strip_room_; }     // ... under the layout, the window that much taller - or over it
     virtual void AskZoom(float wanted) = 0;
-    virtual bool AskStrip(bool open) = 0;            // the strip opened or closed: false where the host gives no room for it
+    virtual bool AskStrip(bool open) = 0;            // the strip opened or closed: false where it stays as it is
     virtual bool SwitchView(UiMode mode) = 0;
     virtual Steinberg_ViewRect SizeAt(float zoom) const = 0;
     virtual float ZoomFor(int width, int height, float from) const = 0;
@@ -7763,7 +7772,7 @@ class EditorHost {
     ~EditorHost() = default;
     float scale_ = 1.0f;                            // device scale times the user's zoom
     float zoom_ = 1.0f;
-    bool strip_ = false;
+    bool strip_ = false, strip_room_ = false;
 };
 
 // Preset browsing is private to the editor. Results hold actual bank places, never host
@@ -7897,6 +7906,7 @@ struct EditorState {
     Seen seen;
     unsigned last_solo = 0;
     int selected_band = 0;
+    int strip_page = 0;                             // the strip's page, StripTab: shown, or shown last in this window
 
     void Attached() { place_seen_ = -1; }          // always publish the title to a newly created HWND
 
@@ -9731,34 +9741,34 @@ class TapView final : public EditorSurface {
     static constexpr int kContentBottom = kWholeTop + kWholeHeight;
     static constexpr int kViewWidth = kRightLeft + kRightWidth + kMargin;
     static constexpr int kControlsRight = kRightLeft + kRightWidth;
-    static constexpr int kPanelWidth = Wide ? 350 : 252;
-    static constexpr int kPanelPadding = 6;
-    static constexpr int kPanelLeft = kControlsRight - kPanelWidth;
     static constexpr int kPanelTop = Vintage ? 72 : kTopTop + kTopHeight + 4;
-    static constexpr int kControlsTop = kPanelTop + 4;         // its head; the rows under it
-    static constexpr int kControlsHeadHeight = Wide ? 22 : 18;
-    static constexpr int kControlRowHeight = Wide ? 29 : 23;
-    static constexpr int kControlRowWidth = kPanelWidth - 2 * kPanelPadding;
-    static constexpr int kPanelBottom = kControlsTop + kControlsHeadHeight + kControls * kControlRowHeight + 4;
-    // The macros' strip under the layout (0.8, UI-03, the author's decision of 23.12.2026): Expression, the pages' keys and the
-    // eight macros in a row, in every layout - the window grows by it and nothing of the layout is covered. Compact, half as
-    // wide, has the pages' keys in a row of their own.
-    static constexpr int kStripTop = kContentBottom + kMargin;
-    static constexpr int kStripCardsTop = kStripTop + (Wide ? 41 : 69);
+    // The strip under the layout (0.8, UI-03 and UI-04, the author's decisions of 23.12.2026): Expression, the tabs of the six
+    // pages, and under them the page - as high on every tab, in every layout. The window grows by it and nothing of the layout
+    // is covered; where the host gives no room it lies over the layout's lower part. Compact, half as wide, has the tabs in a
+    // row of their own.
+    enum StripTab : int { MacrosTab, PatternsTab, RandomizeTab, MorphTab, DemosTab, RoutingTab, StripTabs };
+    static_assert(StripTabs == Plugin::kStripTabs, "a tab, a number of SP01");
+    static constexpr int kStripTop = kContentBottom + kMargin;     // the layout's height
+    static constexpr int kStripPage = Wide ? 41 : 69;          // from the strip's top to its page
     static constexpr int kStripCardHeight = 88;
-    static constexpr int kStripHeight = kStripCardsTop + kStripCardHeight + (Wide ? 9 : 6) - kStripTop;
+    static constexpr int kStripHeight = kStripPage + kStripCardHeight + (Wide ? 9 : 6);
     static constexpr int kStripGap = Wide ? 8 : 4;
     static constexpr int kStripPitch = (kViewWidth - 2 * kMargin + kStripGap) / kControls;
-    static constexpr int kStripPages = 5;                      // Patterns, Randomize, Morph, Demos, Routing
     bool Strip() const { return host_.StripOpen(); }
-    int Bottom() const { return kStripTop + (Strip() ? kStripHeight : 0); }     // of the window, at 100 %
-    RECT StripBox() const { return Box(0, kStripTop, kViewWidth, kStripTop + kStripHeight); }
-    RECT StripPage(int i) const {
-        if (Wide) return Box(448 + 86 * i, kStripTop + 8, 448 + 86 * i + 82, kStripTop + 33);
-        const int pitch = (kViewWidth - 2 * kMargin + 4) / kStripPages;
-        return Box(kMargin + pitch * i, kStripTop + 38, kMargin + pitch * i + pitch - 4, kStripTop + 62);
+    int Page() const { return state_.strip_page; }
+    int Bottom() const { return kStripTop + (host_.StripRoom() ? kStripHeight : 0); }     // of the window, at 100 %
+    RECT InStrip(int x, int y, int w, int h) const {
+        const int top = Bottom() - kStripHeight + y;
+        return Box(x, top, x + w, top + h);
     }
-    RECT StripClose() const { return Box(kViewWidth - kMargin - 20, kStripTop + 9, kViewWidth - kMargin, kStripTop + 32); }
+    RECT StripBox() const { return InStrip(0, 0, kViewWidth, kStripHeight); }
+    RECT StripPage(int i) const { return Wide ? InStrip(428 + 82 * i, 8, 79, 25) : InStrip(kMargin + 101 * i, 38, 98, 24); }
+    RECT StripClose() const { return InStrip(kViewWidth - kMargin - 26, 8, 26, 25); }
+    /// The arrow that opens it, in the layout's lower margin: left of the grip, and in Vintage of the screw.
+    RECT StripArrow() const {
+        const int left = kViewWidth - (Wide ? 60 : 50);
+        return Box(left, kStripTop - (Wide ? 15 : 11), left + 30, kStripTop - (Wide ? 2 : 1));
+    }
     int TopLimit() const { return Within(state_.library.count - kRowsShown, 0, kPlaces); }
     static constexpr int kWheelRows = 3;                       // rows one notch of the wheel moves the list
     static constexpr int kMenuItemHeight = Wide ? 24 : 20;
@@ -9785,7 +9795,7 @@ class TapView final : public EditorSurface {
         : EditorSurface(host, plugin, state), graphics_(canvas) {}
 
     UiMode Mode() const override { return Kind; }
-    EditorLayout Layout() const override { return {kViewWidth, kContentBottom + (Strip() ? kStripHeight : 0), kMargin}; }
+    EditorLayout Layout() const override { return {kViewWidth, kContentBottom + (host_.StripRoom() ? kStripHeight : 0), kMargin}; }
 
     void Prepare() override {
         MakeFonts();
@@ -9901,10 +9911,10 @@ class TapView final : public EditorSurface {
   private:
     /// What is under a point of the window.
     enum class Spot : std::uint8_t {
-        None, Previous, Next, Name, Level, ControlsButton, ViewButton, List, ListBar, ListAction, Browser, Star, Panel, PanelClose, Routing, MapMacro, DeckPage, Pattern, Variation, Morph, Demo, CenterMacro, Graph, Node, In, Header, Solo, ClearSolo, Cell,
+        None, Previous, Next, Name, Level, ControlsButton, ViewButton, List, ListBar, ListAction, Browser, Star, Panel, PanelClose, MapMacro, Pattern, Variation, Value, Morph, Demo, CenterMacro, Graph, Node, In, Header, Solo, ClearSolo, Cell,
         Whole, ControlName, ControlLeast, ControlMost, ControlBar, Menu, Grip, Tempo, Sync, Notes, Note, Pick, Page, Wire, Fit, TapTempo, Active, Toolbar, About,
-        Expression, ExpressionTag, ExpressionMorph,
-        PanelHead, Strip, StripPage, StripClose,
+        Expression, ExpressionTag,
+        PanelHead, Strip, StripPage, StripClose, StripArrow,
     };
     /// The buttons along the list's top, left to right.
     enum class ListDo : std::uint8_t { Save, SaveAs, Rename, Revert, Clear };
@@ -9918,13 +9928,13 @@ class TapView final : public EditorSurface {
         int place = -1;                             // List
         int action = -1;                            // ListAction: ListDo
         int note = -1;                              // Note: 0 a number, 1 .. 78 a note
-        bool routed = false;                        // Control...: a row of the Routing panel, not a macro's card
+        bool routed = false;                        // Control...: a card of Routing, not a macro's
     };
     /// What the mouse is doing while its button is down.
     enum class Drag : std::uint8_t { None, Level, ListBar, Value, Choice, Node, Connect, ControlBar, Range, Grip, Note, Tempo, Motion, Morph, Expression, Panel };
     /// What an item of a menu does.
     enum class Action : std::uint8_t { None, Choose, Assign, Release, Factory, Revert, SwitchOn, Listen, WholeRange, Zoom, SwitchView, ToggleTooltips, ToggleFlow, Palette, Save, SaveAs, Rename, Clear, Tools, Lock, History, Number, About,
-                                       InTime, Snap, Grid, Triplet, Notes, NoNote, ModWheel };
+                                       InTime, Snap, Grid, Triplet, Notes, NoNote, ModWheel, ExpressionMorph };
     struct Item {
         wchar_t text[64] = {};
         Action action = Action::None;
@@ -10150,11 +10160,8 @@ class TapView final : public EditorSurface {
         const int button = hit.action;
         if (hit.action == EndFilters) {
             OpenList(false);
-            OpenStrip(true);                        // the keys of the pages with it, where the host gives the room
-            routing_ = false;
-            deck_ = 4;
-            ShowPanel(true);
-            Redraw();
+            ShowPage(DemosTab);
+            OpenStrip(true);
             return;
         }
         if (button == Search) {
@@ -10486,38 +10493,36 @@ class TapView final : public EditorSurface {
         const int top = kGraphTop + kNotesHead + (index % rows) * height;
         return Box(left, top, left + pitch - 4, top + height);
     }
-    /// The controls' panel, under their button at the right, and the cross in its head that closes it.
-    static constexpr int kDeckWidth = Wide ? 652 : 588;
+    /// The panel, under the Macros button at the right: the table of all values behind Randomize's Values... (UI-04); its
+    /// head, and the cross in it that closes it.
+    static constexpr int kDeckWidth = Wide ? 652 : 588, kDeckHeight = 300;
     static constexpr int kDeckLeft = kControlsRight - kDeckWidth;
+    /// A part of the panel, where the panel has been dragged to by its head (UI-03).
     RECT Deck(int x, int y, int w, int h) const {
-        return Moved(kDeckLeft + x, kPanelTop + y, kDeckLeft + x + w, kPanelTop + y + h);
+        const int left = kDeckLeft + panel_x_ + x, top = kPanelTop + panel_y_ + y;
+        return Box(left, top, left + w, top + h);
     }
-    /// A part of the panel where the panel has been dragged to by its head (UI-03).
-    RECT Moved(int left, int top, int right, int bottom) const {
-        return Box(left + panel_x_, top + panel_y_, right + panel_x_, bottom + panel_y_);
-    }
-    RECT PanelBox() const {
-        return routing_ ? Moved(kPanelLeft, kPanelTop, kControlsRight, kPanelBottom) : Deck(0, 0, kDeckWidth, 340);
-    }
-    /// The panel's head, by which it is dragged: what of it no tab, key or cross has.
-    RECT PanelHead() const {
-        return routing_ ? Moved(kPanelLeft, kPanelTop, kControlsRight, kControlsTop + kControlsHeadHeight) : Deck(0, 0, kDeckWidth, 37);
-    }
+    RECT PanelBox() const { return Deck(0, 0, kDeckWidth, kDeckHeight); }
+    /// The panel's head, by which it is dragged: what of it the cross has not.
+    RECT PanelHead() const { return Deck(0, 0, kDeckWidth, 37); }
+    RECT PanelClose() const { return Deck(kDeckWidth - 24, 4, 20, 20); }
     /// The panel put `x`, `y` from its place under the Macros button - as far as the window goes.
     void PlacePanel(int x, int y) {
-        const int left = routing_ ? kPanelLeft : kDeckLeft, right = kControlsRight;
-        const int bottom = routing_ ? kPanelBottom : kPanelTop + 340;
-        panel_x_ = Within(x, -left, kViewWidth - right);
-        panel_y_ = Within(y, -kPanelTop, Bottom() > bottom ? Bottom() - bottom : 0);
+        panel_x_ = Within(x, -kDeckLeft, kViewWidth - kControlsRight);
+        panel_y_ = Within(y, -kPanelTop, Bottom() - kPanelTop - kDeckHeight);
     }
-    RECT PageTab(int i) const {
-        const int stride = Wide ? 97 : 91;
-        return Deck(12 + i * stride, 6, stride - 3, 26);
-    }
+    /// Patterns: 0..5 the shapes, 6..8 short, mid, long, 9..11 the width, 12 Apply.
+    static constexpr int kPatternKeys = 13;
     RECT PatternKey(int i) const {
-        if (i < 6) return Deck(12 + i % 3 * 128, 48 + 35 * (i / 3), 122, 30);
-        if (i < 12) return Deck(kDeckWidth - 186 + (i % 3) * 59, 48 + (i < 9 ? 0 : 35), 54, 30);
-        return Deck(kDeckWidth - 120, 301, 108, 28);
+        if (Wide) {
+            if (i < 6) return InStrip(16 + 122 * (i % 3), 42 + 30 * (i / 3), 119, 27);
+            if (i < 12) return InStrip(396 + 60 * (i % 3), i < 9 ? 42 : 72, 57, 27);
+            return InStrip(1006, 42, 98, 87);
+        }
+        if (i < 6) return InStrip(12 + 101 * i, 69, 98, 23);
+        if (i < 9) return InStrip(12 + 67 * (i - 6), 95, 64, 23);
+        if (i < 12) return InStrip(226 + 67 * (i - 9), 95, 64, 23);
+        return InStrip(440, 95, 176, 23);
     }
     void PatternPreview(ud::Patch& patch, Tempo& tempo) const {
         const int place = plugin_.shown_place();
@@ -10525,61 +10530,37 @@ class TapView final : public EditorSurface {
         tempo = plugin_.tempo_view(place);
         plugin_.BuildPattern(patch, tempo, pattern_, size_, width_, plugin_.ShownBpm(place));
     }
-    RECT RouteSwitch() const {
-        return routing_ ? Moved(kPanelLeft + 4, kControlsTop, kControlsRight - 27, kControlsTop + kControlsHeadHeight)
-                        : Deck(kDeckWidth - 115, 6, 80, 26);
-    }
-    // Expression and the macros: in the strip under the layout - or, where the host gives no room for it, on the panel's first
-    // page, as before 0.8. `x`, `y`: as on that page, whose head they share.
-    RECT ExpressionPart(int x, int y, int w, int h) const {
-        if (!Strip()) return Deck(x, y, w, h);
-        const int left = kMargin + x - 16, top = kStripTop + 8 + y - 44;
-        return Box(left, top, left + w, top + h);
-    }
-    RECT MacroAction(int index) const {
-        if (!Strip()) return Deck(kDeckWidth - 204 + 98 * index, 44, 90, 25);
-        const int left = (Wide ? 888 : 376) + (Wide ? 86 : 84) * index;
-        return Box(left, kStripTop + 8, left + (Wide ? 82 : 78), kStripTop + 33);
-    }
-    RECT MacroCard(int i) const {
-        if (Strip()) {
-            const int left = kMargin + kStripPitch * i;
-            return Box(left, kStripCardsTop, left + kStripPitch - kStripGap, kStripCardsTop + kStripCardHeight);
-        }
-        const int w = (kDeckWidth - 16) / 4;
-        return Deck(12 + w * (i % 4), 79 + 115 * (i / 4), w - 8, 107);
-    }
-    /// Expression in the head of the macros, where the host controls' caption was: its name, its bar, its value.
-    RECT ExpressionStrip() const { return ExpressionPart(16, 44, kDeckWidth - 232, 25); }
-    RECT ExpressionBar() const { return ExpressionPart(266, 44, kDeckWidth - 528, 25); }
-    /// Expression -> Morph (0.7): the switch in the strip, after the name.
-    RECT ExpressionMorphKey() const { return ExpressionPart(200, 47, 60, 19); }
-    RECT ExpressionValue() const { return ExpressionPart(kDeckWidth - 258, 44, 42, 25); }
-    int CardPad() const { return Strip() && !Wide ? 6 : 13; }
+    // Expression, in the strip's head on every page: EXPRESSION, what it moves, its bar, its value.
+    RECT ExpressionStrip() const { return Wide ? InStrip(16, 8, 404, 25) : InStrip(12, 8, 356, 25); }
+    RECT ExpressionBar() const { return Wide ? InStrip(208, 8, 164, 25) : InStrip(200, 8, 126, 25); }
+    RECT ExpressionValue() const { return Wide ? InStrip(374, 8, 42, 25) : InStrip(328, 8, 38, 25); }
+    // Macros: Auto map and Center beside the tabs, the eight cards in a row - as Routing's.
+    RECT MacroAction(int index) const { return Wide ? InStrip(926 + 76 * index, 8, 72, 25) : InStrip(376 + 84 * index, 8, 78, 25); }
+    RECT MacroCard(int i) const { return InStrip(kMargin + kStripPitch * i, kStripPage, kStripPitch - kStripGap, kStripCardHeight); }
+    static constexpr int kCardPad = Wide ? 13 : 6;
     /// The EXP mark at a macro card's top right: Expression moves that macro.
     RECT ExpressionTag(int i) const {
         const RECT card = MacroCard(i);
-        const int right = card.right - Px(Strip() && !Wide ? 4 : 11);
-        return RECT{right - Px(Strip() && !Wide ? 32 : 36), card.top + Px(5), right, card.top + Px(21)};
+        const int right = card.right - Px(Wide ? 11 : 4);
+        return RECT{right - Px(Wide ? 36 : 32), card.top + Px(5), right, card.top + Px(21)};
     }
     RECT MacroNumber(int i) const {
         RECT box = MacroCard(i);
-        box.top = box.bottom - Px(Strip() ? 28 : 31);
+        box.top = box.bottom - Px(28);
         box.bottom -= Px(4);
-        box.left += Px(CardPad() + 1);
-        box.right -= Px(CardPad() + 1);
+        box.left += Px(kCardPad + 1);
+        box.right -= Px(kCardPad + 1);
         return box;
     }
-    RECT PanelClose() const {
-        return Moved(kControlsRight - kPanelPadding - 16, kControlsTop + 1, kControlsRight - kPanelPadding, kControlsTop + kControlsHeadHeight - 1);
-    }
-    /// The parts of a control's row in the panel: its number, what it is assigned to, its two ends, its bar.
+    /// The parts of a control's card in Routing: its number, what it is assigned to, its two ends, its bar.
     RECT ControlPart(int control, int part) const {
-        static const int compact[6] = {0, 24, 112, 148, 184, kControlRowWidth};
-        static const int full[6] = {0, 32, 166, 216, 266, kControlRowWidth};
-        const int* kEdges = Wide ? full : compact;
-        const int left = kPanelLeft + kPanelPadding, top = kControlsTop + kControlsHeadHeight + control * kControlRowHeight;
-        return Moved(left + kEdges[part], top, left + kEdges[part + 1] - (part == 4 ? 0 : 2), top + kControlRowHeight - 3);
+        struct Part {
+            int x, y, w, h;
+        };
+        static constexpr Part full[5] = {{4, 4, 25, 18}, {2, 25, 125, 18}, {6, 43, 50, 17}, {72, 43, 50, 17}, {6, 64, 117, 19}};
+        static constexpr Part compact[5] = {{4, 4, 24, 17}, {1, 23, 70, 18}, {2, 42, 29, 16}, {41, 42, 29, 16}, {4, 63, 64, 19}};
+        const Part& at = Wide ? full[part] : compact[part];
+        return InStrip(kMargin + kStripPitch * control + at.x, kStripPage + at.y, at.w, at.h);
     }
 
     /// The graph's frame for what it shows: its top stands for the latest band in the graph, 700 ms at the least; held
@@ -11009,12 +10990,59 @@ class TapView final : public EditorSurface {
     /// The wordmark in the top left corner: the logo's bars, ARCANE HARMONICS and Atavachron (Vintage: and DELAY).
     RECT LogoBox() const { return Vintage ? Box(34, 8, 336, 68) : Box(14, 6, 149, 54); }
 
-    /// Expression and the macros under a point: in the strip, or on the panel's first page.
-    void OnMacros(Hit& hit, int x, int y) const {
+    /// What of the strip is under a point: its head - the arrow, the tabs, Expression -, or a part of the page shown.
+    void OnStrip(Hit& hit, int x, int y) const {
+        hit.spot = Spot::Strip;
+        if (Inside(StripClose(), x, y)) {
+            hit.spot = Spot::StripClose;
+            return;
+        }
+        if (Inside(ExpressionStrip(), x, y)) {
+            hit.spot = Spot::Expression;
+            return;
+        }
+        for (int i = 0; i < StripTabs; ++i) {
+            if (Inside(StripPage(i), x, y)) {
+                hit.spot = Spot::StripPage;
+                hit.action = i;
+                return;
+            }
+        }
+        const auto among = [&](Spot spot, int count, const auto& box) {
+            for (int i = 0; i < count; ++i) {
+                if (!Inside(box(i), x, y)) continue;
+                hit.spot = spot;
+                hit.action = i;
+                return;
+            }
+        };
+        switch (Page()) {
+            case PatternsTab:
+                among(Spot::Pattern, kPatternKeys, [&](int i) { return PatternKey(i); });
+                return;
+            case RandomizeTab:
+                among(Spot::Variation, kVariationKeys, [&](int i) { return VariationKey(i); });
+                return;
+            case MorphTab:
+                among(Spot::Morph, kMorphKeys, [&](int i) { return MorphKey(i); });
+                return;
+            case DemosTab:
+                among(Spot::Demo, kShowCount, [&](int i) { return ShowKey(i); });
+                return;
+            case RoutingTab:
+                for (int i = 0; i < kControls; ++i) {
+                    if (!Inside(MacroCard(i), x, y)) continue;
+                    hit.routed = true;
+                    hit.control = i;
+                    hit.spot = Inside(ControlPart(i, 4), x, y) ? Spot::ControlBar : Inside(ControlPart(i, 2), x, y) ? Spot::ControlLeast
+                             : Inside(ControlPart(i, 3), x, y) ? Spot::ControlMost : Spot::ControlName;
+                }
+                return;
+            default:
+                break;
+        }
         if (Inside(MacroAction(0), x, y)) hit.spot = Spot::MapMacro;
         if (Inside(MacroAction(1), x, y)) hit.spot = Spot::CenterMacro;
-        if (Inside(ExpressionStrip(), x, y)) hit.spot = Spot::Expression;
-        if (Inside(ExpressionMorphKey(), x, y)) hit.spot = Spot::ExpressionMorph;
         for (int i = 0; i < kControls; ++i) {
             if (!Inside(MacroCard(i), x, y)) continue;
             hit.control = i;
@@ -11064,74 +11092,11 @@ class TapView final : public EditorSurface {
             return hit;
         }
         if (panel_open_ && Inside(PanelBox(), x, y)) {      // all of the panel is the panel's: nothing under it is reached
-            hit.spot = Inside(PanelClose(), x, y) ? Spot::PanelClose : Spot::Panel;
-            // With the strip open its keys are the panel's tabs, and all of the head drags the panel.
-            if (!Strip() && Inside(RouteSwitch(), x, y)) hit.spot = Spot::Routing;
-            if (hit.spot != Spot::Panel) return hit;
-            if (Inside(PanelHead(), x, y)) hit.spot = Spot::PanelHead;
-            if (!routing_) {
-                for (int i = 0; i < 5 && !Strip(); ++i) {
-                    if (Inside(PageTab(i), x, y)) {
-                        hit.spot = Spot::DeckPage;
-                        hit.action = i;
-                        return hit;
-                    }
-                }
-                if (hit.spot == Spot::PanelHead) return hit;
-                if (deck_ == 4) {
-                    for (int i = 0; i < kShowCount; ++i) {
-                        if (Inside(ShowKey(i), x, y)) {
-                            hit.spot = Spot::Demo;
-                            hit.action = i;
-                            return hit;
-                        }
-                    }
-                    if (plugin_.Scene(plugin_.shown_place()) && Inside(ShowMorph(), x, y)) {
-                        hit.spot = Spot::DeckPage;
-                        hit.action = 3;
-                    }
-                    return hit;
-                }
-                if (deck_ == 3) {
-                    for (int i = 0; i < kMorphKeys; ++i) {
-                        if (!Inside(MorphKey(i), x, y)) continue;
-                        hit.spot = Spot::Morph;
-                        hit.action = i;
-                        break;
-                    }
-                    return hit;
-                }
-                if (deck_ == 2) {
-                    for (int i = 0; i < 96; ++i) {
-                        if (!Inside(VariationKey(i), x, y)) continue;
-                        hit.spot = Spot::Variation;
-                        hit.action = i;
-                        break;
-                    }
-                    return hit;
-                }
-                if (deck_ == 1) {
-                    for (int i = 0; i < 13; ++i) {
-                        if (!Inside(PatternKey(i), x, y)) continue;
-                        hit.spot = Spot::Pattern;
-                        hit.action = i;
-                    }
-                    return hit;
-                }
-                OnMacros(hit, x, y);
-                return hit;
-            }
-            if (hit.spot == Spot::PanelHead) return hit;
-            hit.routed = true;
-            const Spot parts[5] = {Spot::ControlName, Spot::ControlName, Spot::ControlLeast, Spot::ControlMost, Spot::ControlBar};
-            for (int control = 0; control < kControls; ++control) {
-                for (int part = 0; part < 5; ++part) {
-                    if (Inside(ControlPart(control, part), x, y)) {
-                        hit.spot = parts[part];
-                        hit.control = control;
-                        return hit;
-                    }
-                }
+            hit.spot = Inside(PanelClose(), x, y) ? Spot::PanelClose : Inside(PanelHead(), x, y) ? Spot::PanelHead : Spot::Panel;
+            for (int key = 0; key < kValueCells && hit.spot == Spot::Panel; ++key) {
+                if (!Inside(ValueKey(key), x, y)) continue;
+                hit.spot = Spot::Value;
+                hit.action = key;
             }
             return hit;
         }
@@ -11139,14 +11104,12 @@ class TapView final : public EditorSurface {
             hit.spot = Spot::Grip;
             return hit;
         }
+        if (!Strip() && Inside(StripArrow(), x, y)) {
+            hit.spot = Spot::StripArrow;
+            return hit;
+        }
         if (Strip() && Inside(StripBox(), x, y)) {
-            hit.spot = Inside(StripClose(), x, y) ? Spot::StripClose : Spot::Strip;
-            for (int i = 0; i < kStripPages; ++i) {
-                if (!Inside(StripPage(i), x, y)) continue;
-                hit.spot = Spot::StripPage;
-                hit.action = i;
-            }
-            if (hit.spot == Spot::Strip) OnMacros(hit, x, y);
+            OnStrip(hit, x, y);
             return hit;
         }
         if (Wide && Inside(LogoBox(), x, y)) {
@@ -11314,52 +11277,51 @@ class TapView final : public EditorSurface {
         return true;
     }
 
+    /// The table of all values, in the panel: opened, or closed.
     void ShowPanel(bool open) {
-        if (!open) StopSweep();
         HideTip();
         if (open != panel_open_) {
             panel_open_ = open;
             hover_ = Hit{};
             Redraw();
         }
-        if (open) PlacePanel(panel_x_, panel_y_);   // another page's size, or a window that is lower now: within it
+        if (open) PlacePanel(panel_x_, panel_y_);   // a window that is lower now: within it
     }
 
-    /// The Macros button (UI-03): the macros' strip under the layout, opened - or closed, and with it the panel its keys open.
-    /// A host that gives no more room has the macros on the panel's first page, over the layout, as before 0.8.
-    void MacrosButton() {
-        if (Strip()) {
-            ShowPanel(false);
-            OpenStrip(false);
-        } else if (panel_open_) {
-            ShowPanel(false);
-        } else if (!OpenStrip(true)) {
-            ShowPanel(true);
-        }
-    }
+    /// The strip of pages opened under the layout, on the page it shows - or closed, and with it what belongs to a page.
     bool OpenStrip(bool open) {
         HideTip();
         hover_ = Hit{};
+        if (!open) {
+            StopSweep();
+            ShowPanel(false);
+        }
         const bool done = host_.AskStrip(open);
-        if (done && panel_open_) PlacePanel(panel_x_, panel_y_);
         Redraw();
         return done;
     }
-    /// A page's key in the strip: its page in the panel - a second click closes it. `page`: 0 .. 3 Patterns .. Demos, 4 Routing.
-    bool StripPageOpen(int page) const { return panel_open_ && (page == 4 ? routing_ : !routing_ && deck_ == page + 1); }
-    void StripKey(int page) {
-        if (StripPageOpen(page)) {
-            ShowPanel(false);
-            return;
-        }
-        routing_ = page == 4;
-        if (!routing_) deck_ = page + 1;
-        ShowPanel(true);
+    /// A tab of the strip: its page in the same place, the window as it is. The project keeps the tab while the strip is open.
+    void ShowPage(int page) {
+        HideTip();
+        if (page == Page()) return;
+        ShowPanel(false);                           // Values... is Randomize's
+        state_.strip_page = page;
+        if (Strip()) plugin_.set_strip_tab(page + 1);
+        hover_ = Hit{};
         Redraw();
     }
+    /// The Macros button (UI-04): Macros, wherever the strip stands - and closed from there.
+    void MacrosButton() {
+        if (Strip() && Page() == MacrosTab) {
+            OpenStrip(false);
+            return;
+        }
+        ShowPage(MacrosTab);
+        if (!Strip()) OpenStrip(true);
+    }
 
-    /// Escape: a name being typed is left as it was; else the first that is open of a menu, the list and the controls'
-    /// panel is closed. False: none was open.
+    /// Escape: a name being typed is left as it was; else the first that is open of a menu, the list and the table of all
+    /// values is closed - not the strip. False: none was open.
     bool Dismiss() {
         HideTip();
         if (about_open_) {
@@ -12416,11 +12378,12 @@ class TapView final : public EditorSurface {
             case Spot::ControlsButton:
                 MacrosButton();
                 return;
+            case Spot::StripArrow:
             case Spot::StripClose:
-                MacrosButton();
+                OpenStrip(hit.spot == Spot::StripArrow);
                 return;
             case Spot::StripPage:
-                StripKey(hit.action);
+                ShowPage(hit.action);
                 return;
             case Spot::PanelHead:
                 if (twice) {                        // back under the Macros button
@@ -12438,28 +12401,18 @@ class TapView final : public EditorSurface {
                     OpenAbout();
                 }
                 return;
-            case Spot::Routing:
-                routing_ = !routing_;
-                PlacePanel(panel_x_, panel_y_);
-                Redraw();
-                return;
             case Spot::Demo:
                 plugin_.LoadShow(hit.action + 1);
                 Look();
-                return;
-            case Spot::DeckPage:
-                if (hit.action == 0 && !Strip() && OpenStrip(true)) {     // the macros have a place of their own under the layout
-                    ShowPanel(false);
-                    return;
-                }
-                deck_ = hit.action;
-                Redraw();
                 return;
             case Spot::Morph:
                 MorphAction(hit.action, x);
                 return;
             case Spot::Variation:
                 VariationClick(hit.action);
+                return;
+            case Spot::Value:
+                ToggleLock(hit.action / 9 - 1, hit.action % 9 - 1);
                 return;
             case Spot::Pattern:
                 if (hit.action < 6) pattern_ = hit.action;
@@ -12494,11 +12447,6 @@ class TapView final : public EditorSurface {
                 return;
             case Spot::ExpressionTag:
                 plugin_.ToggleExpressionMark(hit.control);
-                Look();
-                Redraw();
-                return;
-            case Spot::ExpressionMorph:
-                plugin_.ToggleExpressionMorph();
                 Look();
                 Redraw();
                 return;
@@ -12915,7 +12863,7 @@ class TapView final : public EditorSurface {
         // Nothing held: what is under the mouse is marked - while the list is open, only in the list.
         if constexpr (!Matrix && !Vintage) {
             if (!list_open_) {
-                const bool under_panel = panel_open_ && Inside(PanelBox(), x, y);
+                const bool under_panel = (panel_open_ && Inside(PanelBox(), x, y)) || (Strip() && Inside(StripBox(), x, y));
                 TrackBloom(under_panel ? -1 : x, under_panel ? -1 : y);
             }
         }
@@ -13357,10 +13305,12 @@ class TapView final : public EditorSurface {
         Add(L"Triplet", Action::Triplet, 0, true, plugin_.grid_triplet());
         ShowMenu(x, y);
     }
-    /// The menu on Morph's bar (0.8, the author's decision 23): whether the mod wheel moves it.
+    /// The menu on Morph's bar (0.8, the author's decisions 23 and 26): what moves Morph. While Expression does, the wheel
+    /// rests: its item keeps its tick and cannot be chosen.
     void OpenMorphMenu(int x, int y) {
         menu_ = Menu{};
-        Add(L"MIDI mod wheel (CC1) moves Morph", Action::ModWheel, 0, true, plugin_.mod_wheel());
+        Add(L"Expression moves Morph", Action::ExpressionMorph, 0, true, plugin_.expression_morph());
+        Add(L"MIDI mod wheel (CC1) moves Morph", Action::ModWheel, 0, !plugin_.ExpressionMorphShown(), plugin_.mod_wheel());
         ShowMenu(x, y);
     }
     /// A word for the user over the graph, for a few seconds.
@@ -13662,6 +13612,10 @@ class TapView final : public EditorSurface {
             case Action::Triplet:
                 plugin_.GridInWindow(plugin_.grid_denominator(), !plugin_.grid_triplet());
                 return;
+            case Action::ExpressionMorph:
+                plugin_.ToggleExpressionMorph();
+                Redraw();
+                break;
             case Action::ModWheel:
                 plugin_.ToggleModWheel();
                 break;
@@ -13906,7 +13860,7 @@ class TapView final : public EditorSurface {
             }
         }
         WideFormat(text, 64, count ? L"Macros %d" : L"Macros", count);
-        key(ControlsButton(), Spot::ControlsButton, text, panel_open_ || Strip() || count ? Colours().accent : Colours().bright);
+        key(ControlsButton(), Spot::ControlsButton, text, Strip() || count ? Colours().accent : Colours().bright);
         if (Matrix) {
             g.Block(ViewButton(), hover_.spot == Spot::ViewButton ? Colours().view_hover : Colours().bright, 6);
             g.Label(ViewButton(), L"View   Matrix  \u25be", V::Strong, Colours().view_text);
@@ -15312,7 +15266,7 @@ class TapView final : public EditorSurface {
             PedalKey(PageBox(i), i ? L"Edit" : L"Play", hover_.spot == Spot::Page && hover_.action == i,
                      page_ == i ? Pedal::key_lit : 0);
         }
-        PedalKey(ControlsButton(), L"Macros", hover_.spot == Spot::ControlsButton, panel_open_ || Strip() ? Pedal::key_lit : 0);
+        PedalKey(ControlsButton(), L"Macros", hover_.spot == Spot::ControlsButton, Strip() ? Pedal::key_lit : 0);
         PedalKey(ViewButton(), L"View  Vintage  \u25be", hover_.spot == Spot::ViewButton);
         PedalScreen();
         PedalKeys();
@@ -15503,7 +15457,8 @@ class TapView final : public EditorSurface {
     /// While nothing lies over them, the meters (and in Vintage the scope and the tempo lamp) can be drawn alone,
     /// many times a second, without the rest of the frame.
     int Tiles(RECT* tiles, int room) override {
-        const bool covered = about_open_ || Numeric() || tip_visible_ || menu_.open || panel_open_ || notes_open_ || list_open_;
+        const bool covered = about_open_ || Numeric() || tip_visible_ || menu_.open || panel_open_ || notes_open_ || list_open_
+            || (Strip() && !host_.StripRoom());     // the strip over the layout's lower part
         if (covered || room < 3) {
             return 0;
         }
@@ -15534,7 +15489,7 @@ class TapView final : public EditorSurface {
     // meters, use normal compositing instead. WM_PRINTCLIENT also takes the normal path for a full DC.
 
     // One tooltip layer, anchored to the same rectangles as the mouse targets. No focus or input capture.
-    mutable wchar_t history_tip_[128] = {};
+    mutable wchar_t history_tip_[128] = {}, long_tip_[320] = {};
     struct Tip {
         RECT anchor = {};
         const wchar_t* text = nullptr;
@@ -15599,6 +15554,10 @@ class TapView final : public EditorSurface {
                 }
             case Action::ToggleTooltips: return L"Show or hide hover tips in every layout.";
             case Action::About: return L"Version and a quick guide to the controls.";
+            case Action::ExpressionMorph:
+                return plugin_.expression_morph() ? L"Give Expression its macros back. Morph stays where it is."
+                    : L"Expression moves Morph instead of the macros: heel A, toe B. Nothing jumps: it starts where Morph is.";
+            case Action::ModWheel: return L"The controller's mod wheel, CC1. While Expression moves Morph it rests.";
             case Action::ToggleFlow: return L"Show signal moving along active routes. Short delays are slowed for clarity.";
             case Action::Number: return L"Type an exact value. Enter to apply, Esc to cancel.";
             case Action::Zoom: return L"Set the size of this layout.";
@@ -15680,30 +15639,31 @@ class TapView final : public EditorSurface {
             case Spot::Level: return {LevelBox(), Vintage ? L"Drag to adjust output. Double-click for 0 dB."
                                                          : L"Adjust output across all presets. Double-click for 0 dB."};
             case Spot::ControlsButton:
-                return {ControlsButton(), panel_open_ || Strip() ? L"Close the macros."
-                                                                 : L"Expression and the eight macros under the window. Its keys open patterns, randomize, morph, demos and routing."};
+                return {ControlsButton(), !Strip() ? L"Expression and the eight macros, in a strip under the window."
+                                          : Page() == MacrosTab ? L"Close the strip." : L"Show the macros."};
             case Spot::ViewButton: return {ViewButton(), L"Choose a layout or toggle tips. Double-click to switch layouts."};
-            case Spot::Routing: return {RouteSwitch(), routing_ ? L"Back to macros." : L"Edit the original host control assignments and ranges."};
             case Spot::CenterMacro: return {MacroAction(1), L"Reset macro offsets only. Manual assignments are unchanged."};
             case Spot::MapMacro: return {hit.control >= 0 ? MacroCard(hit.control) : MacroAction(0), L"Assign free controls at neutral (50%)."};
-            case Spot::Expression:
-                return {ExpressionStrip(), plugin_.ExpressionName(plugin_.shown_place()).empty()
-                                               ? L"Expression moves nothing in this preset yet: tag macro cards with EXP."
-                                               : plugin_.ExpressionMorphShown()
-                                               ? L"Moves Morph, heel A, toe B: the host's Expression parameter. The macros marked EXP rest."
-                                               : L"Moves the macros marked EXP: the host's Expression parameter. Drag to play it; double-click for 50%, the saved sound."};
-            case Spot::ExpressionMorph:
-                return {ExpressionMorphKey(),
-                        plugin_.expression_morph()
-                            ? (plugin_.Morph().Ready() ? L"Expression moves Morph: heel A, toe B. Click to give Expression its macros back."
-                                                       : L"On, but Morph has no two ends yet: Expression moves its macros meanwhile.")
-                            : L"Let Expression move Morph instead of macros: heel A, toe B. Nothing jumps: Expression starts where Morph "
-                              L"is. While Morph moves, this instance uses about twice the CPU."};
+            case Spot::Expression: {
+                const std::wstring name = plugin_.ExpressionName(plugin_.shown_place());
+                if (plugin_.ExpressionMorphShown()) {
+                    return {ExpressionStrip(), L"Moves Morph, heel A, toe B: the host's Expression parameter. The macros marked EXP rest. "
+                                               L"Switched by a right-click on Morph's bar."};
+                }
+                if (plugin_.expression_morph()) {
+                    return {ExpressionStrip(), L"Moves the macros marked EXP until Morph has its two ends: then it moves Morph. "
+                                               L"Switched by a right-click on Morph's bar."};
+                }
+                if (name.empty()) return {ExpressionStrip(), L"Expression moves nothing in this preset yet: tag macro cards with EXP."};
+                WideFormat(long_tip_, 320, L"Moves %ls, the macros marked EXP: the host's Expression parameter. Drag to play it; double-click for 50%%, the saved sound.",
+                           name.c_str());
+                return {ExpressionStrip(), long_tip_};
+            }
             case Spot::ExpressionTag:
                 return {ExpressionTag(hit.control), !plugin_.expression_plan(plugin_.shown_place()).Moves(hit.control)
                                                         ? L"Let Expression move this macro in this preset."
                                                         : plugin_.ExpressionMorphShown()
-                                                        ? L"Rests while Expression moves Morph. Click to release it."
+                                                        ? L"Rests while Expression moves Morph (right-click on Morph's bar). Click to release it."
                                                         : L"Expression moves this macro in this preset. Click to release it."};
             case Spot::Morph: {
                 const RECT box = MorphKey(hit.action);
@@ -15717,10 +15677,7 @@ class TapView final : public EditorSurface {
                     case 5: return {box, L"Routing, groups and switches change halfway."};
                     case 6: return {box, L"Routing, groups and switches change at the end of the way."};
                     case 10:
-                        if (plugin_.ExpressionMorphShown()) return {box, L"Expression moves Morph. Switch it off by \u2192 Morph beside EXPRESSION to drag here."};
-                        return {box, ready ? L"Drag to blend A and B: the host's Morph parameter, like its knob - no step of Undo. "
-                                             L"While Morph moves, this instance uses about twice the CPU."
-                                           : L"Capture a sound on each side first."};
+                        return {box, plugin_.ExpressionMorphShown() ? kMorphByExpressionNote : ready ? kMorphBarTip : kMorphNoEndsTip};
                     case 11:
                     case 12:
                         return {box, ready ? L"Sweep there in the sweep time, recorded as automation while the host writes it. "
@@ -15733,15 +15690,39 @@ class TapView final : public EditorSurface {
                                                        L"Morph moves, this instance uses about twice the CPU."};
                 }
             }
-            case Spot::PanelClose: return {PanelClose(), Strip() ? L"Close this page." : L"Close the automation controls.", L"Esc"};
-            case Spot::PanelHead: return {PanelHead(), L"Drag to move this page out of the way. Double-click puts it back."};
-            case Spot::StripClose: return {StripClose(), L"Close the macros."};
+            case Spot::Pattern:
+                return {PatternKey(hit.action), hit.action < 6 ? L"Show this shape for the eight taps. Nothing changes until Apply."
+                                              : hit.action < 9 ? L"How long the pattern is. Nothing changes until Apply."
+                                              : hit.action < 12 ? L"How far the pattern spreads. Nothing changes until Apply."
+                                              : L"Replaces all 8 paths with parallel taps. Mix and controls stay intact."};
+            case Spot::Variation: {
+                static const wchar_t* const words[kLockValues] = {
+                    L"Randomize varies the sound a little.", L"Randomize varies the sound within musical limits.", L"Randomize goes far.",
+                    L"Lock every value of every tap.", L"Let go of every lock.",
+                    L"Vary every value that is not locked. Mix and routing never change. Undo brings the sound back.",
+                    L"Every tap's values in a table, each with its lock."};
+                return {VariationKey(hit.action), hit.action < kLockValues ? words[hit.action]
+                                                : hit.action < kLockTaps ? L"Lock this value in all eight taps, or let go of it."
+                                                                         : L"Lock all values of this tap, or let go of them."};
+            }
+            case Spot::Value: return {ValueKey(hit.action), L"Click a value, row or tap to lock. Dim values stay fixed. Mix and routing never change."};
+            case Spot::Demo: {
+                const auto& s = kShows[hit.action];
+                WideFormat(long_tip_, 320, L"A   %ls   \u2192   B   %ls.   %ls\nLoads the sound and both Morph ends. Undo restores the previous sound; your saved presets are never overwritten.",
+                           s.start, s.finish, s.cue);
+                return {ShowKey(hit.action), long_tip_};
+            }
+            case Spot::PanelClose: return {PanelClose(), L"Close this table.", L"Esc"};
+            case Spot::PanelHead: return {PanelHead(), L"Drag to move this table out of the way. Double-click puts it back."};
+            case Spot::StripArrow: return {StripArrow(), L"Open the strip: macros, patterns, Morph and more."};
+            case Spot::StripClose: return {StripClose(), L"Close the strip."};
             case Spot::StripPage: {
-                static const wchar_t* const words[kStripPages] = {
+                static const wchar_t* const words[StripTabs] = {
+                    L"Expression and the eight macros.",
                     L"Lay out all eight taps as a pattern.", L"Vary the sound within musical limits, with locks.",
                     L"Blend between two captured sounds.", L"Twelve sounds with both Morph ends ready.",
                     L"Edit the original host control assignments and ranges."};
-                return {StripPage(hit.action), StripPageOpen(hit.action) ? L"Close this page." : words[hit.action]};
+                return {StripPage(hit.action), words[hit.action]};
             }
             case Spot::Grip: return {GripBox(), L"Drag to resize. Double-click for 100%. Right-click for sizes."};
             case Spot::Sync:
@@ -15856,7 +15837,7 @@ class TapView final : public EditorSurface {
                 const int i = hit.control;
                 if (!hit.routed) return {MacroCard(i), L"Drag to adjust. Click the number to type. Right-click to unmap."};
                 const auto field = plugin_.assignment(i).target;
-                const RECT row = {ControlPart(i, 0).left, ControlPart(i, 0).top, ControlPart(i, 4).right, ControlPart(i, 4).bottom};
+                const RECT row = MacroCard(i);
                 if (field == ud::ControlTarget::Off) {
                     return {row, Vintage ? L"Right-click a pedal parameter to assign it to this control."
                                         : Modern ? L"Right-click a parameter in the inspector to assign it to this control."
@@ -15892,9 +15873,28 @@ class TapView final : public EditorSurface {
         if (!tip.text) {
             return;
         }
-        const int pad = Px(6), height = Px(34);
-        const int measured = graphics_.Measure(tip.text, V::UiCell);
-        const int width = Within(measured + Px(tip.key ? 64 : 24), Px(36), Px(kViewWidth) - 2 * pad);
+        // One line - or as many as the text has (a new line of its own) and the window's width asks for.
+        const int pad = Px(6), beside = Px(tip.key ? 64 : 24), room = Px(kViewWidth) - 2 * pad - beside;
+        std::vector<std::wstring> rows(1);
+        for (const wchar_t* word = tip.text; *word != L'\0';) {
+            const wchar_t* end = word;
+            while (*end != L'\0' && *end != L' ' && *end != L'\n') ++end;
+            const std::wstring next = rows.back().empty() ? std::wstring(word, end) : rows.back() + L' ' + std::wstring(word, end);
+            if (!rows.back().empty() && graphics_.Measure(next.c_str(), V::UiCell) > room) {
+                rows.emplace_back(word, end);
+            } else {
+                rows.back() = next;
+            }
+            if (*end == L'\n') rows.emplace_back();
+            word = *end == L'\0' ? end : end + 1;
+        }
+        int measured = 0;
+        for (const std::wstring& row : rows) {
+            const int wide = graphics_.Measure(row.c_str(), V::UiCell);
+            measured = wide > measured ? wide : measured;
+        }
+        const int row_height = Px(17), height = Px(34) + (static_cast<int>(rows.size()) - 1) * row_height;
+        const int width = Within(measured + beside, Px(36), Px(kViewWidth) - 2 * pad);
         const int left = Within(static_cast<int>(tip.anchor.left), pad, Px(kViewWidth) - width - pad);
         const int above = tip.anchor.top - pad - height;
         const int limit = Px(Bottom()) - height - pad;
@@ -15907,9 +15907,12 @@ class TapView final : public EditorSurface {
         VFill(box, p.tip_paper, radius);
         VFrame(box, p.tip_edge, radius);
         VFill({box.left + Px(1), box.top + Px(1), box.left + Px(4), box.bottom - Px(1)}, gold, radius > 0 ? 1.5f : 0.0f);
-        VText(tip.text, {box.left + Px(11), box.top, box.right - Px(tip.key ? 41 : 9), box.bottom}, p.tip_text, V::UiCell);
+        for (std::size_t row = 0; row < rows.size(); ++row) {
+            const int down = static_cast<int>(row) * row_height;
+            VText(rows[row].c_str(), {box.left + Px(11), box.top + down, box.right - Px(tip.key ? 41 : 9), box.top + down + Px(34)}, p.tip_text, V::UiCell);
+        }
         if (tip.key) {
-            const RECT key = {box.right - Px(39), box.top + Px(6), box.right - Px(7), box.bottom - Px(6)};
+            const RECT key = {box.right - Px(39), box.top + Px(6), box.right - Px(7), box.top + Px(28)};
             VFill(key, p.tip_key_paper, radius > 0 ? 3.0f : 0.0f);
             VText(tip.key, key, gold, V::UiSmall, V::Centre);
         }
@@ -16232,9 +16235,9 @@ class TapView final : public EditorSurface {
         face_ = V::UiCell;
         VWrite(L"View", view, TempoInkColour(), kCentred);
         PaintLevel();
-        // The controls' button: lit while their panel is open; how many of them have something assigned.
+        // The Macros button: lit while the strip is open; how many of the controls have something assigned.
         const RECT button = ControlsButton();
-        const bool open = panel_open_ || Strip();
+        const bool open = Strip();
         VFill(button, open ? ChosenPaperColour() : (hover_.spot == Spot::ControlsButton ? UnderMousePaperColour() : ListPaperColour()));
         VFrame(button, open ? BarHeldInkColour() : EdgeColour());
         int assigned = 0;
@@ -16425,20 +16428,15 @@ class TapView final : public EditorSurface {
         VWrite(name.empty() ? L"(empty)" : name.c_str(), RECT{box.left + Px(42), box.top, right - Px(4), box.bottom}, ink, kLeft);
     }
 
-    /// The controls' panel under their button: what each control is assigned to, the values at its two ends, and where
-    /// it stands; a cross to close it.
+    /// A key of the strip or of the panel; `active`: lit.
     void DeckKey(RECT r, const wchar_t* label, bool active, bool hot) {
         const int inset = Wide ? Px(4) : 0;
         VFill(r, active ? TempoPaperColour() : hot ? UnderMousePaperColour() : ListPaperColour(), Wide ? 4.0f : 0.0f);
         VWrite(label, r, active ? TempoInkColour() : InkColour(), kCentred);
         if (active || hot) VFill({r.left + inset, r.bottom - Px(2), r.right - inset, r.bottom}, TempoInkColour(), Wide ? 1.0f : 0.0f);
     }
-    void DeckNote(const wchar_t* text) {
-        face_ = V::UiSmall;
-        VWrite(text, Deck(16, 306, kDeckWidth - 32, 27), FaintInkColour(), kLeft);
-    }
     // A sweep is one gesture of the host's parameter - no step of Undo (variant 3). If host recall, a program change,
-    // panel closure or a new gesture intervenes, never resume writing afterwards.
+    // the strip closed or a new gesture intervenes, never resume writing afterwards.
     double sweep_start_ = 0, sweep_seconds_ = 0, sweep_last_tick_ = 0;
     float sweep_from_ = 0, sweep_to_ = 1;
     int sweep_place_ = -1;
@@ -16448,17 +16446,23 @@ class TapView final : public EditorSurface {
     // 11, 12 To A and To B; 13 Stop; 14..17 1, 2, 4 and 8 bars.
     static constexpr int kMorphKeys = 18;
     RECT MorphKey(int action) const {
-        if (action == 0 || action == 1) return Deck(action ? kDeckWidth - 131 : 15, 50, 116, 28);
-        if (action == 2) return Deck(kDeckWidth / 2 - 84, 50, 101, 28);
-        if (action == 3) return Deck(kDeckWidth / 2 + 22, 50, 62, 28);
-        if (action < 7) return Deck(15 + (action - 4) * 78, 203, 75, 26);
-        if (action < 10) return Deck(kDeckWidth - 246 + (action - 7) * 78, 203, 75, 26);
-        if (action == 10) return Deck(28, 119, kDeckWidth - 56, 48);
-        if (action == 11 || action == 12) return Deck(kDeckWidth / 2 + (action == 11 ? -182 : 67), 267, 115, 34);
-        if (action == 13) return Deck(kDeckWidth / 2 - 53, 267, 106, 34);
-        return Deck(kDeckWidth - 246 + (action - 14) * 58, 233, 55, 26);      // 14..17: 1, 2, 4 and 8 bars
+        const int time = action < 10 ? action - 7 : action - 11, way = action == 11 ? 0 : action == 13 ? 1 : 2;
+        if (Wide) {
+            if (action < 2) return InStrip(action ? 604 : 16, 42, 131, 27);
+            if (action < 4) return InStrip(action == 2 ? 16 : 83, 100, 64, 27);
+            if (action < 7) return InStrip(300 + 97 * (action - 4), 100, 94, 27);
+            if (action == 10) return InStrip(164, 42, 424, 31);
+            if (action >= 11 && action <= 13) return InStrip(750 + 119 * way, 100, 116, 27);
+            return InStrip(750 + 51 * time, 59, 48, 26);
+        }
+        if (action < 2) return InStrip(action ? 515 : 12, 69, 101, 25);
+        if (action < 4) return InStrip(action == 2 ? 12 : 81, 111, 66, 22);
+        if (action < 7) return InStrip(160 + 76 * (action - 4), 111, 73, 22);
+        if (action == 10) return InStrip(126, 69, 376, 25);
+        if (action >= 11 && action <= 13) return InStrip(402 + 72 * way, 111, 70, 22);
+        return InStrip(64 + 79 * time, 135, 76, 22);
     }
-    /// `cut`: the sweep stops because something else changed (a project recalled, an edit, another preset, the panel
+    /// `cut`: the sweep stops because something else changed (a project recalled, an edit, another preset, the strip
     /// closed): its gesture ends without a last value.
     void StopSweep(bool cut = false) {
         if (!running_) return;
@@ -16479,7 +16483,7 @@ class TapView final : public EditorSurface {
     }
     void SweepTick() {
         if (!running_) return;
-        if (plugin_.shown_place() != sweep_place_ || !panel_open_ || plugin_.EditRevision() != sweep_revision_) {
+        if (plugin_.shown_place() != sweep_place_ || !Strip() || plugin_.EditRevision() != sweep_revision_) {
             StopSweep(true);
             return;
         }
@@ -16557,46 +16561,83 @@ class TapView final : public EditorSurface {
             if (disabled) VWrite(labels[i], box, DimInkColour(), kCentred);
             else DeckKey(box, labels[i], active, hover_.spot == Spot::Morph && hover_.action == i);
         }
+        // Under the bar: what each end is, and between them where Morph stands.
         face_ = V::UiSmall;
         for (int i = 0; i < 2; ++i) {
             const int place = m.pin[i].place;
             const int id = m.pin[i].scene;
             const std::wstring text = place < 0 ? L"Not captured" : !id ? plugin_.Label(place)
                 : std::wstring(kShows[id - 1].title) + L"  /  " + (i ? kShows[id - 1].finish : kShows[id - 1].start);
-            const auto r = Deck(i ? kDeckWidth / 2 + 52 : 15, 86, kDeckWidth / 2 - 67, 24);
+            const RECT r = Wide ? InStrip(i ? 470 : 16, 74, i ? 265 : 266, 20) : InStrip(i ? 410 : 12, 95, 206, 15);
             VWrite(text.c_str(), r, FaintInkColour(), (i ? DT_RIGHT : DT_LEFT) | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
         const RECT track = MorphKey(10);
         const int x = track.left + Whole((track.right - track.left) * m.position);
-        const int cy = track.top + Px(24);
+        const int cy = track.top + Px(Wide ? 14 : 12), half = Px(Wide ? 12 : 10);
         const unsigned ink = m.Ready() ? TempoInkColour() : DimInkColour();
         VFill({track.left, cy - Px(2), track.right, cy + Px(2)}, EdgeColour());
         if (m.Ready()) VFill({track.left, cy - Px(2), x, cy + Px(2)}, ink);
-        for (int tick = 0; tick <= 20; ++tick) {
+        for (int tick = 0; tick <= 20 && Wide; ++tick) {
             const int sx = track.left + (track.right - track.left) * tick / 20;
             VFill({sx, cy + Px(8), sx + Px(1), cy + Px(tick % 5 ? 11 : 15)}, BarInkColour());
         }
-        if (m.Ready()) VFill({x - Px(4), cy - Px(12), x + Px(4), cy + Px(12)}, ink);
+        if (m.Ready()) VFill({x - Px(4), cy - half, x + Px(4), cy + half}, ink);
         wchar_t text[48];
         if (plugin_.ExpressionMorphShown()) WideFormat(text, 48, L"%.1f%%  by Expression", 100. * m.position);
         else WideFormat(text, 48, L"%.1f%%", 100. * m.position);
-        face_ = V::UiName;
-        VWrite(m.Ready() ? text : L"\u2014", Deck(kDeckWidth / 2 - 110, 82, 220, 36), ink, kCentred);
+        face_ = Wide ? V::UiName : V::UiCell;
+        VWrite(m.Ready() ? text : L"\u2014", Wide ? InStrip(286, 74, 180, 20) : InStrip(222, 95, 184, 15), ink, kCentred);
         face_ = V::UiSmall;
-        VWrite(L"SWITCHES & ROUTING", Deck(15, 174, 238, 25), FaintInkColour(), kLeft);
-        VWrite(L"SWEEP TIME", Deck(kDeckWidth - 246, 174, 231, 25), FaintInkColour(), kLeft);
-        DeckNote(plugin_.ExpressionMorphShown() ? kMorphByExpressionNote
-                 : m.Ready() ? kMorphCpuNote : L"Capture a sound on each side, or use both snapshots from Compare A/B.");
+        if (Wide) {
+            VWrite(L"SWITCHES & ROUTING", InStrip(157, 100, 141, 27), FaintInkColour(), kLeft);
+            VWrite(L"SWEEP TIME", InStrip(750, 42, 354, 15), FaintInkColour(), kLeft);
+        } else {
+            VWrite(L"SWEEP", InStrip(12, 135, 50, 22), FaintInkColour(), kLeft);
+        }
     }
 
+    // Randomize in the strip: 0 Subtle, 1 Musical, 2 Bold, 3 Lock all, 4 Unlock all, 5 Randomize, 6 Values..., then a lock for
+    // each of the nine values in all taps, and one for each tap with all its values.
+    static constexpr int kLockValues = 7, kLockTaps = kLockValues + 9, kVariationKeys = kLockTaps + ud::kBands;
     RECT VariationKey(int key) const {
-        if (key < 3) return Deck(12 + key * 80, 45, 76, 26);
-        if (key == 3) return Deck(kDeckWidth - 280, 45, 74, 26);
-        if (key == 4) return Deck(kDeckWidth - 202, 45, 80, 26);
-        if (key == 5) return Deck(kDeckWidth - 118, 45, 106, 26);
-        const int row = (key - 6) / 9, col = (key - 6) % 9;
+        if (key >= kLockValues) {
+            const bool taps = key >= kLockTaps;
+            const int i = key - (taps ? kLockTaps : kLockValues), of = taps ? ud::kBands : 9;
+            const int left = Wide ? 112 : 12, all = Wide ? 995 : 607, from = all * i / of;
+            return InStrip(left + from, Wide ? (taps ? 103 : 73) : (taps ? 131 : 100), all * (i + 1) / of - from - 3, Wide ? 25 : 24);
+        }
+        if (key < 3) return Wide ? InStrip(16 + 82 * key, 42, 79, 26) : InStrip(12 + 67 * key, 69, 64, 24);
+        if (key == 5) return Wide ? InStrip(948, 42, 156, 26) : InStrip(480, 69, 136, 24);
+        const int i = key == 6 ? 2 : key - 3;
+        return Wide ? InStrip(660 + 92 * i, 42, 89, 26) : InStrip(222 + 84 * i, 69, 81, 24);
+    }
+    /// The table behind Values...: ten rows of nine - the taps' numbers, then a value's name and its eight.
+    static constexpr int kValueCells = 90;
+    RECT ValueKey(int key) const {
+        const int row = key / 9, col = key % 9;
         const int w = (kDeckWidth - 119) / 8;
-        return Deck(col ? 107 + (col - 1) * w : 12, 79 + 22 * row, col ? w - 2 : 93, 20);
+        return Deck(col ? 107 + (col - 1) * w : 12, 45 + 22 * row, col ? w - 2 : 93, 20);
+    }
+    /// A value (0..8; -1 all) of a tap (0..7; -1 all) is locked, with what is linked to it. The strip and the table show and
+    /// switch the same locks.
+    bool Locked(int row, int col) const {
+        for (int r = 0; r < 9; ++r) {
+            if (row >= 0 && r != row) continue;
+            const unsigned mask = col < 0 ? 255 : plugin_.Linked(r, col);
+            if ((plugin_.locks[r] & mask) != mask) return false;
+        }
+        return true;
+    }
+    void ToggleLock(int row, int col) {
+        if (row < 0 && col < 0) return;
+        const bool all = Locked(row, col);
+        for (int r = 0; r < 9; ++r) {
+            if (row >= 0 && r != row) continue;
+            const unsigned mask = col < 0 ? 255 : plugin_.Linked(r, col);
+            if (all) plugin_.locks[r] &= ~mask;
+            else plugin_.locks[r] |= mask;
+        }
+        Redraw();
     }
     void VariationClick(int key) {
         if (key < 3) plugin_.intensity = key;
@@ -16605,152 +16646,169 @@ class TapView final : public EditorSurface {
         } else if (key == 5) {
             plugin_.Randomize();
             Look();
+        } else if (key == 6) {
+            ShowPanel(!panel_open_);
+        } else if (key < kLockTaps) {
+            ToggleLock(key - kLockValues, -1);
         } else {
-            const int row = (key - 6) / 9 - 1, col = (key - 6) % 9 - 1;
-            if (row < 0 && col < 0) return;
-            bool all = true;
-            for (int r = 0; r < 9; ++r) {
-                if (row >= 0 && r != row) continue;
-                const unsigned mask = col < 0 ? 255 : plugin_.Linked(r, col);
-                if ((plugin_.locks[r] & mask) != mask) all = false;
-            }
-            for (int r = 0; r < 9; ++r) {
-                if (row >= 0 && r != row) continue;
-                const unsigned mask = col < 0 ? 255 : plugin_.Linked(r, col);
-                if (all) plugin_.locks[r] &= ~mask;
-                else plugin_.locks[r] |= mask;
-            }
+            ToggleLock(-1, key - kLockTaps);
         }
         Redraw();
     }
+    static const wchar_t* VariationName(int row) {
+        static const wchar_t* const names[9] = {L"Time", L"Tap %", L"Level", L"Pan", L"Feedback", L"Low cut", L"High cut", L"Speed", L"Depth"};
+        return names[row];
+    }
     void PaintVariation() {
-        face_ = V::UiCell;
-        const wchar_t* keys[] = {L"Subtle", L"Musical", L"Bold", L"Lock all", L"Unlock all", L"Randomize"};
-        const wchar_t* rows[] = {L"Time", L"Tap %", L"Level", L"Pan", L"Feedback", L"Low cut", L"High cut", L"Speed", L"Depth"};
+        const wchar_t* keys[kLockValues] = {L"Subtle", L"Musical", L"Bold", L"Lock all", L"Unlock all", L"Randomize", L"Values\u2026"};
         const auto hot = [&](int key) { return hover_.spot == Spot::Variation && hover_.action == key; };
-        for (int key = 0; key < 6; ++key) {
-            DeckKey(VariationKey(key), keys[key], key == plugin_.intensity || key == 5, hot(key));
+        face_ = V::UiCell;
+        for (int key = 0; key < kLockValues; ++key) {
+            DeckKey(VariationKey(key), keys[key], key == plugin_.intensity || key == 5 || (key == 6 && panel_open_), hot(key));
         }
-        face_ = V::UiSmall;
-        VWrite(L"LOCKS", VariationKey(6), FaintInkColour(), kCentred);
-        const auto& patch = state_.seen.patch;
-        for (int i = 0; i < 8; ++i) {
+        if (!Wide) face_ = V::UiSmall;              // "Feedback" in the ninth of a Compact row
+        for (int row = 0; row < 9; ++row) DeckKey(VariationKey(kLockValues + row), VariationName(row), Locked(row, -1), hot(kLockValues + row));
+        face_ = V::UiCell;
+        for (int i = 0; i < ud::kBands; ++i) {
             wchar_t number[8];
             WideFormat(number, 8, L"%02d", i + 1);
-            DeckKey(VariationKey(7 + i), number, false, hot(7 + i));
+            DeckKey(VariationKey(kLockTaps + i), number, Locked(-1, i), hot(kLockTaps + i));
         }
-        for (int r = 0; r < 9; ++r) {
-            const int first = 15 + r * 9;
-            DeckKey(VariationKey(first), rows[r], plugin_.locks[r] == 255, hot(first));
-            const Field field = plugin_.VariationField(r);
-            for (int i = 0; i < 8; ++i) {
+        if (Wide) {
+            face_ = V::UiSmall;
+            VWrite(L"LOCK VALUES", InStrip(16, 73, 92, 25), FaintInkColour(), kLeft);
+            VWrite(L"LOCK TAPS", InStrip(16, 103, 92, 25), FaintInkColour(), kLeft);
+        }
+    }
+    /// The panel: every value Randomize works on, each with its lock.
+    void PaintPanel() {
+        if (!panel_open_) {
+            return;
+        }
+        const RECT panel = PanelBox();
+        if (Wide) {
+            graphics_.Shadow(panel, 2);
+        }
+        VFill(panel, MenuPaperColour());
+        VFrame(panel, BarHeldInkColour());
+        const bool held = drag_ == Drag::Panel || hover_.spot == Spot::PanelHead;
+        face_ = V::UiName;
+        VWrite(L"Randomize  /  Values", Deck(16, 6, 300, 26), held ? TempoInkColour() : InkColour(), kLeft);
+        VWrite(L"\u00d7", PanelClose(), hover_.spot == Spot::PanelClose ? TempoInkColour() : InkColour(), kCentred);
+        VFill(Deck(12, 37, kDeckWidth - 24, 1), EdgeColour());
+        const auto hot = [&](int key) { return hover_.spot == Spot::Value && hover_.action == key; };
+        face_ = V::UiSmall;
+        VWrite(L"LOCKS", ValueKey(0), FaintInkColour(), kCentred);
+        const auto& patch = state_.seen.patch;
+        for (int i = 0; i < ud::kBands; ++i) {
+            wchar_t number[8];
+            WideFormat(number, 8, L"%02d", i + 1);
+            DeckKey(ValueKey(1 + i), number, Locked(-1, i), hot(1 + i));
+        }
+        for (int row = 0; row < 9; ++row) {
+            const int first = 9 * (row + 1);
+            DeckKey(ValueKey(first), VariationName(row), Locked(row, -1), hot(first));
+            const Field field = plugin_.VariationField(row);
+            for (int i = 0; i < ud::kBands; ++i) {
                 const int key = first + i + 1;
-                const auto cell = VariationKey(key);
-                const bool frozen = plugin_.Protected(r, i), held = (plugin_.locks[r] & plugin_.Linked(r, i)) != 0;
-                VFill(cell, held ? TempoPaperColour() : hot(key) ? UnderMousePaperColour() : ListPaperColour());
+                const auto cell = ValueKey(key);
+                const bool frozen = plugin_.Protected(row, i), locked = (plugin_.locks[row] & plugin_.Linked(row, i)) != 0;
+                VFill(cell, locked ? TempoPaperColour() : hot(key) ? UnderMousePaperColour() : ListPaperColour());
                 wchar_t number[32];
                 ValueText(field, ValueOf(patch, i, field), number, 32);
-                VWrite(number, cell, frozen ? DimInkColour() : held ? TempoInkColour() : InkColour(), kCentred);
-                if (held) VFill({cell.left, cell.top, cell.left + Px(3), cell.bottom}, TempoInkColour());
+                VWrite(number, cell, frozen ? DimInkColour() : locked ? TempoInkColour() : InkColour(), kCentred);
+                if (locked) VFill({cell.left, cell.top, cell.left + Px(3), cell.bottom}, TempoInkColour());
             }
         }
-        DeckNote(L"Click a value, row or tap to lock. Dim values stay fixed. Mix and routing never change.");
+        VWrite(L"Click a value, row or tap to lock. Dim values stay fixed. Mix and routing never change.", Deck(16, 268, kDeckWidth - 32, 27), FaintInkColour(), kLeft);
     }
 
+    /// Patterns: the shape, its size and width, what it would lay out - each tap's time, note and pan -, Apply.
     void PaintPatterns() {
-        const wchar_t* labels[] = {L"Ping Pong", L"Stereo Spread", L"Rhythmic", L"Golden Ratio", L"Cluster", L"Reverse Spread",
-                                   L"Short", L"Mid", L"Long", L"50%", L"75%", L"100%", L"Apply"};
+        const wchar_t* labels[kPatternKeys] = {L"Ping Pong", L"Stereo Spread", L"Rhythmic", L"Golden Ratio", L"Cluster", L"Reverse Spread",
+                                               L"Short", L"Mid", L"Long", L"50%", L"75%", L"100%", L"Apply"};
         face_ = V::UiCell;
-        for (int i = 0; i < 13; ++i) {
+        for (int i = 0; i < kPatternKeys; ++i) {
             const bool selected = i == pattern_ || i == 6 + size_ || i == 9 + width_ || i == 12;
             DeckKey(PatternKey(i), labels[i], selected, hover_.spot == Spot::Pattern && hover_.action == i);
         }
         ud::Patch patch;
         Tempo tempo;
         PatternPreview(patch, tempo);
-        VFill(Deck(12, 126, kDeckWidth - 24, 165), ListPaperColour());
-        face_ = V::UiSmall;
-        wchar_t line[100];
-        WideFormat(line, 100, L"PREVIEW   /   %ls     \u00b7     %.1f BPM     \u00b7     Pan & time", labels[pattern_],
-                      static_cast<double>(plugin_.ShownBpm(plugin_.shown_place())));
-        VWrite(line, Deck(24, 130, kDeckWidth - 48, 22), FaintInkColour(), kLeft);
-        const int stride = (kDeckWidth - 36) / 8;
-        VFill(Deck(24, 201, kDeckWidth - 48, 1), EdgeColour());
-        for (int i = 0; i < 8; ++i) {
-            const auto& b = patch.band[i];
-            const int x = 18 + stride * i, mid = x + stride / 2, y = 201 + Whole(b.pan * 3.7f);
-            VFill(Deck(mid, 161, 1, 81), EdgeColour());
-            WideFormat(line, 100, L"%d", i + 1);
-            DeckKey(Deck(mid - 13, y - 11, 26, 22), line, true, false);
-            WideFormat(line, 100, L"%.1f ms", static_cast<double>(b.time_ms));
-            VWrite(line, Deck(x, 250, stride, 20), InkColour(), kCentred);
-            if (tempo.time[i]) WideFormat(line, 100, L"%ls", kNotes[tempo.time[i] - 1].name);
-            else WideFormat(line, 100, L"%lc%.1f", b.pan < 0 ? L'L' : L'R', std::fabs(static_cast<double>(b.pan)));
-            VWrite(line, Deck(x, 268, stride, 18), FaintInkColour(), kCentred);
+        if (Wide) {
+            VFill(InStrip(590, 41, 407, 88), ListPaperColour());
+            VFill(InStrip(598, 69, 391, 1), EdgeColour());
         }
-        VWrite(L"Replaces all 8 paths with parallel taps. Mix and controls stay intact.", Deck(15, 302, kDeckWidth - 143, 26), FaintInkColour(), kLeft);
+        for (int i = 0; i < ud::kBands; ++i) {
+            const auto& b = patch.band[i];
+            wchar_t number[8], time[32], pan[32], line[80];
+            WideFormat(number, 8, L"%d", i + 1);
+            ValueText(Field::Time, b.time_ms, time, 32);
+            ValueText(Field::Pan, b.pan, pan, 32);
+            const wchar_t* note = tempo.time[i] ? kNotes[tempo.time[i] - 1].name : nullptr;
+            if (Wide) {
+                const int x = 594 + 50 * i, y = 69 + Whole(b.pan * 1.6f);       // C on the line, left above it, right below
+                VFill(InStrip(x + 25, 46, 1, 46), EdgeColour());
+                face_ = V::UiSmall;
+                DeckKey(InStrip(x + 15, y - 8, 21, 16), number, true, false);
+                VWrite(time, InStrip(x, 93, 50, 17), InkColour(), kCentred);
+                VWrite(note ? note : pan, InStrip(x, 109, 50, 17), FaintInkColour(), kCentred);
+            } else {
+                const int x = 12 + 604 * i / 8, w = 604 * (i + 1) / 8 - 604 * i / 8;
+                face_ = V::UiSmall;
+                WideFormat(line, 80, L"%ls   %ls", number, time);
+                VWrite(line, InStrip(x, 121, w, 18), InkColour(), kCentred);
+                if (note) WideFormat(line, 80, L"%ls  %ls", note, pan);
+                else WideFormat(line, 80, L"%ls", pan);
+                VWrite(line, InStrip(x, 139, w, 18), FaintInkColour(), kCentred);
+            }
+        }
+        if (Wide) {
+            face_ = V::UiSmall;
+            VWrite(L"Replaces all 8 paths with parallel taps. Mix and controls stay intact.", InStrip(16, 104, 557, 22), FaintInkColour(), kLeft);
+        }
     }
 
     RECT ShowKey(int i) const {
-        const int pitch = (kDeckWidth - 16) / 3;
-        return Deck(12 + (i % 3) * pitch, 79 + (i / 3) * 51, pitch - 8, 45);
+        return Wide ? InStrip(16 + 182 * (i % 6), 41 + 45 * (i / 6), 178, 42) : InStrip(12 + 152 * (i % 4), 69 + 30 * (i / 4), 148, 27);
     }
-    RECT ShowMorph() const { return Deck(kDeckWidth - 122, 44, 110, 27); }
     void PaintShows() {
         const int current = plugin_.Scene(plugin_.shown_place());
-        const int focus = hover_.spot == Spot::Demo && hover_.action >= 0 && hover_.action < kShowCount ? hover_.action + 1 : current;
-        face_ = V::UiName;
-        VWrite(L"A F T E R H O U R S", Deck(16, 44, 165, 27), TempoInkColour(), kLeft);
-        face_ = V::UiSmall;
-        VWrite(L"12 performances    /    24 morph scenes", Deck(181, 44, 262, 27), FaintInkColour(), kLeft);
-        if (current) DeckKey(ShowMorph(), L"Open Morph", true, false);
         for (int i = 0; i < kShowCount; ++i) {
             const auto& s = kShows[i];
             const auto r = ShowKey(i);
             const bool selected = i + 1 == current;
-            const bool hot = i + 1 == focus;
+            const bool hot = hover_.spot == Spot::Demo && hover_.action == i;
             VFill(r, selected ? TempoPaperColour() : hot ? UnderMousePaperColour() : ListPaperColour());
             if (selected || hot) VFill({r.left, r.top, r.left + Px(3), r.bottom}, TempoInkColour());
             wchar_t label[40];
             WideFormat(label, 40, L"%02d", i + 1);
             face_ = V::UiSmall;
-            VWrite(label, {r.left + Px(9), r.top, r.left + Px(31), r.bottom}, TempoInkColour(), kLeft);
-            face_ = V::UiCell;
-            VWrite(s.title, {r.left + Px(34), r.top + Px(2), r.right, r.top + Px(25)}, InkColour(), kLeft);
-            WideFormat(label, 40, L"%ls   /   %d", s.family, s.bpm);
-            face_ = V::UiSmall;
-            VWrite(label, {r.left + Px(34), r.top + Px(22), r.right, r.bottom - Px(2)}, FaintInkColour(), kLeft);
-        }
-        if (focus) {
-            const auto& s = kShows[focus - 1];
-            wchar_t line[100];
-            WideFormat(line, 100, L"A    %ls      \u2192      B    %ls", s.start, s.finish);
-            VWrite(line, Deck(16, 281, kDeckWidth - 32, 23), TempoInkColour(), kLeft);
-            DeckNote(s.cue);
-        } else {
-            VWrite(L"Click a card to load the sound and both Morph endpoints.", Deck(16, 281, kDeckWidth - 32, 23), InkColour(), kLeft);
-            DeckNote(L"Undo restores the previous sound. Your saved presets are never overwritten.");
+            VWrite(label, {r.left + Px(Wide ? 9 : 6), r.top, r.left + Px(Wide ? 31 : 22), r.bottom}, TempoInkColour(), kLeft);
+            if (Wide) {
+                WideFormat(label, 40, L"%ls   /   %d", s.family, s.bpm);
+                VWrite(label, {r.left + Px(34), r.top + Px(21), r.right - Px(4), r.bottom - Px(3)}, FaintInkColour(), kLeft);
+                face_ = V::UiCell;
+                VWrite(s.title, {r.left + Px(34), r.top + Px(3), r.right - Px(4), r.top + Px(22)}, InkColour(), kLeft);
+            } else {
+                WideFormat(label, 40, L"%d", s.bpm);
+                VWrite(label, {r.right - Px(26), r.top, r.right - Px(5), r.bottom}, FaintInkColour(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                face_ = V::UiCell;
+                VWrite(s.title, {r.left + Px(23), r.top, r.right - Px(27), r.bottom}, InkColour(), kLeft);
+            }
         }
     }
 
-    /// Expression in the Macros page's head: EXPRESSION, what it moves in this preset, its bar from the middle, its value.
+    /// Expression in the strip's head: EXPRESSION, what it moves in this preset, its bar from the middle, its value.
     void PaintExpression() {
         const bool to_morph = plugin_.ExpressionMorphShown();
         const std::wstring name = to_morph ? std::wstring(L"Morph A \u2192 B") : plugin_.ExpressionName(plugin_.shown_place());
         const bool hot = hover_.spot == Spot::Expression || drag_ == Drag::Expression;
         VFill(ExpressionStrip(), hot ? UnderMousePaperColour() : ListPaperColour());
         face_ = V::UiSmall;
-        VWrite(L"EXPRESSION", ExpressionPart(24, 44, 78, 25), FaintInkColour(), kLeft);
-        VWrite(name.empty() ? L"tag macros with EXP" : name.c_str(), ExpressionPart(104, 44, 94, 25), name.empty() ? FaintInkColour() : InkColour(),
-               kLeft | DT_END_ELLIPSIS);
-        // The switch: lit while it is on; dim while Morph has no two ends - then Expression does what it always did.
-        const RECT key = ExpressionMorphKey();
-        if (plugin_.expression_morph() && !plugin_.Morph().Ready()) {
-            VFill(key, hover_.spot == Spot::ExpressionMorph ? UnderMousePaperColour() : ListPaperColour());
-            VWrite(L"\u2192 Morph", key, DimInkColour(), kCentred);
-        } else {
-            DeckKey(key, L"\u2192 Morph", plugin_.expression_morph(), hover_.spot == Spot::ExpressionMorph);
-        }
+        VWrite(L"EXPRESSION", InStrip(Wide ? 24 : 20, 8, 78, 25), FaintInkColour(), kLeft);
+        VWrite(name.empty() ? L"tag with EXP" : name.c_str(), InStrip(Wide ? 104 : 100, 8, Wide ? 98 : 94, 25),
+               name.empty() ? FaintInkColour() : InkColour(), kLeft | DT_END_ELLIPSIS);
         const float position = plugin_.shown_expression();
         const RECT bar = ExpressionBar();
         const int cy = (bar.top + bar.bottom) / 2, mid = (bar.left + bar.right) / 2;
@@ -16766,68 +16824,49 @@ class TapView final : public EditorSurface {
         VWrite(value, ExpressionValue(), ink, kCentred);
     }
 
-    /// The macros' strip under the layout (UI-03): Expression, the pages' keys, and the eight macros in a row.
+    /// The arrow that opens the strip or closes it: two short lines, brighter under the mouse.
+    void PaintArrow(const RECT& box, bool down, bool hot) {
+        const int x = (box.left + box.right) / 2, y = (box.top + box.bottom) / 2, half = Px(6), rise = Px(down && !Wide ? 2 : 3);
+        pen_ = VPen{hot ? TempoInkColour() : InkColour(), 1.6f * host_.Scale(), V::Solid};
+        const int ends = down ? y - rise : y + rise, point = down ? y + rise : y - rise;
+        VLine(x - half, ends, x, point);
+        VLine(x, point, x + half, ends);
+    }
+
+    /// The strip under the layout (UI-03, UI-04): Expression, the six tabs and the page of the one that is open - or, while it
+    /// is closed, the arrow that opens it.
     void PaintStrip() {
         if (!Strip()) {
+            const bool hot = hover_.spot == Spot::StripArrow;
+            VFill(StripArrow(), Between(ListPaperColour(), InkColour(), hot ? 0.3 : 0.16), Wide ? 3.0f : 0.0f);
+            PaintArrow(StripArrow(), true, hot);
             return;
         }
         const RECT strip = StripBox();
         VFill(strip, MenuPaperColour());
         VFill({strip.left, strip.top, strip.right, strip.top + Px(1)}, BarHeldInkColour());
-        const wchar_t* pages[kStripPages] = {L"Patterns", L"Randomize", L"Morph", L"Demos", L"Routing"};
-        PaintMacros();
-        face_ = V::UiSmall;
-        for (int i = 0; i < kStripPages; ++i) {
-            DeckKey(StripPage(i), pages[i], StripPageOpen(i), hover_.spot == Spot::StripPage && hover_.action == i);
-        }
-        face_ = V::UiName;
-        VWrite(L"\u00d7", StripClose(), hover_.spot == Spot::StripClose ? TempoInkColour() : InkColour(), kCentred);
-    }
-
-    void PaintDeck() {
-        face_ = V::UiName;
-        const wchar_t* pages[] = {L"Macros", L"Patterns", L"Randomize", L"Morph", L"Demos"};
-        if (Strip()) {                              // the strip's keys are the tabs: the page's name, on a head that drags
-            const bool held = drag_ == Drag::Panel || hover_.spot == Spot::PanelHead;
-            VWrite(pages[deck_], Deck(16, 6, 200, 26), held ? TempoInkColour() : InkColour(), kLeft);
-        }
-        for (int i = 0; i < 5 && !Strip(); ++i) {
-            DeckKey(PageTab(i), pages[i], deck_ == i, hover_.spot == Spot::DeckPage && hover_.action == i);
-        }
-        face_ = V::UiSmall;
-        if (!Strip()) DeckKey(RouteSwitch(), L"Routing", false, hover_.spot == Spot::Routing);
-        face_ = V::UiName;
-        VWrite(L"\u00d7", PanelClose(), hover_.spot == Spot::PanelClose ? TempoInkColour() : InkColour(), kCentred);
-        VFill(Deck(12, 37, kDeckWidth - 24, 1), EdgeColour());
-        if (deck_ == 4) {
-            PaintShows();
-            return;
-        }
-        if (deck_ == 3) {
-            PaintMorph();
-            return;
-        }
-        if (deck_ == 2) {
-            PaintVariation();
-            return;
-        }
-        if (deck_ == 1) {
-            PaintPatterns();
-            return;
-        }
-        const int free = PaintMacros();
-        DeckNote(free ? L"Auto map fills free controls only. Click a card to map just that control."
-                              : L"Drag to adjust. Click a value to type. Center restores the original macro sound (50%).");
-    }
-
-    /// Expression and the eight macros' cards, where they are now: in the strip, or on the panel's first page. How many of
-    /// the controls are free.
-    int PaintMacros() {
         PaintExpression();
+        const wchar_t* const tabs[StripTabs] = {L"Macros", L"Patterns", L"Randomize", L"Morph", L"Demos", L"Routing"};
+        for (int i = 0; i < StripTabs; ++i) {
+            DeckKey(StripPage(i), tabs[i], Page() == i, hover_.spot == Spot::StripPage && hover_.action == i);
+        }
+        PaintArrow(StripClose(), false, hover_.spot == Spot::StripClose);
+        switch (Page()) {
+            case PatternsTab: PaintPatterns(); break;
+            case RandomizeTab: PaintVariation(); break;
+            case MorphTab: PaintMorph(); break;
+            case DemosTab: PaintShows(); break;
+            case RoutingTab: PaintRouting(); break;
+            default: PaintMacros(); break;
+        }
+    }
+
+    /// Macros: Auto map and Center beside the tabs, the eight cards in a row.
+    void PaintMacros() {
+        face_ = V::UiSmall;
         DeckKey(MacroAction(0), L"Auto map", false, hover_.spot == Spot::MapMacro && hover_.control < 0);
         DeckKey(MacroAction(1), L"Center", false, hover_.spot == Spot::CenterMacro);
         const ExpressionPlan plan = plugin_.expression_plan(plugin_.shown_place());
-        int free = 0;
         for (int i = 0; i < kControls; ++i) {
             const auto& lane = plugin_.assignment(i);
             const bool vacant = lane.target == ud::ControlTarget::Off;
@@ -16835,20 +16874,18 @@ class TapView final : public EditorSurface {
             const auto ink = vacant ? DimInkColour() : TempoInkColour();
             const RECT card = MacroCard(i);
             VFill(card, hot ? UnderMousePaperColour() : ListPaperColour());
-            const int left = card.left + Px(CardPad()), right = card.right - Px(CardPad()), mid = (right + left) / 2, y = card.top;
-            const bool low = Strip();               // the strip's cards are lower than the panel's
+            const int left = card.left + Px(kCardPad), right = card.right - Px(kCardPad), mid = (right + left) / 2, y = card.top;
             wchar_t text[48];
             WideFormat(text, 48, L"C%d", i + 1);
             face_ = V::UiSmall;
             VWrite(text, {left, y + Px(3), right, y + Px(24)}, ink, kLeft);
             if (vacant) {
-                ++free;
                 WideFormat(text, 48, L"%ls", MacroName(i, plugin_.shown_place(), SceneRole(plugin_.Scene(plugin_.shown_place()))));
             } else ControlSummary(i, text, 48);
-            face_ = low && !Wide ? V::UiSmall : V::UiName;
-            VWrite(text, {card.left, y + Px(low ? 20 : 22), card.right, y + Px(low ? 42 : 45)}, InkColour(), kCentred);
+            face_ = Wide ? V::UiName : V::UiSmall;
+            VWrite(text, {card.left, y + Px(20), card.right, y + Px(42)}, InkColour(), kCentred);
             const float pos = vacant ? .5f : plugin_.shown_position(i);
-            const int x = left + Whole((right - left) * pos), cy = y + Px(low ? 51 : 60);
+            const int x = left + Whole((right - left) * pos), cy = y + Px(51);
             VFill({left, cy - Px(2), right, cy + Px(2)}, EdgeColour());
             const int anchor = IsMacro(lane) ? mid : left;
             if (!vacant) VFill({x < anchor ? x : anchor, cy - Px(2), x < anchor ? anchor : x, cy + Px(2)}, ink);
@@ -16856,7 +16893,8 @@ class TapView final : public EditorSurface {
             if (!vacant) VFill({x - Px(2), cy - Px(7), x + Px(2), cy + Px(7)}, ink);
             if (vacant) WideFormat(text, 48, L"+ Map");
             else if (IsMacro(lane)) WideFormat(text, 48, L"%.1f%%", 100.0 * pos);
-            else ControlText(lane, pos, text, 48);
+            else if (Wide) ControlText(lane, pos, text, 48);
+            else ControlValueText(lane, pos, text, 48);     // half as wide: the name is above it
             face_ = V::UiCell;
             VWrite(text, MacroNumber(i), vacant ? FaintInkColour() : ink, kCentred);
             // EXP, on every card of every preset: filled where Expression moves the macro, an outline to click where it does
@@ -16877,63 +16915,54 @@ class TapView final : public EditorSurface {
                 VWrite(L"EXP", tag, rests ? Between(paper, plain, 0.5) : plain, kCentred);
             }
         }
-        return free;
     }
 
-    void PaintPanel() {
-        if (!panel_open_) {
-            return;
+    /// Where an assigned control puts its value, without the name: the way of TIME in per cent, else as the value's cell.
+    static void ControlValueText(const ud::ControlSetting& setting, float position, wchar_t* text, int room) {
+        const Field field = FieldOf(setting.target);
+        const float value = ud::ControlValue(setting, position);
+        if (field == Field::Time) {
+            WideFormat(text, room, L"%.0f%%", static_cast<double>(value));
+        } else {
+            ValueText(field, value, text, room);
         }
-        const RECT panel = PanelBox();
-        if (Wide) {
-            graphics_.Shadow(panel, 2);
-        }
-        VFill(panel, MenuPaperColour());
-        VFrame(panel, BarHeldInkColour());
-        if (!routing_) {
-            PaintDeck();
-            return;
-        }
-        face_ = V::UiSmall;
-        const int left = kPanelLeft + kPanelPadding;
-        const RECT head = Moved(left, kControlsTop, left + kControlRowWidth - 20, kControlsTop + kControlsHeadHeight);
-        const bool held = drag_ == Drag::Panel || hover_.spot == Spot::PanelHead;
-        VWrite(Strip() ? L"Routing" : L"<  Macros    /    Routing", head, held ? TempoInkColour() : FaintInkColour(), kLeft);
-        const RECT cross = PanelClose();
-        const bool on_cross = hover_.spot == Spot::PanelClose;
-        if (on_cross) {
-            VFill(cross, UnderMousePaperColour());
-        }
-        face_ = V::UiName;
-        VWrite(L"\u00D7", cross, on_cross ? Colours().strong_text : FaintInkColour(), kCentred);
-        face_ = V::UiSmall;
+    }
+
+    /// Routing: the eight controls as cards - the number in its colour, what it is assigned to, the values at its two ends,
+    /// and where it stands.
+    void PaintRouting() {
         for (int control = 0; control < kControls; ++control) {
             const ud::ControlSetting& setting = plugin_.assignment(control);
             const bool assigned = setting.target != ud::ControlTarget::Off;
             const Field field = FieldOf(setting.target);
-            const bool under = hover_.routed && hover_.control == control && hover_.spot >= Spot::ControlName && hover_.spot <= Spot::ControlBar;
+            const bool under = hover_.routed && hover_.control == control;
+            face_ = V::UiSmall;
+            VFill(MacroCard(control), under && hover_.spot == Spot::ControlName ? UnderMousePaperColour() : ListPaperColour());
             const RECT number = ControlPart(control, 0);
-            VFill(number, Matrix ? (assigned ? TempoPaperColour() : ListPaperColour()) : Mix(kHues[control], assigned ? 0.85 : 0.3));
+            VFill(number, Matrix ? (assigned ? TempoPaperColour() : MenuPaperColour()) : Mix(kHues[control], assigned ? 0.85 : 0.3));
             wchar_t text[48];
             WideFormat(text, 48, L"C%d", control + 1);
             VWrite(text, number, assigned ? Colours().chip_text : FaintInkColour(), kCentred);
-            RECT name = ControlPart(control, 1);
-            name.left += Px(4);
             if (assigned) {
                 ControlSummary(control, text, 48);
             } else {
                 WideFormat(text, 48, L"\u2014");
             }
-            VWrite(text, name, assigned ? InkColour() : DimInkColour(), kLeft);
-            for (int end = 0; end < 2 && assigned && !IsMacro(setting); ++end) {
-                const RECT cell = ControlPart(control, 2 + end);
-                VFill(cell, ListPaperColour());
-                if (under && hover_.spot == (end == 0 ? Spot::ControlLeast : Spot::ControlMost)) {
-                    VFrame(cell, BarInkColour());
-                }
-                {
+            face_ = Wide ? V::UiCell : V::UiSmall;
+            VWrite(text, ControlPart(control, 1), assigned ? InkColour() : DimInkColour(), kCentred);
+            face_ = V::UiSmall;
+            if (assigned) {
+                const RECT least = ControlPart(control, 2), most = ControlPart(control, 3);
+                VWrite(L"\u2026", {least.right, least.top, most.left, least.bottom}, FaintInkColour(), kCentred);
+                for (int end = 0; end < 2; ++end) {
+                    const RECT cell = end == 0 ? least : most;
                     const float value = end == 0 ? setting.minimum : setting.maximum;
-                    if (field == Field::Time) {
+                    if (under && hover_.spot == (end == 0 ? Spot::ControlLeast : Spot::ControlMost) && !IsMacro(setting)) {
+                        VFrame(cell, BarInkColour());
+                    }
+                    if (IsMacro(setting)) {         // a macro's whole way, not to be set
+                        WideFormat(text, 48, end == 0 ? L"0" : L"100");
+                    } else if (field == Field::Time) {
                         WideFormat(text, 48, L"%.0f%%", static_cast<double>(value));
                     } else {
                         ValueText(field, value, text, 48);
@@ -16948,13 +16977,8 @@ class TapView final : public EditorSurface {
             const bool moving = drag_ == Drag::ControlBar && drag_control_ == control;
             VFill(RECT{bar.left, bar.top, reach, bar.bottom},
                  Matrix ? (moving ? ChosenPaperColour() : TempoPaperColour()) : Mix(kHues[control], moving ? 0.8 : 0.5));
-            if (assigned) {
-                const float value = ud::ControlValue(setting, position);
-                if (field == Field::Time) {
-                    WideFormat(text, 48, L"%.0f%%", static_cast<double>(value));
-                } else {
-                    ValueText(field, value, text, 48);
-                }
+            if (assigned && !IsMacro(setting)) {
+                ControlValueText(setting, position, text, 48);
             } else {
                 WideFormat(text, 48, L"%.0f%%", 100.0 * position);
             }
@@ -17447,6 +17471,7 @@ class TapView final : public EditorSurface {
             }
             const bool flow = item.action == Action::ToggleFlow;
             const bool check = item.action == Action::ToggleTooltips || flow || item.action == Action::Triplet ||
+                               item.action == Action::ExpressionMorph || item.action == Action::ModWheel ||
                                (item.action == Action::Lock && item.value != 0 && item.value != MixHold::Pair);
             const bool marked = flow ? plugin_.flow().Enabled() : item.checked;
             const float row_radius = Wide ? 4.0f : 0.0f;
@@ -17458,7 +17483,7 @@ class TapView final : public EditorSurface {
             const int indent = Px(modern ? 32 : 20);
             if (marked) {
                 VText(check ? L"\u2713" : L"\u25CF", {row.left + Px(modern ? 10 : 4), row.top, row.left + indent - Px(2), row.bottom},
-                      modern ? p.wide_menu_mark : p.amber_ink, V::UiCell, V::Centre);
+                      !item.enabled ? DimInkColour() : modern ? p.wide_menu_mark : p.amber_ink, V::UiCell, V::Centre);
             }
             const auto ink = modern ? (marked && !check ? p.wide_menu_mark : p.wide_menu_text) : p.ink;
             VText(item.text, {row.left + indent, row.top, row.right - Px(6), row.bottom}, item.enabled ? ink : DimInkColour(), V::UiCell);
@@ -17611,11 +17636,10 @@ class TapView final : public EditorSurface {
     int held_at_ = 0;                               // the scroll bar's handle is held by this point of it, from its top
     int wheel_kept_ = 0;                            // what the wheel has turned short of a whole row ...
     int value_wheel_kept_ = 0;                      // ... and short of a notch, over anything else
-    bool panel_open_ = false;                       // the controls' panel
-    bool routing_ = false;
+    bool panel_open_ = false;                       // the panel: the table of all values behind Values...
     int panel_x_ = 0, panel_y_ = 0;                 // how far the panel has been dragged from its place, at 100 % ...
     int panel_from_x_ = 0, panel_from_y_ = 0;       // ... and where it was when its head was taken
-    int deck_ = 0, pattern_ = 0, size_ = 1, width_ = 2;
+    int pattern_ = 0, size_ = 1, width_ = 2;
     bool notes_open_ = false;                       // the notes' list, over the graph ...
     int notes_band_ = 0;                            // ... for this band ...
     Field notes_field_ = Field::Time;               // ... and this of its values
@@ -17645,7 +17669,7 @@ class TapView final : public EditorSurface {
     bool drag_moved_ = false;                       // ... and whether it has moved far enough to be a drag
     int drag_band_ = 0;
     Field drag_field_ = Field::On;
-    bool drag_routed_ = false;                      // ... by its row of the Routing panel
+    bool drag_routed_ = false;                      // ... by its card of Routing
     int drag_control_ = -1;
     bool drag_least_ = false;                       // a control's lower end, not its upper one
     float drag_start_value_ = 0.0f, drag_last_value_ = 0.0f, drag_last_pan_ = 0.0f;
@@ -17694,7 +17718,7 @@ class View final : private EditorHost {
 #endif
         surface_ = Surface(plugin_.mode());
         zoom_ = plugin_.view_zoom(plugin_.mode());
-        strip_ = plugin_.macro_strip();
+        TakeStrip();
         scale_ = base_scale_ * zoom_;
         objects_alive.fetch_add(1, std::memory_order_relaxed);
     }
@@ -17876,7 +17900,7 @@ class View final : private EditorHost {
         }
         surface_ = Surface(plugin_.mode());
         zoom_ = plugin_.view_zoom(plugin_.mode());
-        strip_ = plugin_.macro_strip();
+        TakeStrip();
         scale_ = base_scale_ * zoom_;
         wchar_t name[64];
         ClassName(name);
@@ -17950,7 +17974,7 @@ class View final : private EditorHost {
         KeepLoaded();
         surface_ = Surface(plugin_.mode());
         zoom_ = plugin_.view_zoom(plugin_.mode());
-        strip_ = plugin_.macro_strip();
+        TakeStrip();
         scale_ = base_scale_ * zoom_;
         open_ = true;
         plugin_.EditorOpened();
@@ -18108,7 +18132,7 @@ class View final : private EditorHost {
         }
         surface_ = Surface(plugin_.mode());
         zoom_ = plugin_.view_zoom(plugin_.mode());
-        strip_ = plugin_.macro_strip();
+        TakeStrip();
         scale_ = base_scale_ * zoom_;
         open_ = true;
         plugin_.EditorOpened();
@@ -18310,8 +18334,18 @@ class View final : private EditorHost {
         ResizeWindow(size.right, size.bottom);
     }
 
-    /// The macros' strip under the layout (UI-03): the window grows by it at the same zoom, or gives the room back. A host
-    /// that refuses leaves everything as it was. It may ask for the size, or give it, before resizeView() returns.
+    /// The strip as the project has it: closed, or open on a tab, the window that much taller from the start.
+    void TakeStrip() {
+        const int tab = plugin_.strip_tab();
+        strip_ = strip_room_ = tab != 0;
+        if (tab != 0) {
+            state_.strip_page = tab - 1;
+        }
+    }
+
+    /// The strip under the layout (UI-03): the window grows by it at the same zoom, or gives the room back. A host that
+    /// gives no room has the same strip over the layout's lower part (UI-04); one that takes none back leaves it open. The
+    /// host may ask for the size, or give it, before resizeView() returns.
     bool AskStrip(bool open) override {
         if (open == strip_) {
             return true;
@@ -18319,11 +18353,18 @@ class View final : private EditorHost {
         if (switching_ || !Shown()) {
             return false;
         }
-        strip_ = open;
+        if (!open && !strip_room_) {                // it lay over the layout: no room to give back
+            strip_ = false;
+            plugin_.set_strip_tab(0);
+            RepaintAll();
+            return true;
+        }
+        strip_ = strip_room_ = open;
         Steinberg_ViewRect size = Size();
         const int old_width = told_width_, old_height = told_height_;
         if (frame_ != nullptr && frame_->lpVtbl->resizeView(frame_, AsPlugView(), &size) != Steinberg_kResultTrue) {
-            strip_ = !open;
+            strip_ = true;
+            strip_room_ = !open;
             told_width_ = old_width;
             told_height_ = old_height;
             size = Size();
@@ -18331,9 +18372,12 @@ class View final : private EditorHost {
                 ResizeWindow(size.right, size.bottom);
                 RepaintAll();
             }
-            return false;
+            if (open) {
+                plugin_.set_strip_tab(state_.strip_page + 1);
+            }
+            return open;
         }
-        plugin_.set_macro_strip(open);
+        plugin_.set_strip_tab(open ? state_.strip_page + 1 : 0);
         size = Size();
         told_width_ = size.right;
         told_height_ = size.bottom;
