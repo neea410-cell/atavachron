@@ -7,9 +7,9 @@ feedback, level, pan, filters and modulation, and can listen to the input or to 
 line: from a simple stereo echo to dense chorus clouds and long ambient trails.
 
 WHAT'S NEW IN 0.8.0 (since 0.6.0; 0.7 was not released)
-- Lines in time with the host. With Host sync on - as in a new instance - the 16 rhythmic
-  factory presets (Rhythm Delay 1 - 5, 16-Beat, the multi-head tape echoes and others) play
-  at the host's tempo, pattern and all; without it they sound as before. Switching it on
+- Lines in time with the host. With Host sync on, the 16 rhythmic factory presets (Rhythm
+  Delay 1 - 5, 16-Beat, the multi-head tape echoes and others) play at the host's tempo,
+  pattern and all; without Host sync they sound as before. Pressing Host sync in the window
   puts the delay times of the preset you hear on the nearest notes - one step of undo.
   Right-click Host sync for In time (delay times to notes) and Snap to grid (tap points to
   a 1/4 ... 1/64 grid, straight or triplet). A note too long for the delay memory at a slow
