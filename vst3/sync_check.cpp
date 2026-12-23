@@ -987,34 +987,170 @@ int main(int count, char** arguments) {
         g.reset();
     }
 
-    // ---- TP-01 (the author's decision of 22.12.2026): Delay Time moves a loop on a note; Save as keeps it as heard --------
-    // 732 on its notes, C2 (Delay Time) at 0.8: its loop of 1/2 at 104.35 - 1150 ms - sounds 1150 x 2^0.6. Saved as U5: the
-    // loop in milliseconds as heard, its note let go of - the bank's preset plays what was heard, as 0.7 kept a loop it
-    // moved in milliseconds. With C2 at the middle the note stays.
+    // ---- EX-03 (the author's decision 24 of 23.12.2026): Delay Time goes from note to note; the window shows the note that
+    // plays; Save as keeps it. 732, its loop on 1/2 at 104.35 - 1150 ms: C2 (Delay Time) in the five parts of its way shows and
+    // saves 1/4, 1/4 Dot, 1/2, 1/2 Dot and 1 - notes still, at the preset's tempo. Expression alone, 712: the same steps shown,
+    // the tempo untouched; both together their product. A loop in milliseconds (631) goes smoothly.
     {
         auto saver = std::make_unique<Plugin>();
         const int rhythm = PlaceOfNumber(732);
-        const int u5 = kFactoryPlaces + 4, u6 = kFactoryPlaces + 5;
-        saver->LoadPresetInWindow(rhythm);
+        const int u5 = kFactoryPlaces + 4;
+        struct Step {
+            float position;
+            double wholes;
+            float ms;
+        };
+        constexpr Step kSteps[] = {{0.1f, 0.25, 575.0f}, {0.3f, 0.375, 862.5f}, {0.5f, 0.5, 1150.0f}, {0.7f, 0.75, 1725.0f}, {0.9f, 1.0, 2300.0f}};
+        int shown = 0, saved_right = 0;
+        std::string heard_words;
+        for (const Step& step : kSteps) {
+            saver->LoadPresetInWindow(rhythm);
+            saver->EndStep();
+            saver->SetupMacros(true);
+            saver->ControlInWindow(1, step.position, true, true);
+            saver->EndStep();
+            Seen seen;
+            saver->Look(seen);
+            const bool shows = std::fabs(NoteWholes(seen.heard_note[0]) - step.wholes) < 1e-9 && std::fabs(seen.patch.band[0].time_ms - step.ms) < 0.02f
+                && seen.bpm == seen.tempo.bpm;
+            shown += shows ? 1 : 0;
+            const bool saved = saver->SaveInWindow(rhythm, u5, L"Heard");
+            const UserSlot heard = saver->SavedSlot(u5);
+            saved_right += saved && std::fabs(NoteWholes(heard.tempo.time[0]) - step.wholes) < 1e-9
+                && std::fabs(heard.patch.band[0].time_ms - step.ms) < 0.02f ? 1 : 0;
+            heard_words += " " + std::to_string(NoteWholes(heard.tempo.time[0])).substr(0, 5) + "/" + std::to_string(heard.patch.band[0].time_ms).substr(0, 6);
+        }
+        Report(shown == 5 && saved_right == 5,
+               "EX-03 732 with Delay Time (C2) in the five parts of its way: the window shows the note that plays (%d/5), Save as keeps it "
+               "as a note (%d/5) - wholes/ms%s", shown, saved_right, heard_words.c_str());
+
+        const int rhythm2 = PlaceOfNumber(712), smooth = PlaceOfNumber(631);
+        saver->LoadPresetInWindow(rhythm2);
+        saver->SetupMacros(false);
         saver->EndStep();
-        saver->SetupMacros(true);
+        const auto look = [&](float expression, float c2) {
+            saver->ExpressionInWindow(expression, true, true);
+            saver->ControlInWindow(1, c2, true, true);
+            Seen seen;
+            saver->Look(seen);
+            return seen;
+        };
+        const Seen middle = look(0.5f, 0.5f), toe = look(1.0f, 0.5f), dotted = look(0.7f, 0.5f), product = look(0.3f, 0.7f);
+        const bool notes = NoteWholes(middle.heard_note[0]) == 1.0 && NoteWholes(toe.heard_note[0]) == 2.0 && NoteWholes(dotted.heard_note[0]) == 1.5
+            && std::fabs(toe.patch.band[0].time_ms / middle.patch.band[0].time_ms - 2.0f) < 1e-5f && product.heard_note[0] == 0
+            && std::fabs(product.patch.band[0].time_ms / middle.patch.band[0].time_ms - 1.125f) < 1e-5f;
+        const bool tempo_stays = middle.bpm == toe.bpm && middle.bpm == saver->tempo_view(rhythm2).bpm;
+        saver->ControlInWindow(1, 0.5f, true, true);
+        saver->LoadPresetInWindow(smooth);
         saver->EndStep();
-        const bool middle_saved = saver->SaveInWindow(rhythm, u6, L"At the middle");
-        const UserSlot middle = saver->SavedSlot(u6);
-        saver->LoadPresetInWindow(rhythm);
-        saver->EndStep();
-        saver->ControlInWindow(1, 0.8f, true, true);
-        saver->EndStep();
-        const bool saved = saver->SaveInWindow(rhythm, u5, L"Heard");
-        const UserSlot heard = saver->SavedSlot(u5);
-        const float expected = 1150.0f * std::exp2(2.0f * 0.8f - 1.0f);
-        const bool as_heard = saved && heard.tempo.time[0] == 0 && std::fabs(heard.patch.band[0].time_ms - expected) < 0.01f;
-        const bool note_kept = middle_saved && middle.tempo.time[0] != 0 && middle.patch.band[0].time_ms == 1150.0f;
-        Report(as_heard && note_kept,
-               "TP-01 Save as of 732 with Delay Time (C2) at 0.8: U5 keeps its loop as heard, %.2f ms (%.2f), note %d (none) - %d; "
-               "C2 at the middle: U6 keeps the note 1/2 and 1150 ms (%d)",
-               heard.patch.band[0].time_ms, expected, heard.tempo.time[0], as_heard, note_kept);
+        const Seen ms_middle = look(0.5f, 0.5f), ms_up = look(0.7f, 0.5f);
+        const bool smoothly = std::fabs(ms_up.patch.band[0].time_ms / ms_middle.patch.band[0].time_ms - std::exp2(0.4f)) < 1e-4f && ms_up.heard_note[0] == 0;
+        Report(notes && tempo_stays && smoothly,
+               "EX-03 712 by Expression: 1, 1 Dot, 2 and, with C2, a length no note has (9/8: in ms) - %d; TEMPO stays %.1f (%d); 631 in "
+               "milliseconds goes smoothly, %.1f -> %.1f ms (%d)",
+               notes, static_cast<double>(toe.bpm), tempo_stays, static_cast<double>(ms_middle.patch.band[0].time_ms),
+               static_cast<double>(ms_up.patch.band[0].time_ms), smoothly);
         saver.reset();
+    }
+
+    // ---- EX-02 (the author's decision 24): the marks EXP are each preset's own ----------------------------------------------
+    // From the start: 25 factory presets have some, the other 65 and the user's 90 none, a demo loaded over one none. Set and
+    // taken back in any; Undo; Revert to factory gives the factory's back; Save as takes them along; an emptied slot has none.
+    {
+        auto pedal = std::make_unique<Plugin>();
+        int with = 0, users = 0;
+        for (int place = 0; place < kPlaces; ++place) {
+            const bool any = pedal->expression_plan(place).marks != 0;
+            with += any && !IsUser(place) ? 1 : 0;
+            users += any && IsUser(place) ? 1 : 0;
+        }
+        const int rhythm = PlaceOfNumber(712), chorus = PlaceOfNumber(11), u8 = kFactoryPlaces + 7;
+        const auto marks = [&](int place) { return pedal->expression_plan(place).marks; };
+        pedal->LoadPresetInWindow(rhythm);
+        pedal->EndStep();
+        const bool first = with == 25 && users == 0 && marks(rhythm) == kMarkDelayTime && marks(chorus) == 0;
+        pedal->ToggleExpressionMark(1);
+        pedal->EndStep();
+        pedal->ToggleExpressionMark(6);
+        pedal->EndStep();
+        const bool set = marks(rhythm) == kMarkRate && marks(chorus) == 0;
+        pedal->Traverse(false);
+        const bool one_back = marks(rhythm) == 0;
+        pedal->Traverse(false);
+        const bool both_back = marks(rhythm) == kMarkDelayTime;
+        pedal->Traverse(true);
+        pedal->Traverse(true);
+        const bool again = marks(rhythm) == kMarkRate;
+        const bool saved = pedal->SaveInWindow(rhythm, u8, L"With its pedal") && marks(u8) == kMarkRate && marks(rhythm) == kMarkRate;
+        pedal->LoadPresetInWindow(rhythm);
+        pedal->EndStep();
+        pedal->RevertInWindow(rhythm);
+        pedal->EndStep();
+        const bool reverted = marks(rhythm) == kMarkDelayTime;
+        pedal->Traverse(false);
+        const bool revert_undone = marks(rhythm) == kMarkRate;
+        pedal->Traverse(true);
+        pedal->LoadShow(1);
+        pedal->EndStep();
+        const bool demo = marks(rhythm) == 0;
+        pedal->Traverse(false);
+        const bool demo_gone = marks(rhythm) == kMarkDelayTime;
+        const bool emptied = pedal->ClearInWindow(u8) && marks(u8) == 0;
+        Report(first && set && one_back && both_back && again && saved && reverted && revert_undone && demo && demo_gone && emptied,
+               "EX-02 marks from the start in %d factory presets, %d of the user's (%d); set in 712 alone (%d), Undo one by one (%d, %d), "
+               "Redo (%d); Save as takes them along (%d); Revert to factory gives the factory's (%d), Undo of it the user's (%d); a demo "
+               "has none (%d), gone with it (%d); an emptied slot has none (%d)",
+               with, users, first, set, one_back, both_back, again, saved, reverted, revert_undone, demo, demo_gone, emptied);
+        pedal.reset();
+    }
+
+    // ---- EP01: the project keeps the marks by preset; 0.7's one set of them opens and is written back as it was -------------
+    {
+        const auto write = [](const Kept& kept) {
+            MemoryStream stream;
+            WriteState(&stream.face, kept);
+            return stream.bytes;
+        };
+        const auto read = [](std::vector<unsigned char> bytes) {
+            Kept kept;
+            MemoryStream stream;
+            stream.bytes = std::move(bytes);
+            ReadState(&stream.face, kept);
+            return kept;
+        };
+        const auto has = [](const std::vector<unsigned char>& bytes, const char* name) {
+            return std::search(bytes.begin(), bytes.end(), name, name + 4) != bytes.end();
+        };
+        const int rhythm = PlaceOfNumber(712), chorus = PlaceOfNumber(11), u3 = kFactoryPlaces + 2;
+        Kept none;
+        none.place = rhythm;
+        const auto plain = write(none);
+        const bool untouched = !has(plain, "EP01") && !has(plain, "EX01");
+        Kept some = none;
+        some.expression_marks[rhythm] = kMarksOwn;                          // taken back: none
+        some.expression_marks[u3] = kMarksOwn | kMarkSpread;
+        const auto marked = write(some);
+        const Kept back = read(marked);
+        const bool kept = has(marked, "EP01") && has(marked, "EX01") && std::equal(back.expression_marks, back.expression_marks + kPlaces, some.expression_marks)
+            && write(back) == marked;
+        // As 0.7 writes it: EX01 alone, Feedback marked for all that have no recipe.
+        std::vector<unsigned char> old = plain;
+        old.resize(old.size() - 8);
+        const auto number = [&](std::uint32_t value) {
+            unsigned char four[4];
+            PutNumber(four, value);
+            old.insert(old.end(), four, four + 4);
+        };
+        number(16);
+        number(0);
+        old.insert(old.end(), {'E', 'X', '0', '1', 0, 0, 0, 0x3F});
+        number(kMarkFeedback);
+        const Kept opened = read(old);
+        const bool legacy = MarksOf(chorus, 0, opened.expression_marks[chorus]) == kMarkFeedback && MarksOf(u3, 0, opened.expression_marks[u3]) == kMarkFeedback
+            && MarksOf(rhythm, 0, opened.expression_marks[rhythm]) == kMarkDelayTime && write(opened) == old;
+        Report(untouched && kept && legacy,
+               "EP01 a project without marks of the user's has no record (%d); with some, each preset's come back, the same bytes again "
+               "(%d); 0.7's one set is every preset's but the 25, written back byte for byte (%d)", untouched, kept, legacy);
     }
 
     // ---- M14 (the author's decision 23 of 23.12.2026): the mod wheel let go of Morph - a setting of the instance ----------

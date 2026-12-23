@@ -642,9 +642,9 @@ int main(int count, char** arguments) {
                    apart.c_str());
         }
         // R-27 (the review before RC, the author's decision 19): a project of 0.7 or 0.6.0 with a loop of its own on a note and
-        // Delay Time (C2) as a macro. C2 at the middle: the bits of the build that saved it. C2 at 0.8: the loop longer by
-        // 2^0.6, as one in milliseconds - 0.6 and 0.7 left the note where it was. A line alone (011's band 5) on 1/8 at 130:
-        // 230.77 ms; at 0.8, 349.78 ms, within a sample.
+        // Delay Time (C2) as a macro. C2 at the middle: the bits of the build that saved it. C2 at 0.7: the next note, the
+        // dotted one (decision 24) - 0.6 and 0.7 left the note where it was. A line alone (011's band 5) on 1/8 at 130:
+        // 230.77 ms; at 0.7, 346.15 ms, within a sample.
         {
             ud::Patch alone = ud::kPedalPatches.patch[PlaceOfName("011")];
             for (int band = 0; band < ud::kBands; ++band) alone.band[band].on = band == 4;
@@ -671,10 +671,10 @@ int main(int count, char** arguments) {
                 }
                 return out.size() > 0 ? (static_cast<double>(loudest) - 4800.0) / 48.0 : -1.0;
             };
-            const double expected = 30000.0 / 130.0 * std::exp2(0.6);
+            const double expected = 30000.0 / 130.0 * 1.5;
             for (Build* saver : {&v070, &v060}) {
                 const auto middle = Resaved(*saver, host, bank, project_at(0.5f));
-                const auto moved = Resaved(*saver, host, bank, project_at(0.8f));
+                const auto moved = Resaved(*saver, host, bank, project_at(0.7f));
                 const bool same_state = !middle.empty() && Resaved(candidate, host, bank, middle) == middle && !moved.empty()
                     && Resaved(candidate, host, bank, moved) == moved;
                 const bool middle_bits = SameBits(PlayAt(candidate, host, bank, middle, 120.0, 3.0, false),
@@ -683,8 +683,8 @@ int main(int count, char** arguments) {
                 const bool stretched = std::fabs(now_ms - expected) <= 1.0 / 48.0 + 1e-9;
                 Report(same_state && middle_bits && stretched,
                        "G08 a project of %s with a line of its own on 1/8 at 130 and Delay Time (C2) as a macro: the same state (%d); C2 at "
-                       "the middle, the bits of %s (%d); C2 at 0.8, the echo %.2f ms after a click (%.2f: the note's 230.77 x 2^0.6, the "
-                       "author's decision 19; %s left it at %.2f)",
+                       "the middle, the bits of %s (%d); C2 at 0.7, the echo %.2f ms after a click (%.2f: 1/8 dotted, the author's "
+                       "decision 24; %s left it at %.2f)",
                        saver->name.c_str(), same_state, saver->name.c_str(), middle_bits, now_ms, expected, saver->name.c_str(), then_ms);
             }
         }

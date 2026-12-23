@@ -224,6 +224,7 @@ int main(int count, char** arguments) {
                         true});
     projects.push_back({"431 with Sync to host", StateBytes(431, false, 0, std::vector<ControlBytes>(8), {}, 6, 404, {}, true)});
     projects.push_back({"611 with Expression at 80 % on macros 1 and 3", WithExpression(StateBytes(611, false, 0), 0.8f, 5)});
+    projects.push_back({"011 with Expression at 80 % on Feedback", WithExpression(StateBytes(11, false, 0), 0.8f, 16)});
 
     // M02: projects with Morph's ends - at A; moved to 40 % and nothing else (the draft is the blend); moved, then
     // edited. The blend is the candidate's own: Morph's parameter moved, the state read back.
@@ -296,6 +297,35 @@ int main(int count, char** arguments) {
                    old->name.c_str(), reopened, all, same_sound, all, old->name.c_str(), differing.c_str());
         }
     }
+    // ---- EP01 (0.8, the author's decision 24): the marks EXP by preset, a record before EX01 that the old builds step over.
+    // 011 with Feedback marked, 712 with its own taken back, Expression at 80 %: the candidate keeps the bytes; each old build
+    // opens the project, plays the candidate's bits - EX01 has the marks of the preset that plays - and saves it, without EP01.
+    {
+        auto marked = StateBytes(11, false, 0);
+        marked.resize(marked.size() - 8);
+        PushNumber(marked, 4 + 16 + 12);
+        PushNumber(marked, 0);
+        marked.insert(marked.end(), {'E', 'P', '0', '1'});
+        PushNumber(marked, 2);
+        PushNumber(marked, 11u | 16u << 16);
+        PushNumber(marked, 712u);
+        marked.insert(marked.end(), {'E', 'X', '0', '1'});
+        PushFloat(marked, 0.8f);
+        PushNumber(marked, 16);
+        const bool kept = Resaved(candidate, host, empty, marked) == marked;
+        const Stereo now = Render(candidate, host, empty, marked, Run{});
+        const auto bare = WithExpression(StateBytes(11, false, 0), 0.8f, 16);
+        int opened = 0, same = 0;
+        for (Build* old : old_builds) {
+            opened += Resaved(*old, host, empty, marked) == bare ? 1 : 0;
+            same += SameBits(now, Render(*old, host, empty, marked, Run{})) ? 1 : 0;
+        }
+        const int builds = static_cast<int>(old_builds.size());
+        Report(kept && opened == builds && same == builds,
+               "EP01 011 with Feedback marked EXP and 712's mark taken back: the candidate keeps the bytes (%d); %d/%d old builds open it "
+               "and save the marks of the preset that plays, %d/%d play the same bits", kept, opened, builds, same, builds);
+    }
+
     // ---- S02/G18: a project with U1 active and U7 edited, both named, U1 at 96 BPM, saved by the candidate - opened without
     // a bank and with another computer's, whose U1 and U7 are other patches under other names: the project's names (3.10,
     // LM-02), open - save - open keeps them; with one whose U1 and U7 are the project's own patches under other names:

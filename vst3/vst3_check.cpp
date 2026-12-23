@@ -6403,9 +6403,9 @@ void CheckBankMove(Module& module, HostContext& host, const Paths& paths) {
 }
 
 /// Expression (0.3.1): the factory sheet's assignable controller as the twelfth parameter. The 25 patches marked
-/// "(AC: ...)" lose the mark from their names and move what it named; at 50 % - where a new plug-in has it - every patch
-/// plays to the bit as it is kept; a patch without a recipe moves nothing until the user tags macros for it in the
-/// Macros page; the project keeps where it stands and those tags.
+/// "(AC: ...)" lose the mark from their names and have a macro marked EXP from the start (0.8, the author's decision 24);
+/// at 50 % - where a new plug-in has it - every patch plays to the bit as it is kept; a patch without a mark moves nothing
+/// until the user sets one in the Macros page; the project keeps where it stands and the marks.
 void CheckExpression(Module& module, HostContext& host, const Paths& paths) {
     {
         Instance plugin;
@@ -6433,8 +6433,8 @@ void CheckExpression(Module& module, HostContext& host, const Paths& paths) {
         double typed = -1.0, plain = -1.0, nothing = -1.0;
         const std::string reverb = text_at(PlaceOfName("611"), 0.63), tape = text_at(PlaceOfName("511"), 0.25);
         const std::string both = text_at(PlaceOfName("532"), 1.0), none = text_at(PlaceOfName("011"), 0.5);
-        const bool texts = reverb == "Reverb Time 63%" && tape == "Tape Speed 25%" && both == "Speed + Depth 100%" && none == "50%"
-            && value_of("Tape Speed 25%", typed) && typed == 0.25 && value_of("40", plain) && plain == 0.4
+        const bool texts = reverb == "Reverb Time 63%" && tape == "Delay Time 25%" && both == "Modulation + Rate 100%" && none == "50%"
+            && value_of("Delay Time 25%", typed) && typed == 0.25 && value_of("40", plain) && plain == 0.4
             && !value_of("loud", nothing) && !value_of("150%", nothing);
         int marked = 0, renamed = 0;
         for (int place = 0; place < kFactoryPlaces; ++place) {
@@ -6488,7 +6488,7 @@ void CheckExpression(Module& module, HostContext& host, const Paths& paths) {
     const bool middle_kept = Compare(reverb_kept, reverb_middle).samples == 0 && reverb_kept.size() == music.size();
     const double kept_tail = tail(reverb_click), long_tail = tail(reverb_long), short_tail = tail(reverb_short);
     const bool reverb_time = AllNumbers(reverb_long) && long_tail > 1.5 * kept_tail && short_tail < 0.67 * kept_tail;
-    // Tape Speed: the tape faster, the echo sooner - by the recipe's 2^-0.75 at the pedal's toe.
+    // 511, its loops in milliseconds: Delay Time as the macro has it, half as long at the heel, twice at the toe.
     const auto first_echo = [](const Stereo& sound) {
         const std::size_t from = 4800 + 960;
         double loudest = 0.0;
@@ -6503,16 +6503,16 @@ void CheckExpression(Module& module, HostContext& host, const Paths& paths) {
         return 0.0;
     };
     const double tape_middle = first_echo(hear(PlaceOfName("511"), 0.5, click));
-    const double tape_fast = first_echo(hear(PlaceOfName("511"), 1.0, click));
-    const double tape_slow = first_echo(hear(PlaceOfName("511"), 0.0, click));
-    const bool tape_speed = tape_middle > 0.0 && std::fabs(tape_fast / tape_middle - std::exp2(-0.75)) < 0.06 && tape_slow > tape_middle * 1.2;
-    // A patch without a recipe: Expression moves nothing.
+    const double tape_long = first_echo(hear(PlaceOfName("511"), 1.0, click));
+    const double tape_short = first_echo(hear(PlaceOfName("511"), 0.0, click));
+    const bool tape_speed = tape_middle > 0.0 && std::fabs(tape_long / tape_middle - 2.0) < 0.06 && std::fabs(tape_short / tape_middle - 0.5) < 0.06;
+    // A patch without a mark: Expression moves nothing.
     const Stereo chorus_middle = hear(PlaceOfName("011"), 0.5, music);
     const Stereo chorus_toe = hear(PlaceOfName("011"), 1.0, music);
     const bool chorus_untouched = Compare(chorus_middle, chorus_toe).samples == 0 && chorus_middle.size() == music.size();
     Report(middle_kept && reverb_time && tape_speed && chorus_untouched,
-           "Expression in the sound: at 50%% 611 plays as kept (%d); Reverb Time's tail %.2f x at the toe, %.2f x at the heel; Tape Speed's first echo %.1f ms, %.1f ms at the toe (x%.3f), %.1f ms at the heel; 011 has no recipe and stays the same (%d)",
-           middle_kept, long_tail / kept_tail, short_tail / kept_tail, tape_middle, tape_fast, tape_fast / tape_middle, tape_slow, chorus_untouched);
+           "Expression in the sound: at 50%% 611 plays as kept (%d); Reverb Time's tail %.2f x at the toe, %.2f x at the heel; 511's first echo %.1f ms, %.1f ms at the toe (2 x), %.1f ms at the heel (0.5 x); 011 has no mark and stays the same (%d)",
+           middle_kept, long_tail / kept_tail, short_tail / kept_tail, tape_middle, tape_long, tape_short, chorus_untouched);
 
     // The project: where it stands and the user's macros, in an EX01 record at the end - none at 50% without macros.
     {
@@ -6586,7 +6586,7 @@ void CheckExpression(Module& module, HostContext& host, const Paths& paths) {
         feed();
         const double turned = expression();
         const std::vector<unsigned char> moved_state = plugin.State();
-        // 011 has no recipe: a click on the EXP mark of FEEDBACK's card (the fifth, at 576, 261) gives it to Expression.
+        // 011 has no mark from the start: a click on the EXP mark of FEEDBACK's card (the fifth, at 576, 261) gives it to Expression.
         plugin.Recall(PlaceOfName("011"));
         feed();
         ClickAt(child, 576, 261);
@@ -8718,11 +8718,10 @@ void CheckValueNotes(Module& module, HostContext& host, const Paths& paths) {
     }
 }
 
-// ---- checks: what TEMPO and Expression say under the factor (0.8, TP-02 of the G16 test, 22.12.2026) ----------------------
-// The author, live: with Host sync and Expression off its middle, the host's tempo set to 90 - TEMPO said 104, not 90. TEMPO
-// is the tempo the preset follows - the host's with Host sync, else its own -, and the factor belongs to the pedal: its
-// strip says "x1.52" where Expression is the preset's Tempo, where another preset's strip says "80%". Modern, 732 and
-// 511 (Tape Speed), the host at 90, Expression 0.5 and 0.8: TEMPO the same picture at both; the strip's value apart.
+// ---- checks: TEMPO is the preset's or the host's, never the pedal's (0.8, the author's decision 24 of 23.12.2026) ------------
+// The author, live: with Host sync and Expression off its middle TEMPO said 104, not the host's 90 (22.12.2026); and a pedal
+// that moves the tempo is nothing one expects. Modern, 732 and 511, the host at 90, Expression 0.5 and 0.8: TEMPO the same
+// picture at both, with Host sync and without; Expression's strip says "80%" in both presets - one model for all.
 
 void CheckTempoShown(Module& module, HostContext& host, const Paths& paths) {
     constexpr int kWidth = 1120, kHeight = 700;
@@ -8816,21 +8815,19 @@ void CheckTempoShown(Module& module, HostContext& host, const Paths& paths) {
     const bool ok = middle.ok && toe.ok && free_middle.ok && free_toe.ok && tape.ok;
     const double tempo_synced = ShareApart(middle.tempo, toe.tempo), tempo_free = ShareApart(free_middle.tempo, free_toe.tempo);
     const double strip_apart = ShareApart(toe.strip, tape.strip);
-    Report(ok && tempo_synced == 0.0 && tempo_free == 0.0 && strip_apart > 0.02,
-           "TP-02 Modern, 732, the host at 90: TEMPO the same with Expression at 0.5 and 0.8 - with Host sync (%.3f apart), without "
-           "(%.3f apart) -, the factor on Expression's strip: 732's value at 0.8 apart from 511's \"80%%\" (%.3f)",
+    Report(ok && tempo_synced == 0.0 && tempo_free == 0.0 && strip_apart == 0.0,
+           "EX-03 Modern, 732, the host at 90: TEMPO the same with Expression at 0.5 and 0.8 - with Host sync (%.3f apart), without "
+           "(%.3f apart) -, and Expression's strip says the same in 732 and 511 (%.3f apart)",
            tempo_synced, tempo_free, strip_apart);
 }
 
-// ---- checks: Expression as the preset's Tempo (0.8, 3.6; G16 and TP-01, the author's decision of 22.12.2026) -------------------
-// The factory's "Tempo" (631, 711 .. 732) moves the pace of the loops as in 0.7, by 2^(0.75 e), e = 2 x Expression - 1: the
-// loop at the heel 2^0.75 = 1.68 times as long, at the toe as much shorter. A loop on a note plays at the tempo times the
-// factor - the host's tempo with Host sync, else the preset's own -, a loop in milliseconds is moved as before. 732 from a
-// project, one line alone (band 5, its TIME 1/8 at the patch's 130), a click: with Host sync and the host at 120 it comes
-// back 420.45, 250 and 148.65 ms later at the heel, the middle and the toe; without Host sync 388.13, 230.77 and 137.22 ms -
-// the preset's 130 times the factor (0.8 before: 230.77 at all three, TP-01). The host's text of Expression says the factor.
-// And every factory preset with a recipe of Expression sounds apart at the heel and the toe, the others the same, as in 0.7.
-void CheckTempoFactor(Module& module, HostContext& host) {
+// ---- checks: Delay Time and Expression go from note to note (0.8, the author's decision 24 of 23.12.2026) ----------------------
+// Expression moves the macros marked EXP - in 25 factory presets one is marked from the start -, never the tempo. Delay Time
+// on a loop that is a note goes in five equal parts of the way: half as long, dotted of the half, as it is, dotted, twice as
+// long. 732 from a project, one line alone (band 5, its TIME 1/8 at the patch's 130), a click: with Host sync and the host at
+// 120 it comes back 125, 187.5, 250, 375 and 500 ms later; without, at the preset's 130, 115.38 to 461.54. The host's text of
+// Expression says "Delay Time". And every factory preset with a mark sounds apart at the heel and the toe, the others the same.
+void CheckExpressionNotes(Module& module, HostContext& host) {
     const double rate = 48000.0;
     ud::Patch alone = ud::kPedalPatches.patch[PlaceOfName("011")];
     for (int band = 0; band < ud::kBands; ++band) {
@@ -8880,31 +8877,38 @@ void CheckTempoFactor(Module& module, HostContext& host) {
         plugin.Free();
         return delay;
     };
-    // An eighth at `bpm` times the factor at `expression`, to within a sample either way.
-    const auto eighth_at = [](double bpm, double expression, double measured) {
-        const double factor = std::exp2(0.75 * (2.0 * expression - 1.0));
-        return std::fabs(measured - 30000.0 / (bpm * factor)) <= 1.0 / 48.0 + 1e-9;
+    // An eighth at `bpm` at each of the five steps, and on both sides of a step's edge; to within a sample either way.
+    struct Stop {
+        double expression, factor;
     };
+    constexpr Stop kStops[] = {{0.0, 0.5}, {0.19, 0.5}, {0.21, 0.75}, {0.3, 0.75}, {0.41, 1.0}, {0.5, 1.0}, {0.59, 1.0}, {0.7, 1.5}, {0.79, 1.5}, {0.81, 2.0}, {1.0, 2.0}};
     std::string toe_text, unsynced_text;
-    const double heel = echo_after(true, 0.0, nullptr), middle = echo_after(true, 0.5, nullptr), toe = echo_after(true, 1.0, &toe_text);
-    const double free_heel = echo_after(false, 0.0, nullptr), free_middle = echo_after(false, 0.5, nullptr);
-    const double free_toe = echo_after(false, 1.0, &unsynced_text);
-    Report(eighth_at(120.0, 0.0, heel) && middle == 250.0 && eighth_at(120.0, 1.0, toe) && toe_text == "Tempo ?1.68",
-           "3.6 (G16) 732's Expression \"Tempo\" with Host sync, the host at 120: band 5's 1/8 comes back %.2f, %.2f, %.2f ms after a click "
-           "at the heel, the middle and the toe (420.45, 250, 148.65: the host's tempo x 2^(0.75 e)); the host reads \"%s\"",
-           heel, middle, toe, toe_text.c_str());
-    Report(eighth_at(130.0, 0.0, free_heel) && eighth_at(130.0, 0.5, free_middle) && eighth_at(130.0, 1.0, free_toe)
-               && unsynced_text == "Tempo ?1.68",
-           "TP-01 the same without Host sync, the preset at 130: %.2f, %.2f, %.2f ms (388.13, 230.77, 137.22: the preset's tempo x the "
-           "factor, as 0.7 moved its loops); the host reads \"%s\"",
-           free_heel, free_middle, free_toe, unsynced_text.c_str());
+    for (const bool sync : {true, false}) {
+        int right = 0, stops = 0;
+        std::string heard;
+        for (const Stop& stop : kStops) {
+            std::string* const text = stop.expression == 1.0 ? (sync ? &toe_text : &unsynced_text) : nullptr;
+            const double expected = 30000.0 / (sync ? 120.0 : 130.0) * stop.factor;
+            const double measured = echo_after(sync, stop.expression, text);
+            ++stops;
+            right += std::fabs(measured - expected) <= 1.0 / 48.0 + 1e-9 ? 1 : 0;
+            char line[48];
+            std::snprintf(line, sizeof(line), " %.2f:%.2f", stop.expression, measured);
+            heard += line;
+        }
+        const std::string& text = sync ? toe_text : unsynced_text;
+        Report(right == stops && text == "Delay Time 100%",
+               "EX-03 732's Expression %s: band 5's 1/8 goes from note to note - x0.5, 0.75, 1, 1.5, 2 in five equal parts of the way - "
+               "%d/%d (ms after a click:%s); the host reads \"%s\"",
+               sync ? "with Host sync, the host at 120" : "without Host sync, the preset at 130", right, stops, heard.c_str(), text.c_str());
+    }
 
     // Every factory preset as the factory has it, without Host sync: the pedal at the heel and at the toe.
     const Stereo music = TestSound(rate, 1.5);
-    int recipes = 0, moving_recipes = 0, still_others = 0;
+    int marked = 0, moving_marked = 0, still_others = 0;
     std::string not_moving, moving_without;
     for (int place = 0; place < kFactoryPlaces; ++place) {
-        const auto sweep = [&](double expression, bool* recipe) {
+        const auto sweep = [&](double expression, bool* has_mark) {
             Instance plugin;
             Stereo out;
             if (plugin.Make(module, host, nullptr) && plugin.Recall(place) && plugin.Start(rate)) {
@@ -8916,35 +8920,35 @@ void CheckTempoFactor(Module& module, HostContext& host) {
                     plugin.Play(music.left.data() + at, music.right.data() + at, out.left.data() + at, out.right.data() + at, count,
                                 &changes);
                 }
-                if (recipe != nullptr) {
+                if (has_mark != nullptr) {
                     Steinberg_Vst_String128 text = {};
                     plugin.controller->lpVtbl->getParamStringByValue(plugin.controller, kExpressionParameter, 0.5, text);
                     const std::string said = Narrow(text);
-                    *recipe = !said.empty() && (said[0] < '0' || said[0] > '9');
+                    *has_mark = !said.empty() && (said[0] < '0' || said[0] > '9');
                 }
                 plugin.Stop();
             }
             plugin.Free();
             return out;
         };
-        bool recipe = false;
-        const Stereo at_heel = sweep(0.0, &recipe), at_toe = sweep(1.0, nullptr);
+        bool has_mark = false;
+        const Stereo at_heel = sweep(0.0, &has_mark), at_toe = sweep(1.0, nullptr);
         const bool moved = Compare(at_heel, at_toe).samples > 0;
-        recipes += recipe ? 1 : 0;
-        moving_recipes += recipe && moved ? 1 : 0;
-        still_others += !recipe && !moved ? 1 : 0;
-        if (recipe && !moved) not_moving += " " + LabelOf(place);
-        if (!recipe && moved) moving_without += " " + LabelOf(place);
+        marked += has_mark ? 1 : 0;
+        moving_marked += has_mark && moved ? 1 : 0;
+        still_others += !has_mark && !moved ? 1 : 0;
+        if (has_mark && !moved) not_moving += " " + LabelOf(place);
+        if (!has_mark && moved) moving_without += " " + LabelOf(place);
     }
-    Report(recipes == 25 && moving_recipes == 25 && still_others == kFactoryPlaces - 25,
-           "TP-01 the factory's presets without Host sync, Expression at the heel and the toe: %d with a recipe, %d of them sound apart "
-           "(not:%s); %d without, %d of them the same (apart:%s)",
-           recipes, moving_recipes, not_moving.empty() ? " none" : not_moving.c_str(), kFactoryPlaces - recipes, still_others,
+    Report(marked == 25 && moving_marked == 25 && still_others == kFactoryPlaces - 25,
+           "EX-03 the factory's presets without Host sync, Expression at the heel and the toe: %d with a mark EXP from the start, %d of "
+           "them sound apart (not:%s); %d without, %d of them the same (apart:%s)",
+           marked, moving_marked, not_moving.empty() ? " none" : not_moving.c_str(), kFactoryPlaces - marked, still_others,
            moving_without.empty() ? " none" : moving_without.c_str());
 
-    // The same tempo, from the host or the preset's own, plays the same: 66 Rhythm Delay 3 (713) at the heel - its loop of
-    // 1 Dot at 98.09 x 0.59 = 58.3 BPM, 6172 ms, longer than its group's 4412 - is halved to fit either way (3.5), not cut
-    // at the end of the memory as Delay Time would cut a loop in milliseconds.
+    // The same tempo, from the host or the preset's own, plays the same at the heel. And a step longer than the memory is not
+    // taken: 66 Rhythm Delay 3 (713), its loop of 1 Dot at 98.09 BPM 3670 ms of the group's 4412, has none longer - the toe
+    // plays the middle, in time, rather than a loop cut at the end of the memory.
     const auto heel_713 = [&](bool sync, double expression = 0.0) {
         Instance plugin;
         Stereo out;
@@ -8971,18 +8975,17 @@ void CheckTempoFactor(Module& module, HostContext& host) {
         (void)place;
         return out;
     };
-    const Stereo heel_synced = heel_713(true), heel_free = heel_713(false), middle_free = heel_713(false, 0.5);
+    const Stereo heel_synced = heel_713(true), heel_free = heel_713(false), middle_free = heel_713(false, 0.5), toe_free = heel_713(false, 1.0);
     const auto heel_apart = Compare(heel_synced, heel_free);
     const auto heel_moves = Compare(heel_free, middle_free);
-    Report(!heel_synced.left.empty() && heel_apart.samples == 0 && heel_moves.samples > 0,
-           "TP-01 66 Rhythm Delay 3 at the heel, its 1 Dot halved to fit at 58.3 BPM: from the host's 98.09 and from its own the same "
-           "(%zu samples apart); apart from the middle (%zu samples)",
-           heel_apart.samples, heel_moves.samples);
+    const auto toe_stays = Compare(toe_free, middle_free);
+    Report(!heel_synced.left.empty() && heel_apart.samples == 0 && heel_moves.samples > 0 && toe_stays.samples == 0,
+           "EX-03 66 Rhythm Delay 3 at the heel: from the host's 98.09 and from its own the same (%zu samples apart), apart from the "
+           "middle (%zu samples); at the toe, twice its 1 Dot too long for the memory, the middle's bits (%zu apart)",
+           heel_apart.samples, heel_moves.samples, toe_stays.samples);
 
-    // Delay Time - the macro C2, and the recipes Delay Time and Tape Speed - moves a loop on a note as one in milliseconds
-    // (the author's decision of 22.12.2026; 0.6 and 0.7 left notes where they were). C2 as the macro at 0.8 on the line
-    // alone above, its 1/8 at the patch's 130 without Host sync: 230.77 ms x 2^0.6 = 349.78 ms. And the 16 rhythmic factory
-    // presets on their notes: C2 at 0 and at 1 sound apart.
+    // The macro C2, Delay Time, goes by the same steps: at 0.7 on the line alone above, its 1/8 at the patch's 130 without Host
+    // sync, the dotted 1/8, 346.15 ms. And the 16 rhythmic factory presets on their notes: C2 at 0 and at 1 sound apart.
     const auto c2_at = [](float position) {
         std::vector<ControlBytes> controls(8);
         controls[1].position = position;
@@ -8994,7 +8997,7 @@ void CheckTempoFactor(Module& module, HostContext& host) {
     {
         Instance plugin;
         if (plugin.Make(module, host, nullptr)
-            && plugin.RecallState(StateBytes(732, false, 0, c2_at(0.8f), {{732, alone}}, 6, 404, {}, false, {TempoBytes(130.0f, 4, kEighth)}))
+            && plugin.RecallState(StateBytes(732, false, 0, c2_at(0.7f), {{732, alone}}, 6, 404, {}, false, {TempoBytes(130.0f, 4, kEighth)}))
             && plugin.Start(rate)) {
             const std::size_t frames = static_cast<std::size_t>(1.5 * rate);
             Stereo click, out;
@@ -9014,7 +9017,7 @@ void CheckTempoFactor(Module& module, HostContext& host) {
         }
         plugin.Free();
     }
-    const double c2_expected = 30000.0 / 130.0 * std::exp2(0.6);
+    const double c2_expected = 30000.0 / 130.0 * 1.5;
     int rhythmic = 0, moved_by_c2 = 0;
     std::string c2_still;
     const Stereo long_music = TestSound(rate, 4.0);  // 62 Long Stereo Delay: its first TAP 2.9 s in at the heel
@@ -9044,7 +9047,7 @@ void CheckTempoFactor(Module& module, HostContext& host) {
         if (!moved) c2_still += " " + LabelOf(place);
     }
     Report(std::fabs(c2_note - c2_expected) <= 1.0 / 48.0 + 1e-9 && rhythmic == 16 && moved_by_c2 == 16,
-           "TP-01 Delay Time on notes: C2 at 0.8 on a line on 1/8 at 130 - the echo %.2f ms after the click (%.2f: the note's 230.77 x 2^0.6); "
+           "EX-03 Delay Time on notes: C2 at 0.7 on a line on 1/8 at 130 - the echo %.2f ms after the click (%.2f: 1/8 dotted); "
            "the %d rhythmic factory presets, C2 at 0 and 1: %d sound apart (not:%s)",
            c2_note, c2_expected, rhythmic, moved_by_c2, c2_still.empty() ? " none" : c2_still.c_str());
 }
@@ -9656,7 +9659,7 @@ void CheckMorphLanes(Module& module, HostContext& host) {
         const auto difference = Compare(alone, RenderLane(module, host, scenes, music, rate, both, drawn));
         const bool moved = Compare(alone, RenderLane(module, host, scenes, music, rate, processor_only, nothing)).samples > 0;
         Report(alone.size() > 0 && difference.samples == 0 && moved,
-               "F-08 Morph from a preset's sound (Expression's recipe) to a demo's, the pedal at 90 %%: the lane told only to the "
+               "F-08 Morph from a preset's sound (Expression's mark) to a demo's, the pedal at 90 %%: the lane told only to the "
                "processor plays the bits of the lane told to the controller too (%zu apart); the sound moves %d",
                difference.samples, moved);
     }
@@ -11738,8 +11741,9 @@ void CheckMorphWindow(Module& module, HostContext& host) {
 /// process(). EX-01: the key "-> Morph" of the EXPRESSION strip changes no sound - Expression goes to where Morph stands,
 /// in one gesture, and Morph stays; Undo gives everything back, Redo the same again; switched off by the key, Expression
 /// goes to its middle and Morph stays. Before, Morph jumped to where the pedal stood - from A to 50 %, with B's routing - and
-/// neither Undo nor the key brought A back. EX-02: in a preset with a pedal of its own (the sheet's 25) all eight EXP
-/// marks are there; a click on one maps no macro and changes nothing; while Expression moves Morph no mark is lit.
+/// neither Undo nor the key brought A back. EX-02 (the author's decision 24): one model in every preset - all eight EXP marks
+/// are there, in 712 Delay Time's lit from the start; a click takes it back, another sets one, each a step of Undo; each
+/// preset has its own, the project keeps them; while Expression moves Morph they are outlines and still can be clicked.
 void CheckExpressionSwitch(Module& module, HostContext& host, const Paths& paths) {
     const ud::Patch a = ud::kPedalPatches.patch[PlaceOfName("011")];
     const ud::Patch b = ud::kPedalPatches.patch[PlaceOfName("712")];
@@ -11854,40 +11858,126 @@ void CheckExpressionSwitch(Module& module, HostContext& host, const Paths& paths
             }
             return there;
         };
-        int there_own = 0, there_led = 0, there_free = 0;
-        unsigned lit_own = 0, lit_led = 0, lit_free = 0;
-        bool no_change = false, tagged = false;
+        const auto save = [&](HWND child, const char* name) {
+            const Picture picture = PictureOf(child, false);
+            png::WriteRgb(paths.folder + "\\" + name, picture.rgb.data(), picture.width, picture.height);
+        };
+        const auto click = [&](HWND child, int card) { ClickAt(child, tag(card).x, tag(card).y); };
+        const auto says = [](Instance& plugin) {
+            Steinberg_Vst_String128 text = {};
+            plugin.controller->lpVtbl->getParamStringByValue(plugin.controller, kExpressionParameter, 0.63, text);
+            return Narrow(text);
+        };
+        const auto choose = [](Instance& plugin, const char* number) {
+            plugin.controller->lpVtbl->setParamNormalized(plugin.controller, kPatchParameter, NormalizedOf(PlaceOfName(number)));
+        };
+        // The project played by a new instance, Expression standing at `expression` from its first block.
+        const auto fresh = [&](const std::vector<unsigned char>& state, double expression) {
+            Instance plugin;
+            Stereo out;
+            if (plugin.Make(module, host, nullptr) && plugin.RecallState(state) && plugin.Start(48000.0)) {
+                out.Resize(music.size());
+                for (std::size_t at = 0; at < music.size(); at += 512) {
+                    const int count = static_cast<int>(std::min<std::size_t>(512, music.size() - at));
+                    Changes changes;
+                    if (at == 0) changes.Add(kExpressionParameter, expression);
+                    plugin.Play(music.left.data() + at, music.right.data() + at, out.left.data() + at, out.right.data() + at, count, &changes);
+                }
+                plugin.Stop();
+            }
+            plugin.Free();
+            return out;
+        };
+        constexpr unsigned kTime = 1u << 1, kSpace = 1u << 0, kFeedback = 1u << 4, kRate = 1u << 6;
+        int there[5] = {};
+        unsigned lit[5] = {};
+        bool undone = false, redone = false, toe_silent = false, toe_moved = false;
+        std::string first, released, both, plain, tagged, back;
+        std::vector<unsigned char> kept;
         MorphWindow window;
-        if (window.Open(module, host, MorphStateBytes(712, a, b, 0.0f))) {
-            ClickAt(window.child, 500, 71);
-            there_own = marks(window.child, lit_own);
+        if (window.Open(module, host, StateBytes(712, false, 0))) {
+            ClickAt(window.child, 500, 71);             // Macros
+            there[0] = marks(window.child, lit[0]);
+            first = says(window.plugin);
+            save(window.child, "expression_marks_712.png");
             const auto before = window.plugin.State();
-            for (const int card : {1, 0, 6}) ClickAt(window.child, tag(card).x, tag(card).y);
-            no_change = window.plugin.State() == before;
-            const Picture own = PictureOf(window.child, false);
-            png::WriteRgb(paths.folder + "\\expression_own_pedal.png", own.rgb.data(), own.width, own.height);
-            ClickAt(window.child, 688, 111);
-            there_led = marks(window.child, lit_led);
-            const Picture led = PictureOf(window.child, false);
-            png::WriteRgb(paths.folder + "\\expression_moves_morph.png", led.rgb.data(), led.width, led.height);
-            ClickAt(window.child, 798, 72);             // the Morph page says what moves Morph
-            const Picture page = PictureOf(window.child, false);
-            png::WriteRgb(paths.folder + "\\morph_by_expression.png", page.rgb.data(), page.width, page.height);
+            click(window.child, 1);                     // Delay Time taken back
+            there[1] = marks(window.child, lit[1]);
+            released = says(window.plugin);
+            const auto after = window.plugin.State();
+            window.Undo();
+            undone = window.plugin.State() == before && after != before && says(window.plugin) == first;
+            window.Redo();
+            redone = window.plugin.State() == after && says(window.plugin) == released;
+            const Stereo toe = fresh(before, 1.0), middle = fresh(before, 0.5), toe_released = fresh(after, 1.0);
+            toe_moved = middle.size() > 0 && Compare(toe, middle).samples > 0;
+            toe_silent = toe_released.size() > 0 && Compare(toe_released, middle).samples == 0;
+            click(window.child, 0);                     // Space and Rate instead
+            click(window.child, 6);
+            there[2] = marks(window.child, lit[2]);
+            both = says(window.plugin);
+            choose(window.plugin, "011");               // another preset has its own: none from the start
+            window.Play(music);
+            Pump(100);
+            there[3] = marks(window.child, lit[3]);
+            plain = says(window.plugin);
+            click(window.child, 4);
+            tagged = says(window.plugin);
+            choose(window.plugin, "712");
+            window.Play(music);
+            Pump(100);
+            there[4] = marks(window.child, lit[4]);
+            back = says(window.plugin);
+            kept = window.plugin.State();
         }
         window.Close();
-        MorphWindow plain;
-        if (plain.Open(module, host, StateBytes(11, false, 0))) {
-            ClickAt(plain.child, 500, 71);
-            const auto before = plain.plugin.State();
-            ClickAt(plain.child, tag(4).x, tag(4).y);
-            tagged = plain.plugin.State() != before;
-            there_free = marks(plain.child, lit_free);
+        Report(there[0] == 8 && lit[0] == kTime && first == "Delay Time 63%" && toe_moved && there[1] == 8 && lit[1] == 0 && released == "63%"
+                   && toe_silent && undone && redone,
+               "EX-02 712 shows %d EXP marks of 8, lit %#x (Delay Time: 0x2), \"%s\", the toe heard (%d); a click takes it back: lit %#x, "
+               "\"%s\", the toe plays the middle's bits (%d); a step of Undo (%d) and Redo (%d)",
+               there[0], lit[0], first.c_str(), toe_moved, lit[1], released.c_str(), toe_silent, undone, redone);
+        std::string kept_first, kept_other;
+        {
+            Instance other;
+            if (!kept.empty() && other.Make(module, host, nullptr) && other.RecallState(kept)) {
+                kept_first = says(other);
+                choose(other, "011");
+                kept_other = says(other);
+            }
+            other.Free();
         }
-        plain.Close();
-        Report(there_own == 8 && lit_own == 2u && no_change && there_led == 8 && lit_led == 0u && tagged && there_free == 8 && lit_free == 16u,
-               "EX-02 the EXP marks: 712, with a pedal of its own, shows %d of 8, lit %#x (Delay Time: 0x2), and clicks on them change "
-               "nothing (%d); while Expression moves Morph %d of 8, lit %#x (none); in 011, without one, a click lights a mark (%d): %d of "
-               "8, lit %#x", there_own, lit_own, no_change, there_led, lit_led, tagged, there_free, lit_free);
+        Report(there[2] == 8 && lit[2] == (kSpace | kRate) && both == "Space + Rate 63%" && there[3] == 8 && lit[3] == 0 && plain == "63%"
+                   && tagged == "Feedback 63%" && there[4] == 8 && lit[4] == (kSpace | kRate) && back == both && kept_first == both
+                   && kept_other == tagged,
+               "EX-02 the marks are the preset's: 712 with Space and Rate \"%s\", 011 none \"%s\", then \"%s\", 712 again \"%s\" (lit %#x); "
+               "the project keeps both: \"%s\", \"%s\"",
+               both.c_str(), plain.c_str(), tagged.c_str(), back.c_str(), lit[4], kept_first.c_str(), kept_other.c_str());
+
+        // While Expression moves Morph (Feedback marked in 011, no factor of the preset): outlines, clicks still count.
+        int there_led = 0, there_after = 0;
+        unsigned lit_led = 0, lit_after = 0;
+        bool counted = false;
+        MorphWindow led;
+        if (led.Open(module, host, MorphStateBytes(712, a, b, 0.0f))) {
+            ClickAt(led.child, 500, 71);
+            ClickAt(led.child, 688, 111);
+            there_led = marks(led.child, lit_led);
+            save(led.child, "expression_moves_morph.png");
+            const auto before = led.plugin.State();
+            click(led.child, 4);
+            counted = led.plugin.State() != before;
+            ClickAt(led.child, 798, 72);                // the Morph page says what moves Morph
+            save(led.child, "morph_by_expression.png");
+            ClickAt(led.child, 500, 71);
+            ClickAt(led.child, 688, 111);
+            there_after = marks(led.child, lit_after);
+            save(led.child, "expression_marks_after_morph.png");
+        }
+        led.Close();
+        Report(there_led == 8 && lit_led == 0u && counted && there_after == 8 && lit_after == (kTime | kFeedback),
+               "EX-02 while Expression moves Morph the marks rest: %d of 8 shown, lit %#x (none), a click still counts (%d); switched off, "
+               "%d of 8, lit %#x (Delay Time and Feedback: 0x12)",
+               there_led, lit_led, counted, there_after, lit_after);
     }
 }
 #endif
@@ -12263,8 +12353,8 @@ int main(int count, char** arguments) {
             CheckMorphWindow(module, host);
             return module.Unload() && !checks_failed ? 0 : 1;
         }
-        if (count == 4 && std::string(arguments[3]) == "--check-tempo-factor") {
-            CheckTempoFactor(module, host);
+        if (count == 4 && std::string(arguments[3]) == "--check-expression-notes") {
+            CheckExpressionNotes(module, host);
             return module.Unload() && !checks_failed ? 0 : 1;
         }
         if (count == 4 && std::string(arguments[3]) == "--check-midi-steps") {
@@ -12352,7 +12442,7 @@ int main(int count, char** arguments) {
         CheckMidiWindow(module, host);
         CheckModWheelMenu(module, host, paths);
         CheckExpressionSwitch(module, host, paths);
-        CheckTempoFactor(module, host);
+        CheckExpressionNotes(module, host);
 #else
         // Linux and macOS: everything that does not drive the Win32 window
         CheckFactory(module);
