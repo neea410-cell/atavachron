@@ -1104,6 +1104,32 @@ int main(int count, char** arguments) {
         pedal.reset();
     }
 
+    // ---- BK-01: a slot saved in this window can be saved again, renamed and emptied in it - from every factory preset -------
+    // Before, 732 (and any whose silent bands have groups of their own on the panel) was "changed elsewhere" from the second
+    // change on: the memory held the groups otherwise than the file gives them back.
+    {
+        auto writer = std::make_unique<Plugin>();
+        const int u9 = kFactoryPlaces + 8;
+        int right = 0;
+        std::string refused;
+        for (int place = 0; place < kFactoryPlaces; ++place) {
+            writer->LoadPresetInWindow(place);
+            writer->EndStep();
+            const bool all = writer->SaveInWindow(place, u9, L"Once") && !writer->edited(u9) && writer->SaveInWindow(place, u9, L"Twice")
+                && writer->RenameInWindow(u9, L"Thrice") && !writer->edited(u9) && writer->ClearInWindow(u9);
+            right += all ? 1 : 0;
+            if (!all) {
+                refused += " " + std::to_string(NumberOf(place));
+                writer->RefreshBank(true);
+                writer->ClearInWindow(u9);
+            }
+        }
+        Report(right == kFactoryPlaces,
+               "BK-01 each factory preset saved to a slot, saved there again, the slot renamed and emptied, in one window: %d/%d (refused:%s)",
+               right, kFactoryPlaces, refused.empty() ? " none" : refused.c_str());
+        writer.reset();
+    }
+
     // ---- EP01: the project keeps the marks by preset; 0.7's one set of them opens and is written back as it was -------------
     {
         const auto write = [](const Kept& kept) {

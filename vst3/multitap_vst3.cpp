@@ -3254,6 +3254,9 @@ BankResult ChangeBank(const std::wstring& path, bool& known, int index, const Us
     } else {
         slot = action == BankAction::Save ? request : UserSlot{};
         PutSlot(record, slot);
+        // What is read back is kept in memory too: a factory patch may have the groups of its silent bands written another way
+        // than a reader gives them (732) - this window's next change of the slot would take itself for another's (BK-01).
+        if (slot.used) slot.patch = TakePatch(record + 4 + 2 * kNameRoom);
     }
     if (status == BankResult::Ok) {
 #ifdef ATAVACHRON_BANK_CHECK
@@ -4139,7 +4142,7 @@ class Plugin {
         const unsigned marks = MarksOf(from, scene_[from], expression_marks_[from]);
         LeaveShow(from);
         SetMarks(to, marks);                        // the preset's pedal goes with it - in this project: the bank keeps none
-        bank_view_[to] = request.patch;
+        bank_view_[to] = bank.slot[UserIndex(to)].patch;
         tempo_view_[to] = request.tempo;
         kept_name_[UserIndex(to)].clear();          // the bank holds its name now
         Post(to, false);
