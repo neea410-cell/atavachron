@@ -15,7 +15,10 @@ WHAT'S NEW IN 0.8.0 (since 0.6.0; 0.7 was not released)
   a 1/4 ... 1/64 grid, straight or triplet). A note too long for the delay memory at a slow
   tempo is halved until it fits, so the repeats stay in time. Right-click Time, Tap or
   Speed for the note list or Milliseconds.
-- One Expression for every preset. It moves the macros marked EXP on the Macros page; click a
+- The macros in a strip under the window, in every layout: Macros opens it, the window grows
+  and nothing is covered. Its keys open patterns, randomize, morph, demos and routing; drag
+  such a page by its head out of the way.
+- One Expression for every preset. It moves the macros marked EXP in the strip; click a
   mark to set it or take it back. 25 presets start with one set, each preset has its own and
   the project keeps them. Delay Time takes loops on notes from note to note - 1/8, 1/8 dotted,
   1/4, 1/4 dotted, 1/2 -, loops in milliseconds smoothly.

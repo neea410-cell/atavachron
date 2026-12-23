@@ -34,7 +34,7 @@
     <li><a href="#layouts"><span class="num">8</span>Другие виды</a><span class="sub">Expert Wide, Expert Compact, Matrix, Vintage</span></li>
     <li><a href="#presets"><span class="num">9</span>Пресеты</a></li>
     <li><a href="#compare"><span class="num">10</span>Сравнение, история и Mix Lock</a></li>
-    <li><a href="#panel"><span class="num">11</span>Панель Macros</a><span class="sub">макросы, Expression, назначения, паттерны, рандомизация, демо</span></li>
+    <li><a href="#panel"><span class="num">11</span>Полоса Macros</a><span class="sub">макросы, Expression, назначения, паттерны, рандомизация, демо</span></li>
     <li><a href="#tempo"><span class="num">12</span>Темп и ноты</a><span class="sub">Host sync, In time, Snap to grid, ритмические пресеты</span></li>
     <li><a href="#midi"><span class="num">13</span>MIDI-педаль</a><span class="sub">таблица CC, пресеты по CC, Cubase, REAPER, Logic</span></li>
     <li><a href="#host"><span class="num">14</span>Автоматизация в хосте</a></li>
@@ -284,7 +284,7 @@ Logic Pro, GarageBand и других AU-хостов. Это один и тот
   <p><span class="badge">4</span> <b>Undo / Redo</b> — шаг назад или вперёд. Правая кнопка — история.</p>
   <p><span class="badge">5</span> <b>Mix Lock</b> — сохраняет микс, темп или синхронизацию при смене пресетов; Send mode для FX-каналов.</p>
   <p><span class="badge">6</span> <b>Output</b> — выход плагина для всех пресетов, от −20 до +6 дБ. Тяните мышью или крутите колесо; двойной щелчок — 0 дБ.</p>
-  <p><span class="badge">7</span> <b>Macros</b> — открывает панель с макросами, Expression, назначениями, паттернами, рандомизацией, морфингом и демо.</p>
+  <p><span class="badge">7</span> <b>Macros</b> — открывает полосу под окном: Expression, восемь макросов и кнопки паттернов, рандомизации, морфинга, демо и назначений.</p>
   <p><span class="badge">8</span> <b>View</b> — виды, подсказки, палитра и анимация Modern, About. Двойной щелчок по кнопке возвращает предыдущий вид.</p>
   <p><span class="badge">9</span> <b>Карта прихода</b> — каждая линия на своей панораме и времени прихода (глава 7).</p>
   <p><span class="badge">10</span> <b>Инспектор линии</b> — выбранная линия: кнопки 1–8, Solo, On, Time, Tap, Feedback, Level, Pan и страницы Filters, Modulation и Routing.</p>
@@ -509,13 +509,15 @@ Host sync светодиод следует темпу хоста.</p>
 </table>
 <p>Удерживаемые значения в пресеты не записываются. Пока что-то удерживается, кнопка подсвечена.</p>
 
-<h2 id="panel"><span class="num">11</span>Панель Macros</h2>
-<p><span class="ui">Macros</span> открывает панель с пятью страницами: <span class="ui">Macros</span>, <span class="ui">Patterns</span>,
-<span class="ui">Randomize</span>, <span class="ui">Morph</span> и <span class="ui">Demos</span>. <span class="ui">Routing</span>
-переключает страницу Macros на назначения контроллеров хоста. <span class="ui">×</span> или <kbd>Esc</kbd> закрывают панель.
-У Morph своя глава — 15.</p>
+<h2 id="panel"><span class="num">11</span>Полоса Macros</h2>
+<p><span class="ui">Macros</span> в любом виде открывает полосу под окном: Expression, восемь макросов и кнопки
+<span class="ui">Patterns</span>, <span class="ui">Randomize</span>, <span class="ui">Morph</span>, <span class="ui">Demos</span>
+и <span class="ui">Routing</span>. Окно становится выше, ничего не закрыто: можно править линию и тут же крутить макрос.
+Кнопка открывает свою страницу поверх окна; страницу можно отодвинуть за шапку, двойной щелчок по шапке возвращает её на
+место, повторный щелчок по кнопке или <kbd>Esc</kbd> закрывает. Проект помнит, открыта ли полоса. Если программа не даёт
+окну вырасти, макросы открываются поверх окна. У Morph своя глава — 15.</p>
 <h3>Macros</h3>
-<figure class="panel"><img src="images/panel-macros.png" alt="Страница Macros"><figcaption>Восемь макросов с музыкальными названиями; C2 управляется Expression (EXP).</figcaption></figure>
+<figure><img src="images/panel-macros.png" alt="Полоса Macros"><figcaption>Восемь макросов с музыкальными названиями; C2 управляется Expression (EXP).</figcaption></figure>
 <p>Восемь музыкальных регуляторов <b>C1–C8</b>: Space, Delay Time (в некоторых пресетах Reverb Time или Offbeats),
 Modulation, Spread, Feedback, Brightness, Rate и Balance. Что именно двигает каждый, зависит от пресета. На 50 %
 пресет звучит в точности как сохранён.</p>
@@ -528,17 +530,18 @@ Modulation, Spread, Feedback, Brightness, Rate и Balance. Что именно �
   <li>Макросы — это параметры хоста Control 1–8, названные по тому, что они делают.</li>
 </ul>
 <h3>Expression</h3>
-<p>Полоса вверху страницы Macros — параметр хоста <b>Expression</b>, педаль, на которой можно играть или писать
+<p><b>EXPRESSION</b> слева на полосе — параметр хоста <b>Expression</b>, педаль, на которой можно играть или писать
 автоматизацию. В любом пресете она двигает макросы с меткой <span class="ui">EXP</span>; щелчок по метке ставит её или
 снимает. У 25 пресетов метка уже стоит: Delay Time у ритмических дилеев и ленточных эхо, Rate у Rotary Chorus. Метки у
-каждого пресета свои, их хранит проект. На 50 % (двойной щелчок по полосе) пресет звучит как сохранён. MIDI-педаль —
+каждого пресета свои, их хранит проект. На 50 % (двойной щелчок по ползунку) пресет звучит как сохранён. MIDI-педаль —
 глава 13.</p>
-<p><span class="ui">→ Morph</span> на полосе отдаёт Expression управление переходом Morph: пятка — A, носок — B. Звук не
-прыгает: Expression встаёт туда, где стоит Morph. Метки EXP тогда отдыхают (контур), дорожка Morph и колесо модуляции не
-слышны. Без обоих концов Morph переключатель ничего не меняет. Проект его хранит.</p>
-<figure class="panel"><img src="images/panel-expression.png" alt="Метки Expression"><figcaption>Feedback (C5) отмечен для Expression, остальные контроллеры свободны.</figcaption></figure>
+<p>Если рядом включить <span class="ui">→ Morph</span>, Expression двигает только Morph: пятка — A, носок — B. Звук не
+прыгает: Expression встаёт туда, где стоит Morph. Метки EXP в это время не действуют и приглушены, после выключения снова
+горят; дорожка Morph и колесо модуляции не слышны. Без обоих концов Morph переключатель ничего не меняет. Проект его
+хранит.</p>
+<figure><img src="images/panel-expression.png" alt="Метки Expression"><figcaption>Feedback (C5) отмечен для Expression, остальные контроллеры свободны.</figcaption></figure>
 <h3>Routing</h3>
-<p>Вид Routing показывает восемь контроллеров хоста так, как их назначает исходный прибор: каждый может двигать один
+<p><span class="ui">Routing</span> показывает восемь контроллеров хоста так, как их назначает исходный прибор: каждый может двигать один
 параметр линии или микса между нижней и верхней границей. Щёлкните любой параметр в редакторе правой кнопкой и выберите
 <span class="ui">Control 1–8</span>, чтобы назначить его; тяните границы строки, двойной щелчок по границе — полный
 диапазон, правая кнопка на строке — её настройки.</p>
@@ -657,7 +660,7 @@ Modulation, Spread, Feedback, Brightness, Rate и Balance. Что именно �
 не сдвинут. Контроллер работает как автоматизация: без шагов отмены, пометки «изменён» и записи в банк. Педаль, записанная
 на MIDI-дорожку, играет вместе с проектом.</p>
 <h3>Колесо модуляции и Morph (только VST3)</h3>
-<p>Правая кнопка на полосе Morph (страница <span class="ui">Morph</span>) открывает пункт <span class="ui">Mod wheel
+<p>Правая кнопка на полосе Morph (страница <span class="ui">Morph</span>) открывает пункт <span class="ui">MIDI mod wheel
 (CC1) moves Morph</span>, сначала он отмечен. Выберите его, чтобы отключить колесо, и ещё раз — чтобы вернуть; настройку
 хранит проект, а не пресеты. <span class="ui">MIDI → Reset</span> в Cubase посылает колесу модуляции 0, и Morph уходит почти
 в A: если колесо не нужно, отключите его здесь.</p>
@@ -722,7 +725,7 @@ Feedback». Значения, введённые в поля самого хос
 
 <h2 id="morph"><span class="num">15</span>Morph</h2>
 <figure class="panel"><img src="images/panel-morph.png" alt="Страница Morph"><figcaption>Морфинг на полпути между двумя захваченными звуками, проезд — 2 такта.</figcaption></figure>
-<p>Плавный переход между двумя звуками — на странице <span class="ui">Morph</span> панели Macros.
+<p>Плавный переход между двумя звуками — на странице <span class="ui">Morph</span> полосы Macros.
 <span class="ui">Capture A</span> и <span class="ui">Capture B</span> берут текущий
 звук для каждого конца, а <span class="ui">Use A/B</span> — оба снимка сравнения. Тяните полосу, чтобы смешивать, или
 нажмите <span class="ui">‹ To A</span> / <span class="ui">To B ›</span>, чтобы проехать за 0,5, 2 или 8 секунд или за 1, 2,
