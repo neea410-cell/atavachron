@@ -692,6 +692,25 @@ int main(int count, char** arguments) {
                "G08 opening and saving the projects writes no bank: byte for byte as it was, the missing one still missing");
     }
 
+    // ---- M14: a view kept with the mod wheel let go of Morph, opened by 0.7 and 0.6.0 --------------------------------------
+    {
+        const auto resaved_view = [&](Build& build, const std::vector<unsigned char>& given) {
+            Instance plugin;
+            std::vector<unsigned char> saved;
+            if (MakeWith(build, host, plugin, bank) && GiveView(plugin.controller, given)) saved = ViewOf(plugin.controller);
+            if (plugin.component != nullptr) plugin.Free();
+            return saved;
+        };
+        const auto view = ViewStateBytes(3);
+        const auto wheel_off = ViewWithRecords(view, false, true), both = ViewWithRecords(view, true, true);
+        const bool kept = resaved_view(candidate, wheel_off) == wheel_off && resaved_view(candidate, both) == both;
+        const bool in_070 = resaved_view(v070, wheel_off) == view && resaved_view(v070, both) == view;
+        const bool in_060 = resaved_view(v060, wheel_off) == view && resaved_view(v060, both) == view;
+        Report(kept && in_070 && in_060,
+               "M14 a view with \"Mod wheel (CC1) moves Morph\" off, alone and with the grid's step: kept by the candidate (%d); 0.7 opens "
+               "it as the view without it and keeps its own 60 bytes (%d), 0.6.0 too (%d)", kept, in_070, in_060);
+    }
+
     // ---- M11: a lane on Patch from a project of 0.7, and the same as program changes ---------------------------------------
     {
         // The project: a new one saved by 0.7. The lane: 011, 533, U3 (mixed, at its own 140), 431, U1 (0.6.0's 511), 922 -

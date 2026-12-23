@@ -464,6 +464,29 @@ int main(int count, char** arguments) {
     Report(grid_kept && grid_in_060,
            "S05/G06 (R-24) a view with Snap to grid's step 1/8 triplet after 0.7's 60 bytes: kept by the candidate as it is, and without "
            "it no step written (%d); opened by 0.6.0, its own 60 bytes - the step dropped, nothing else (%d)", grid_kept, grid_in_060);
+    // M14 (the author's decision 23): a view the candidate keeps with "Mod wheel (CC1) moves Morph" off - the record "MW01"
+    // after the 60 bytes, alone and after the grid's step. The candidate keeps it as it is, the older builds open it as the
+    // same view without the records and keep their own 60 bytes.
+    {
+        auto view = ViewStateAt(3, 1.25f);
+        view[56] = 1;
+        const auto wheel_off = ViewWithRecords(view, false, true), both = ViewWithRecords(view, true, true);
+        const bool wheel_kept = ResavedView(candidate, host, wheel_off) == wheel_off && ResavedView(candidate, host, both) == both
+            && ResavedView(candidate, host, view) == view;
+        int opened = 0, asked = 0;
+        std::string by;
+        for (Build* old : old_builds) {
+            ++asked;
+            const bool same = ResavedView(*old, host, view) == view && ResavedView(*old, host, wheel_off) == view
+                && ResavedView(*old, host, both) == view && view_size(*old, both) == view_size(*old, view);
+            opened += same ? 1 : 0;
+            by += " " + old->name + (same ? " 1" : " 0");
+        }
+        Report(wheel_kept && opened == asked,
+               "S05/M14 a view with the mod wheel let go of Morph, alone and with the grid's step: kept by the candidate as it is, none "
+               "written without it (%d); opened by the older builds as the view without it, at the same size (%d/%d:%s)",
+               wheel_kept, opened, asked, by.c_str());
+    }
     Report(views_kept == view_count && views_back == view_count && views_sized == view_count,
            "S05/U02 view states saved by 0.6.0 - the five layouts at 75, 125, 150, 175 and 200 %%, tips and the flow's animation off in "
            "some, motion moved; Modern in its three palettes with the animation off: kept by the candidate %d/%d, back to 0.6.0 unchanged "

@@ -448,6 +448,7 @@ struct Handler : Counted {
     std::atomic<int>* forward_level_to = nullptr;
     std::atomic<double>* forward_controls_to = nullptr;    // eight of them
     Steinberg_int32 last_restart = 0;
+    int midi_changes = 0;                           // restartComponent(kMidiCCAssignmentChanged): the CCs' table (M14)
 
     Handler() {
         face = Face{&kTable, this};
@@ -511,6 +512,7 @@ struct Handler : Counted {
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE Restart(void* face, Steinberg_int32 flags) {
         ++Of<Handler>(face).restarts;
         Of<Handler>(face).last_restart = flags;
+        Of<Handler>(face).midi_changes += (flags & Steinberg_Vst_RestartFlags_kMidiCCAssignmentChanged) != 0 ? 1 : 0;
         return Steinberg_kResultOk;
     }
     static const Steinberg_Vst_IComponentHandlerVtbl kTable;
@@ -10188,6 +10190,179 @@ void CheckProgramChange(Module& module, HostContext& host, const Paths& paths) {
            factory_program, factory_apart.samples, user_apart.samples, unchanged.samples);
 }
 
+// ---- checks: the modulation wheel let go of Morph (0.8, M14; the author's decision 23 of 23.12.2026) -----------------------
+// CC1 moves Morph only while "Mod wheel (CC1) moves Morph" is on - an item of the right-click menu of Morph's bar. On at
+// first, and in every project saved without it. Off: getMidiControllerAssignment gives CC1 nothing on any of the 16
+// channels, every other CC what it had; the host is told by restartComponent(kMidiCCAssignmentChanged) - when the item is
+// switched, by Undo and Redo, and when a project with it off comes back, whichever of the handler and the state comes
+// first; never while nothing about it has changed. Kept in the controller's state, after 0.7's 60 bytes and the grid's
+// step: a record "MW01" and the number 0, written only when off - on, the bytes are those there were. The records are
+// read by their names, in either order.
+
+/// The view state with the records asked for: the grid's step 1/8 triplet, the mod wheel off; `wheel_first`: the other
+/// order than the plug-in writes.
+std::vector<unsigned char> ViewWithRecords(const std::vector<unsigned char>& view, bool grid, bool wheel_off, bool wheel_first = false) {
+    std::vector<unsigned char> bytes = view;
+    const auto put_grid = [&]() {
+        bytes.insert(bytes.end(), {'G', 'S', '0', '1'});
+        PushNumber(bytes, 8u);
+        PushNumber(bytes, 1u);
+    };
+    const auto put_wheel = [&]() {
+        bytes.insert(bytes.end(), {'M', 'W', '0', '1'});
+        PushNumber(bytes, 0u);
+    };
+    if (wheel_off && wheel_first) put_wheel();
+    if (grid) put_grid();
+    if (wheel_off && !wheel_first) put_wheel();
+    return bytes;
+}
+
+/// The CCs of the 16 channels that are mapped as they should be; `wheel`: CC1 moves Morph. CC1 on every channel and all
+/// the others apart.
+struct CcTable {
+    int wheel_right = 0, others_right = 0, others = 0;
+    bool Right() const { return wheel_right == 16 && others > 0 && others_right == others; }
+};
+CcTable CcTableOf(Steinberg_Vst_IEditController* controller, bool wheel) {
+    CcTable table;
+    void* object = nullptr;
+    if (controller->lpVtbl->queryInterface(controller, Steinberg_Vst_IMidiMapping_iid, &object) != Steinberg_kResultOk || object == nullptr) {
+        return table;
+    }
+    auto* mapping = static_cast<Steinberg_Vst_IMidiMapping*>(object);
+    for (int channel = 0; channel < 16; ++channel) {
+        for (int cc = 0; cc <= Steinberg_Vst_ControllerNumbers_kCtrlProgramChange; ++cc) {
+            Steinberg_Vst_ParamID id = kNotMapped;
+            const Steinberg_tresult result = mapping->lpVtbl->getMidiControllerAssignment(mapping, 0, static_cast<Steinberg_int16>(channel),
+                                                                                            static_cast<Steinberg_Vst_CtrlNumber>(cc), &id);
+            const Steinberg_Vst_ParamID wanted = cc == 1 && !wheel ? kNotMapped : MappedTo(cc);
+            const bool good = wanted == kNotMapped ? result == Steinberg_kResultFalse : result == Steinberg_kResultOk && id == wanted;
+            if (cc == 1) {
+                table.wheel_right += good ? 1 : 0;
+            } else {
+                ++table.others;
+                table.others_right += good ? 1 : 0;
+            }
+        }
+    }
+    mapping->lpVtbl->release(mapping);
+    return table;
+}
+
+std::vector<unsigned char> ViewOf(Steinberg_Vst_IEditController* controller) {
+    Stream kept;
+    controller->lpVtbl->getState(controller, kept.AsStream());
+    return kept.bytes;
+}
+bool GiveView(Steinberg_Vst_IEditController* controller, const std::vector<unsigned char>& view) {
+    Stream given;
+    given.bytes = view;
+    return controller->lpVtbl->setState(controller, given.AsStream()) == Steinberg_kResultOk;
+}
+
+void CheckModWheel(Module& module, HostContext& host, const Paths& paths) {
+    const auto bank_before = FileBytes(paths.bank);
+    const std::vector<unsigned char> view = ViewStateBytes(3);
+
+    // On at first and in a project without the record; the host is told nothing.
+    {
+        Handler handler;
+        Instance plugin;
+        const bool made = plugin.Make(module, host, &handler, true);
+        const CcTable fresh = made ? CcTableOf(plugin.controller, true) : CcTable{};
+        const auto fresh_view = made ? ViewOf(plugin.controller) : std::vector<unsigned char>{};
+        const bool given = made && GiveView(plugin.controller, view) && GiveView(plugin.controller, ViewWithRecords(view, true, false));
+        const CcTable kept = made ? CcTableOf(plugin.controller, true) : CcTable{};
+        Report(made && fresh.Right() && fresh_view.size() == 60 && given && kept.Right() && handler.midi_changes == 0,
+               "M14 the mod wheel moves Morph at first and in projects without the item: CC1 on %d/16 channels in a new instance, "
+               "%d/16 after a view of 0.7 and one with the grid's step, the other CCs as the table %d/%d; a new instance's view 0.7's "
+               "60 bytes (%zu); the host told nothing of CCs (%d)",
+               fresh.wheel_right, kept.wheel_right, kept.others_right, kept.others, fresh_view.size(), handler.midi_changes);
+        if (plugin.component != nullptr) plugin.Free();
+    }
+
+    // Off in a project: CC1 nothing on any channel, the rest as it was; the host told, the project not marked changed.
+    {
+        Handler handler;
+        Instance plugin;
+        const bool made = plugin.Make(module, host, &handler);
+        const auto off_view = ViewWithRecords(view, false, true);
+        const auto state_before = made ? plugin.State() : std::vector<unsigned char>{};
+        const bool given = made && GiveView(plugin.controller, off_view);
+        const CcTable off = made ? CcTableOf(plugin.controller, false) : CcTable{};
+        const int told_off = handler.midi_changes;
+        const bool kept = made && ViewOf(plugin.controller) == off_view && plugin.State() == state_before && handler.dirty == 0;
+        const bool back = made && GiveView(plugin.controller, view);
+        const CcTable on = made ? CcTableOf(plugin.controller, true) : CcTable{};
+        const int told_on = handler.midi_changes;
+        const bool back_kept = made && ViewOf(plugin.controller) == view;
+        const bool again = made && GiveView(plugin.controller, view);
+        Report(given && off.Right() && told_off == 1 && kept && back && on.Right() && told_on == 2 && back_kept && again
+                   && handler.midi_changes == 2,
+               "M14 a project with the item off: CC1 mapped on none of the channels (%d/16), the other CCs as before (%d/%d); "
+               "restartComponent(kMidiCCAssignmentChanged) %d time; its bytes kept, the component's state and \"changed\" untouched "
+               "(%d). A project with it on after it: CC1 back (%d/16), the host told (%d), the bytes without a record (%d); the same "
+               "again: nothing told (%d)",
+               off.wheel_right, off.others_right, off.others, told_off, kept, on.wheel_right, told_on, back_kept, handler.midi_changes);
+        if (plugin.component != nullptr) plugin.Free();
+    }
+
+    // The state before the handler, and a handler after another: the host hears of it; with the item on, it does not.
+    {
+        Handler first, second, on_handler;
+        Instance plugin, plain;
+        const bool made = plugin.Make(module, host, nullptr) && GiveView(plugin.controller, ViewWithRecords(view, true, true));
+        if (made) plugin.controller->lpVtbl->setComponentHandler(plugin.controller, first.AsHandler());
+        const int told_first = first.midi_changes;
+        if (made) plugin.controller->lpVtbl->setComponentHandler(plugin.controller, second.AsHandler());
+        const int told_second = second.midi_changes;
+        if (made) plugin.controller->lpVtbl->setComponentHandler(plugin.controller, nullptr);
+        const bool made_plain = plain.Make(module, host, nullptr) && GiveView(plain.controller, view);
+        if (made_plain) plain.controller->lpVtbl->setComponentHandler(plain.controller, on_handler.AsHandler());
+        Report(made && told_first == 1 && told_second == 1 && first.dirty == 0 && made_plain && on_handler.midi_changes == 0,
+               "M14 the project's view given before the host's handler: the item off is told as the handler comes (%d), and a second "
+               "handler too (%d); on, nothing (%d)", told_first, told_second, on_handler.midi_changes);
+        if (made_plain) plain.controller->lpVtbl->setComponentHandler(plain.controller, nullptr);
+        if (plugin.component != nullptr) plugin.Free();
+        if (plain.component != nullptr) plain.Free();
+    }
+
+    // The records in every combination, in either order; a number not known is the item on; a record cut short too.
+    {
+        struct Case { bool grid, off, wheel_first; };
+        const Case cases[] = {{false, false, false}, {true, false, false}, {false, true, false}, {true, true, false}, {true, true, true}};
+        int right = 0;
+        std::string wrong;
+        for (const Case& one : cases) {
+            Instance plugin;
+            const auto given = ViewWithRecords(view, one.grid, one.off, one.wheel_first);
+            const bool good = plugin.Make(module, host, nullptr) && GiveView(plugin.controller, given)
+                && ViewOf(plugin.controller) == ViewWithRecords(view, one.grid, one.off) && CcTableOf(plugin.controller, !one.off).Right();
+            right += good ? 1 : 0;
+            if (!good) wrong += std::string(" ") + (one.grid ? "grid" : "-") + "/" + (one.off ? "off" : "on") + (one.wheel_first ? "/first" : "");
+            if (plugin.component != nullptr) plugin.Free();
+        }
+        auto unknown = ViewWithRecords(view, true, true);
+        unknown[unknown.size() - 4] = 7;            // not 0: a number of some later version
+        auto cut = ViewWithRecords(view, true, true);
+        cut.resize(cut.size() - 2);
+        int odd_right = 0;
+        for (const auto& odd : {unknown, cut}) {
+            Instance plugin;
+            odd_right += plugin.Make(module, host, nullptr) && GiveView(plugin.controller, ViewWithRecords(view, false, true))
+                && GiveView(plugin.controller, odd) && ViewOf(plugin.controller) == ViewWithRecords(view, true, false)
+                && CcTableOf(plugin.controller, true).Right() ? 1 : 0;
+            if (plugin.component != nullptr) plugin.Free();
+        }
+        Report(right == 5 && odd_right == 2,
+               "M14 the grid's step and the item in the view's state: neither, one, the other, both, both in the other order - each read, "
+               "and kept as the plug-in writes them (%d/5%s); a number not known or a record cut short: the item on, the step kept (%d/2)",
+               right, wrong.c_str(), odd_right);
+    }
+    Report(FileBytes(paths.bank) == bank_before, "M14 the bank as it was");
+}
+
 // ---- checks: CC's seven bits (0.8, M05) ---------------------------------------------------------------------------------------
 // A pedal on MIDI sweeps Expression 0 -> 1 in 1 s and in 5 s. As a host sends a CC: 128 steps, each a point where the sweep
 // crosses it. As a host sends its automation of the same line: a point at each block's first and last sample. Through 511
@@ -11556,6 +11731,127 @@ void CheckMorphWindow(Module& module, HostContext& host) {
 #endif
 
 #if defined(_WIN32)
+/// The item in the window (M14): in each layout a right click on Morph's bar opens a menu of one line, ticked; a click on
+/// it lets CC1 go - the host told, the project marked changed, one step of Undo that Ctrl+Z and Ctrl+Shift+Z go through,
+/// each told -, the sound's state and the bank untouched. In Modern then: Capture A, Use A/B's neighbours Clear and a demo,
+/// another preset by the host and Undo of an edit leave it off. A left click on the bar still moves Morph.
+/// `clicks`: where each layout has its Macros button, the panel's Morph tab and the bar's middle.
+void CheckModWheelMenu(Module& module, HostContext& host, const Paths& paths) {
+    const ud::Patch a = ud::kPedalPatches.patch[PlaceOfName("611")];
+    ud::Patch b = a;
+    for (ud::BandParams& band : b.band) band.time_ms *= 0.5f;
+    const auto project = MorphStateBytes(611, a, b, 0.5f);
+    const char* names[5] = {"compact", "wide", "matrix", "modern", "vintage"};
+    const POINT macros[5] = {{516, 22}, {936, 30}, {932, 31}, {938, 31}, {892, 44}};
+    const POINT morph_tab[5] = {{356, 61}, {800, 72}, {800, 72}, {800, 72}, {800, 92}};
+    const POINT bar[5] = {{320, 185}, {776, 196}, {776, 196}, {776, 196}, {776, 216}};
+    const auto bank_before = FileBytes(paths.bank);
+    for (unsigned mode = 0; mode < 5; ++mode) {
+        Handler handler;
+        Instance plugin;
+        const auto view_on = ViewStateBytes(mode);
+        if (!plugin.Make(module, host, &handler) || !GiveView(plugin.controller, view_on) || !plugin.RecallState(project) || !plugin.Start(48000.0, 512)) {
+            Report(false, "M14 %s: the plug-in starts", names[mode]);
+            if (plugin.component != nullptr) plugin.Free();
+            continue;
+        }
+        auto* controller = plugin.controller;
+        Steinberg_IPlugView* view = controller->lpVtbl->createView(controller, "editor");
+        Steinberg_ViewRect size = {};
+        if (view != nullptr) view->lpVtbl->getSize(view, &size);
+        Frame frame;
+        frame.window = MakeHostWindow(size.right - size.left, size.bottom - size.top);
+        void* scale_face = nullptr;
+        if (view != nullptr && view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &scale_face) == Steinberg_kResultOk) {
+            auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(scale_face);
+            dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
+            dpi->lpVtbl->release(dpi);
+        }
+        HWND child = nullptr;
+        if (view != nullptr && frame.window != nullptr) {
+            view->lpVtbl->setFrame(view, frame.AsFrame());
+            view->lpVtbl->attached(view, frame.window, "HWND");
+            child = GetWindow(frame.window, GW_CHILD);
+        }
+        if (child != nullptr) {
+            Pump(150);
+            ClickAt(child, macros[mode].x, macros[mode].y);
+            ClickAt(child, morph_tab[mode].x, morph_tab[mode].y);
+            const auto save = [&](const char* what, const Picture& picture) {
+                png::WriteRgb(paths.folder + "\\modwheel_" + what + "_" + names[mode] + ".png", picture.rgb.data(), picture.width, picture.height);
+            };
+            const auto choose = [&]() {
+                RightClickAt(child, bar[mode].x, bar[mode].y);
+                ClickAt(child, bar[mode].x + 40, bar[mode].y + (mode == 0 ? 13 : 15));
+            };
+            const auto wheel_is = [&](bool on) {
+                return CcTableOf(controller, on).Right()
+                    && ViewOf(controller) == (on ? view_on : ViewWithRecords(view_on, false, true));
+            };
+            const auto key = [&](int modifiers) { return view->lpVtbl->onKeyDown(view, u'z', 0, static_cast<Steinberg_int16>(modifiers)) == Steinberg_kResultTrue; };
+            const auto sound = plugin.State();
+            const Picture closed = PictureOf(child, false);
+            RightClickAt(child, bar[mode].x, bar[mode].y);
+            const Picture ticked = PictureOf(child, false);
+            save("on", ticked);
+            view->lpVtbl->onKeyDown(view, 0, 6, 0);     // Escape
+            const double menu_share = ShareApart(closed, ticked);
+            const bool opens = menu_share > 0.002 && menu_share < 0.05 && ShareApart(closed, PictureOf(child, false)) < 0.0005 && wheel_is(true)
+                && handler.midi_changes == 0;
+            const int dirty_before = handler.dirty;
+            choose();
+            const bool off = wheel_is(false) && handler.midi_changes == 1 && handler.dirty > dirty_before && plugin.State() == sound;
+            RightClickAt(child, bar[mode].x, bar[mode].y);
+            const Picture unticked = PictureOf(child, false);
+            save("off", unticked);
+            view->lpVtbl->onKeyDown(view, 0, 6, 0);
+            const double tick_share = ShareApart(ticked, unticked);
+            const bool tick_seen = tick_share > 0.0 && tick_share < 0.002;
+            key(4);
+            const bool undone = wheel_is(true) && handler.midi_changes == 2;
+            key(4);                                     // nothing before it
+            const bool one_step = wheel_is(true) && handler.midi_changes == 2;
+            key(5);
+            const bool redone = wheel_is(false) && handler.midi_changes == 3 && plugin.State() == sound;
+            Report(opens && off && tick_seen && undone && one_step && redone && handler.begun == 0 && FileBytes(paths.bank) == bank_before,
+                   "M14 %s: a right click on Morph's bar opens the menu, ticked, and changes nothing (%d, %.2f %% of the window); the item "
+                   "lets CC1 go on all channels, tells the host and marks the project changed, the sound's state as it was (%d), the tick "
+                   "gone (%d); one step of Undo - back on, told (%d, %d), and Redo off, told (%d); no edit of a parameter, no bank written",
+                   names[mode], opens, 100.0 * menu_share, off, tick_seen, undone, one_step, redone);
+            if (mode == 3) {
+                ClickAt(child, 528, 118);               // Capture A
+                const bool captured = wheel_is(false);
+                ClickAt(child, 830, 118);               // Clear
+                const bool cleared = wheel_is(false);
+                ClickAt(child, 888, 72);                // Demos
+                ClickAt(child, 570, 155);               // 01
+                const bool demoed = plugin.State() != sound && wheel_is(false);
+                key(4);                                 // Undo of the demo
+                const bool demo_undone = wheel_is(false);
+                controller->lpVtbl->setParamNormalized(controller, kPatchParameter, NormalizedOf(PlaceOfName("431")));
+                SendMessageW(child, WM_TIMER, 1, 0);
+                const bool other_preset = wheel_is(false);
+                Report(captured && cleared && demoed && demo_undone && other_preset && handler.midi_changes == 3,
+                       "M14 modern, the item off: Capture A (%d), Clear (%d), a demo (%d), its Undo (%d) and another preset from the host "
+                       "(%d) leave it off, the host told nothing more of CCs (%d)",
+                       captured, cleared, demoed, demo_undone, other_preset, handler.midi_changes);
+            }
+        } else {
+            Report(false, "M14 %s: a window", names[mode]);
+        }
+        if (view != nullptr) {
+            view->lpVtbl->removed(view);
+            view->lpVtbl->setFrame(view, nullptr);
+            view->lpVtbl->release(view);
+        }
+        DestroyWindow(frame.window);
+        plugin.Stop();
+        plugin.Free();
+    }
+}
+#endif
+
+#if defined(_WIN32)
 /// QA pictures (no checks): the Macros page with Expression -> Morph on, and the Morph page with both ends, in each
 /// of the five layouts. `clicks`: where each layout has its Macros button and the panel's Morph tab.
 void SaveMorphViews(Module& module, HostContext& host, const Paths& paths) {
@@ -11814,8 +12110,10 @@ int main(int count, char** arguments) {
         if (count == 4 && std::string(arguments[3]) == "--check-midi") {
             CheckMidi(module, host, paths);
             CheckProgramChange(module, host, paths);
+            CheckModWheel(module, host, paths);
 #if defined(_WIN32)
             CheckMidiWindow(module, host);
+            CheckModWheelMenu(module, host, paths);
 #endif
             return module.Unload() && !checks_failed ? 0 : 1;
         }
@@ -11881,8 +12179,10 @@ int main(int count, char** arguments) {
         CheckMorphWindow(module, host);
         CheckMidi(module, host, paths);
         CheckProgramChange(module, host, paths);
+        CheckModWheel(module, host, paths);
         CheckMidiSteps(module, host);
         CheckMidiWindow(module, host);
+        CheckModWheelMenu(module, host, paths);
         CheckTempoFactor(module, host);
 #else
         // Linux and macOS: everything that does not drive the Win32 window
@@ -11903,6 +12203,7 @@ int main(int count, char** arguments) {
         CheckMorph(module, host);
         CheckMidi(module, host, paths);
         CheckProgramChange(module, host, paths);
+        CheckModWheel(module, host, paths);
         CheckMidiSteps(module, host);
 #if defined(__linux__)
         CheckLinuxWindow(module, host, paths);
