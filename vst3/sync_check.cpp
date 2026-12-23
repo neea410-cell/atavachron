@@ -1141,6 +1141,7 @@ int main(int count, char** arguments) {
             int tap = 0;                            // not 0: line 6 in its group, its TAP this note
             bool sync = false;
             int marks = -1;                         // of 732; -1: its own, Delay Time
+            bool sounds = true;                     // false: no sound runs, the window works out what it shows
         };
         const auto single = [&](const Setup& setup) {
             auto plugin = std::make_unique<Plugin>();
@@ -1176,7 +1177,7 @@ int main(int count, char** arguments) {
             plugin->EndStep();
             plugin->ControlInWindow(1, setup.c2, true, true);
             plugin->EndStep();
-            StartSound(*plugin);
+            if (setup.sounds) StartSound(*plugin);
             return plugin;
         };
         /// Another instance with the slot as the bank has it, Host sync as given.
@@ -1424,6 +1425,40 @@ int main(int count, char** arguments) {
                    still_half, no_room, factory, kFactoryPlaces);
         }
 
+        // R-36: each step begins at its left edge, for C2 and for Expression alike - 20, 40, 60 and 80 % and the numbers next to them
+        // are the step to the right, a tenth of a per cent less is the one to the left.
+        {
+            struct Edge {
+                float at;
+                double left, right;
+            };
+            const Edge kEdges[] = {{0.2f, 0.5, 0.75}, {0.4f, 0.75, 1.0}, {0.6f, 1.0, 1.5}, {0.8f, 1.5, 2.0}};
+            Setup setup;
+            setup.note = eighth;
+            setup.sounds = false;
+            auto plugin = single(setup);
+            int right = 0;
+            std::string wrong;
+            for (const bool pedal : {false, true}) {
+                for (const Edge& edge : kEdges) {
+                    const std::pair<float, double> stops[] = {{edge.at - 0.001f, edge.left}, {std::nextafter(edge.at, 0.0f), edge.right}, {edge.at, edge.right},
+                                                              {std::nextafter(edge.at, 1.0f), edge.right}, {edge.at + 0.001f, edge.right}};
+                    for (const auto& stop : stops) {
+                        plugin->ControlInWindow(1, pedal ? 0.5f : stop.first, true, true);
+                        plugin->EndStep();
+                        plugin->ExpressionInWindow(pedal ? stop.first : 0.5f, true, true);
+                        Seen seen;
+                        plugin->Look(seen);
+                        const bool good = std::fabs(seen.patch.band[4].time_ms - 250.0 * stop.second) < 0.01;
+                        right += good ? 1 : 0;
+                        if (!good) wrong += std::string(pedal ? " Expression " : " C2 ") + std::to_string(stop.first) + ":" + std::to_string(seen.patch.band[4].time_ms).substr(0, 6);
+                    }
+                }
+            }
+            Report(right == 40, "R-36 a step of Delay Time begins at 20, 40, 60 and 80 %%, by C2 and by Expression (%d/40)%s%s", right, wrong.empty() ? "" : " - wrong:",
+                   wrong.c_str());
+        }
+
         // With a TAP on a note in the group: where it sounds in the loop, at another tempo too; a loop in milliseconds likewise.
         {
             struct Group {
@@ -1611,6 +1646,54 @@ int main(int count, char** arguments) {
         Report(untouched && kept && legacy,
                "EP01 a project without marks of the user's has no record (%d); with some, each preset's come back, the same bytes again "
                "(%d); 0.7's one set is every preset's but the 25, written back byte for byte (%d)", untouched, kept, legacy);
+
+        // R-35 (the review of f2fb5b5): a record that is there and makes no sense is not a project without one - EX01's marks, those
+        // of the preset that plays, stay with that preset and go to no other. A record not known, before EP01 or after it, is
+        // no harm to the presets it does not name.
+        Kept two;
+        two.place = chorus;
+        two.expression = 0.75f;
+        two.expression_marks[chorus] = kMarksOwn | kMarkFeedback;
+        two.expression_marks[u3] = kMarksOwn | kMarkSpread;
+        const auto whole = write(two);
+        const std::size_t settings = kSettingsBytes + kMarksHeadBytes + 2 * kMarksEntryBytes + kExpressionBytes;
+        const std::size_t length_at = whole.size() - settings - 4, record_at = whole.size() - kExpressionBytes - kMarksHeadBytes - 2 * kMarksEntryBytes;
+        const auto marked_places = [&](const std::vector<unsigned char>& bytes, bool other_kept) {
+            const Kept got = read(bytes);
+            int elsewhere = 0;
+            for (int place = 0; place < kPlaces; ++place) elsewhere += place != chorus && place != u3 && got.expression_marks[place] != 0 ? 1 : 0;
+            return got.place == chorus && got.expression == 0.75f && elsewhere == 0 && MarksOf(chorus, 0, got.expression_marks[chorus]) == kMarkFeedback
+                && MarksOf(u3, 0, got.expression_marks[u3]) == (other_kept ? static_cast<unsigned>(kMarkSpread) : 0u);
+        };
+        int damaged = 0, unknown = 0;
+        std::string spread;
+        const auto count_other = [&](const std::vector<unsigned char>& bytes) {
+            const Kept got = read(bytes);
+            spread += " " + std::to_string(std::count_if(got.expression_marks, got.expression_marks + kPlaces, [](std::uint16_t marks) { return marks != 0; }));
+        };
+        for (const std::uint32_t count : {999u, 0xffffffffu, 3u, 1u, 0u}) {
+            auto bytes = whole;
+            PutNumber(bytes.data() + record_at + 4, count);
+            damaged += marked_places(bytes, false) ? 1 : 0;
+            count_other(bytes);
+        }
+        const auto with_record = [&](std::size_t before) {
+            auto bytes = whole;
+            const unsigned char record[] = {'Z', 'Z', '0', '1', 7, 0, 0, 0};
+            bytes.insert(bytes.begin() + static_cast<std::ptrdiff_t>(before), record, record + sizeof(record));
+            PutNumber(bytes.data() + length_at, static_cast<std::uint32_t>(settings + sizeof(record)));
+            return bytes;
+        };
+        const bool found_length = TakeNumber(whole.data() + length_at) == settings && std::memcmp(whole.data() + record_at, "EP01", 4) == 0;
+        for (const bool after : {true, false}) {
+            const auto bytes = with_record(after ? whole.size() - kExpressionBytes : record_at);
+            unknown += marked_places(bytes, after) ? 1 : 0;
+            count_other(bytes);
+        }
+        Report(found_length && marked_places(whole, true) && damaged == 5 && unknown == 2,
+               "R-35 a project with two presets marked (%d): EP01's count 999, 4294967295, 3, 1 or 0 (%d/5), a record not known behind it or before it "
+               "(%d/2) - the preset that plays has its marks, no other gets them; presets marked:%s",
+               found_length && marked_places(whole, true), damaged, unknown, spread.c_str());
     }
 
     // ---- M14 (the author's decision 23 of 23.12.2026): the mod wheel let go of Morph - a setting of the instance ----------

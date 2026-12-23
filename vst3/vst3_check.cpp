@@ -851,6 +851,7 @@ struct Frame : Counted {
     HWND window = nullptr;
     int asked = 0, width = 0, height = 0;
     bool refuse = false;
+    int room = 0;                                   // not 0: no higher than this - a size asked for is cut to it, and that is "yes"
 
     Frame() { face = Face{&kTable, this}; }
     Steinberg_IPlugFrame* AsFrame() { return reinterpret_cast<Steinberg_IPlugFrame*>(&face); }
@@ -871,10 +872,17 @@ struct Frame : Counted {
         }
         frame.width = size->right - size->left;
         frame.height = size->bottom - size->top;
+        Steinberg_ViewRect given = *size;
+        if (frame.room != 0 && frame.height > frame.room) {
+            Steinberg_ViewRect now = {};
+            view->lpVtbl->getSize(view, &now);
+            given.bottom = given.top + frame.room;
+            frame.height = frame.room;
+        }
         if (frame.window != nullptr) {
             SetWindowPos(frame.window, nullptr, 0, 0, frame.width, frame.height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
-        return view->lpVtbl->onSize(view, size);
+        return view->lpVtbl->onSize(view, &given);
     }
     static const Steinberg_IPlugFrameVtbl kTable;
 };
@@ -9082,7 +9090,8 @@ void CheckExpressionNotes(Module& module, HostContext& host) {
     struct Stop {
         double expression, factor;
     };
-    constexpr Stop kStops[] = {{0.0, 0.5}, {0.19, 0.5}, {0.21, 0.75}, {0.3, 0.75}, {0.41, 1.0}, {0.5, 1.0}, {0.59, 1.0}, {0.7, 1.5}, {0.79, 1.5}, {0.81, 2.0}, {1.0, 2.0}};
+    constexpr Stop kStops[] = {{0.0, 0.5}, {0.19, 0.5}, {0.2, 0.75}, {0.21, 0.75}, {0.3, 0.75}, {0.4, 1.0}, {0.41, 1.0}, {0.5, 1.0}, {0.59, 1.0}, {0.6, 1.5},
+                                {0.7, 1.5}, {0.79, 1.5}, {0.8, 2.0}, {0.81, 2.0}, {1.0, 2.0}};       // a step begins at its left edge (R-36)
     std::string toe_text, unsynced_text;
     for (const bool sync : {true, false}) {
         int right = 0, stops = 0;
@@ -13422,6 +13431,150 @@ void CheckTabs(Module& module, HostContext& host, const Paths& paths) {
 #endif
 
 #if defined(_WIN32)
+/// R-33 and R-34 (the review of f2fb5b5, 23.12.2026), in the five layouts. R-33: the view's state given to an open window - a host
+/// that keeps the window over a recall - is what it shows, and what it shows is what the project keeps: opened, another tab,
+/// closed and back; with a host that refuses the room; not while the mouse is down, whose gesture ends first. R-34: a host that
+/// says yes and gives less - the window never grows over what it gave: smaller at a zoom of its own, the strip under the layout,
+/// where there is room for some of it, and at its old size again once the strip is closed; over the layout, as when the host
+/// refuses, where it gave no more than before. The grip likewise.
+void CheckStripHost(Module& module, HostContext& host) {
+    const char* names[5] = {"compact", "wide", "matrix", "modern", "vintage"};
+    for (unsigned mode = 0; mode < 5; ++mode) {
+        const StripPlaces at{mode};
+        const auto state = StateBytes(712, false, 0);
+        const auto give = [&](MorphWindow& window, std::uint32_t tab) {
+            Stream view;
+            view.bytes = tab == 0 ? ViewStateBytes(mode) : ViewWithStrip(ViewStateBytes(mode), tab);
+            const bool taken = window.plugin.controller->lpVtbl->setState(window.plugin.controller, view.AsStream()) == Steinberg_kResultOk;
+            Pump(120);
+            return taken;
+        };
+        const auto client_of = [](MorphWindow& window) {
+            RECT client = {};
+            GetClientRect(window.child, &client);
+            Steinberg_ViewRect told = {};
+            window.view->lpVtbl->getSize(window.view, &told);
+            return told.right - told.left == client.right && told.bottom - told.top == client.bottom ? POINT{client.right, client.bottom} : POINT{-1, -1};
+        };
+        const auto kept = [&](MorphWindow& window, std::uint32_t tab) {
+            return ViewOf(window.plugin.controller) == (tab == 0 ? ViewStateBytes(mode) : ViewWithStrip(ViewStateBytes(mode), tab));
+        };
+        {
+            std::string wrong;
+            const auto expect = [&](bool right, const std::string& what) { wrong += right ? "" : " " + what + ";"; };
+            MorphWindow window;
+            if (window.Open(module, host, state, static_cast<int>(mode))) {
+                const auto sound = window.plugin.State();
+                const auto shows = [&](std::uint32_t tab) {
+                    const POINT size = client_of(window);
+                    return size.x == at.width() && size.y == at.top() + (tab == 0 ? 0 : at.height()) && kept(window, tab)
+                        && (tab == 0 || TabShown(window.child, mode) == static_cast<int>(tab) - 1);
+                };
+                window.handler.Forget();
+                const int dirty = window.handler.dirty;
+                int asked = window.frame.asked;
+                for (const std::uint32_t tab : {4u, 6u, 0u, 6u, 1u, 1u, 0u}) {
+                    const bool was_open = StripIsOpen(window.child, mode);
+                    expect(give(window, tab) && shows(tab), "tab " + std::to_string(tab));
+                    asked += was_open != (tab != 0) ? 1 : 0;
+                }
+                expect(window.frame.asked == asked, "the host asked " + std::to_string(window.frame.asked) + " times, not " + std::to_string(asked));
+                expect(window.plugin.State() == sound && window.handler.begun == 0 && window.handler.dirty == dirty && !window.Undo(), "nothing but the view");
+                // The mouse down on Expression's bar: the strip stays until it is let go; one whole gesture.
+                give(window, 1);
+                const Place bar = at.expression(0.5);
+                window.handler.Forget();
+                SendMessageW(window.child, WM_MOUSEMOVE, 0, MAKELPARAM(bar.x, bar.y));
+                SendMessageW(window.child, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(bar.x, bar.y));
+                SendMessageW(window.child, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(bar.x + 20, bar.y));
+                give(window, 0);
+                const bool held = StripIsOpen(window.child, mode);
+                SendMessageW(window.child, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(bar.x + 30, bar.y));
+                SendMessageW(window.child, WM_LBUTTONUP, 0, MAKELPARAM(bar.x + 30, bar.y));
+                Pump(120);
+                expect(held && window.handler.begun == 1 && window.handler.ended == 1 && window.handler.in_order && shows(0),
+                       "with the mouse down (held " + std::to_string(held) + ", begun " + std::to_string(window.handler.begun) + ", ended "
+                           + std::to_string(window.handler.ended) + ", closed after " + std::to_string(shows(0)) + ")");
+                // A host that refuses: open, over the layout; closed again, no question. And one that keeps the room.
+                window.frame.refuse = true;
+                give(window, 5);
+                POINT size = client_of(window);
+                expect(size.y == at.top() && TabShown(window.child, mode, true) == 4 && kept(window, 5), "refused, over the layout");
+                give(window, 0);
+                expect(shows(0), "refused, closed");
+                window.frame.refuse = false;
+                give(window, 2);
+                window.frame.refuse = true;
+                give(window, 0);
+                expect(shows(2), "a host that keeps the room: open, and kept open");
+                window.frame.refuse = false;
+            } else {
+                wrong = " no window;";
+            }
+            window.Close();
+            Report(wrong.empty(), "R-33 %s: the view's state given to the open window - tabs 4, 6, closed, 6, 1, closed, with the mouse down, a host that refuses -: "
+                                  "shown is what was given, kept is what is shown, no gesture, no step of Undo%s",
+                   names[mode], wrong.empty() ? "" : (" - wrong:" + wrong).c_str());
+        }
+        {
+            std::string wrong;
+            const auto expect = [&](bool right, const std::string& what) { wrong += right ? "" : " " + what + ";"; };
+            const auto words = [](POINT size) { return " (" + std::to_string(size.x) + " x " + std::to_string(size.y) + ")"; };
+            MorphWindow window;
+            if (window.Open(module, host, state, static_cast<int>(mode))) {
+                // Room for some of it: 90 %, all of it within the room, the strip under the layout.
+                const int some = at.top() + at.height() - 60, whole = at.top() + at.height();
+                window.frame.room = some;
+                ClickAt(window.child, at.arrow());
+                Pump(60);
+                POINT size = client_of(window);
+                expect(size.y > 0 && size.y <= some && size.x <= at.width() && std::abs(size.y * 10 - whole * 9) <= 10 && std::abs(size.x * 10 - at.width() * 9) <= 10,
+                       "some room: 90 % within " + std::to_string(some) + words(size));
+                expect(TabShown(window.child, mode, false, 0.9) == 0, "some room: Macros under the layout");
+                const Area close = at.close();
+                ClickAt(window.child, close.middle().x * 9 / 10, close.middle().y * 9 / 10);
+                Pump(60);
+                size = client_of(window);
+                expect(size.x == at.width() && size.y == at.top() && kept(window, 0), "closed: the size it had" + words(size));
+                // No more than before: over the layout, as when it refuses.
+                window.frame.room = at.top();
+                ClickAt(window.child, at.arrow());
+                Pump(60);
+                size = client_of(window);
+                expect(size.x == at.width() && size.y == at.top() && TabShown(window.child, mode, true) == 0 && kept(window, 1), "no room: over the layout" + words(size));
+                ClickAt(window.child, StripPlaces{mode, true}.close());
+                Pump(60);
+                size = client_of(window);
+                expect(size.y == at.top() && kept(window, 0), "no room: closed" + words(size));
+                // The grip drawn out by a quarter: the window stays within the room.
+                DragFrom(window.child, at.width() - 5, at.top() - 5, at.width() - 5 + at.width() / 4, at.top() - 5 + at.top() / 4);
+                Pump(60);
+                size = client_of(window);
+                expect(size.x == at.width() && size.y == at.top() && kept(window, 0), "the grip" + words(size));
+                window.frame.room = 0;
+                // The host's own size, without asking what fits: within it. A pixel or two short is not another zoom.
+                Steinberg_ViewRect low = {0, 0, at.width(), at.top() * 9 / 10 - 20}, nearly = {0, 0, at.width() - 2, at.top() - 2};
+                window.view->lpVtbl->onSize(window.view, &nearly);
+                Steinberg_ViewRect told = {};
+                window.view->lpVtbl->getSize(window.view, &told);
+                expect(told.right == at.width() && told.bottom == at.top(), "two pixels short: 100 %");
+                window.view->lpVtbl->onSize(window.view, &low);
+                window.view->lpVtbl->getSize(window.view, &told);
+                expect(told.bottom <= low.bottom && told.bottom > low.bottom * 9 / 10, "a lower size of the host's (" + std::to_string(told.bottom) + " of "
+                       + std::to_string(low.bottom) + ")");
+            } else {
+                wrong = " no window;";
+            }
+            window.Close();
+            Report(wrong.empty(), "R-34 %s: a host that says yes and gives less: the window within what it gave - 90 %% with the strip under the layout, its size back when "
+                                  "closed; no more than before: the strip over the layout; the grip and the host's own size stay within%s",
+                   names[mode], wrong.empty() ? "" : (" - wrong:" + wrong).c_str());
+        }
+    }
+}
+#endif
+
+#if defined(_WIN32)
 /// QA pictures (no checks), in each of the five layouts: the strip closed with its arrow, the six tabs, the table behind
 /// Values..., the menu of Morph's bar as at first and with Expression moving Morph, and Macros then.
 void SaveStripViews(Module& module, HostContext& host, const Paths& paths) {
@@ -13711,6 +13864,7 @@ int main(int count, char** arguments) {
         }
         if (count == 4 && std::string(arguments[3]) == "--check-strip") {
             CheckStrip(module, host, paths);
+            CheckStripHost(module, host);
             return module.Unload() && !checks_failed ? 0 : 1;
         }
         if (count == 4 && std::string(arguments[3]) == "--check-tabs") {
@@ -13787,6 +13941,7 @@ int main(int count, char** arguments) {
         CheckSaveAsHeard(module, host, paths);
         CheckExpressionNotes(module, host);
         CheckStrip(module, host, paths);
+        CheckStripHost(module, host);
         CheckTabs(module, host, paths);
 #else
         // Linux and macOS: everything that does not drive the Win32 window
