@@ -824,56 +824,60 @@ float ZoomWithin(float zoom) {
     const float within = zoom < kZoomLeast ? kZoomLeast : (zoom > kZoomMost ? kZoomMost : zoom);
     return std::floor(within * kZoomSteps + 0.5f) / kZoomSteps;
 }
-// ---- Expression: what the factory sheet's assignable controller did ----------------------------------------------------
-// The original's sheet marks 25 patches "(AC: Tape Speed)" and the like: a controller - a pedal - moved something while
-// playing. The sheet names what, not how far, so the numbers here are this plug-in's own: each recipe moves the window's
-// macros (ShapeVoices' rules) by the share given at the pedal's ends, on the lines given. The host's "Expression" is
-// that pedal; at its middle the patch plays as it is kept.
-struct ExpressionRecipe {
+// ---- Expression: the macros it moves in each preset --------------------------------------------------------------------
+// One model for every preset (the author's decision 24 of 23.12.2026): Expression moves the macros marked EXP, all the way,
+// on every line; every mark can be set and taken back by a click. The original's sheet marks 25 patches "(AC: Tape Speed)"
+// and the like - a controller moved something while playing: these have a mark set from the start, the others none. At its
+// middle Expression changes nothing. (0.3.1 .. 0.7 gave the 25 recipes of their own - other ways, some lines only, a Tempo -
+// that no mark showed and no click took back.)
+enum Mark : unsigned {
+    kMarkSpace = 1u << 0,
+    kMarkDelayTime = 1u << 1,
+    kMarkModulation = 1u << 2,
+    kMarkSpread = 1u << 3,
+    kMarkFeedback = 1u << 4,
+    kMarkRate = 1u << 6,
+};
+struct ExpressionDefault {
     int number;                                     // the factory patch, by the original's number
     const char* patch;                              // its name without the sheet's "(AC: ...)"
-    const wchar_t* name;                            // what the sheet says the controller does
-    float macro[8];                                 // Space, Delay Time, Modulation, Spread, Feedback, Brightness, Rate, Balance
-    float contrast;                                 // the lines' levels drawn apart from the loudest (a tremolo's depth)
-    unsigned bands;                                 // the lines it moves, a bit each
+    unsigned marks;                                 // the macros marked EXP from the start
 };
-constexpr unsigned kEveryBand = 0xFFu;
-constexpr ExpressionRecipe kExpressionRecipes[] = {
-    //                                                             Space Time Mod Spread Fb Bright Rate Bal
-    {321, "8-Band Chorus 1",                       L"Stereo Effect",       {0, 0, 0, 1, 0, 0, 0, 0},    0, kEveryBand},
-    {323, "Rotary Chorus",                         L"Rotary Speed",        {0, 0, 0, 0, 0, 0, 1, 0},    0, kEveryBand},
-    {331, "Flanger Chorus",                        L"Flanger Feedback",    {0, 0, 0, 0, 1, 0, 0, 0},    0, 0xC0u},   // the flangers, 7 and 8
-    {421, "Short + Long Delay for Distortion Solo", L"Long Delay Feedback", {0, 0, 0, 0, 1, 0, 0, 0},    0, 0x0Cu},   // the long delays, 3 and 4
-    {431, "Multi Tap Pan Delay",                   L"Delay Time",          {0, 1, 0, 0, 0, 0, 0, 0},    0, kEveryBand},
-    {433, "Volume Style Delay",                    L"Delay Time",          {0, 1, 0, 0, 0, 0, 0, 0},    0, kEveryBand},
-    {511, "3-Head Monaural Tape Echo",             L"Tape Speed",          {0, -0.75f, 0, 0, 0, 0, 0, 0}, 0, kEveryBand},
-    {512, "4-Head Monaural Tape Echo",             L"Tape Speed",          {0, -0.75f, 0, 0, 0, 0, 0, 0}, 0, kEveryBand},
-    {513, "5-Head Monaural Tape Echo",             L"Tape Speed",          {0, -0.75f, 0, 0, 0, 0, 0, 0}, 0, kEveryBand},
-    {523, "Tremolo Chorus",                        L"Speed",               {0, 0, 0, 0, 0, 0, 1, 0},    0, kEveryBand},
-    {532, "Simple Stereo Chorus 2",                L"Speed + Depth",       {0, 0, 0.6f, 0, 0, 0, 1, 0}, 0, kEveryBand},
-    {611, "Reverb 1",                              L"Reverb Time",         {0, 1, 0, 0, 0, 0, 0, 0},    0, kEveryBand},
-    {621, "Chorus + Delay + Reverb",               L"Chorus Level",        {1, 0, 0, 0, 0, 0, 0, 0},    0, 0x20u},   // the chorus, 6
-    {631, "6-Tap Multi Tap Delay",                 L"Tempo",               {0, -0.75f, 0, 0, 0, 0, 0, 0}, 0, kEveryBand},
-    {633, "Tremolo Delay",                         L"Tremolo Depth",       {0, 0, 0, 0, 0, 0, 0, 0},    1, kEveryBand},
-    {711, "Rhythm Delay 1",                        L"Tempo",               {0, -0.75f, 0, 0, 0, 0, 0, 0}, 0, kEveryBand},
-    {712, "Rhythm Delay 2",                        L"Tempo",               {0, -0.75f, 0, 0, 0, 0, 0, 0}, 0, kEveryBand},
-    {713, "Rhythm Delay 3",                        L"Tempo",               {0, -0.75f, 0, 0, 0, 0, 0, 0}, 0, kEveryBand},
-    {721, "Rhythm Delay 4",                        L"Tempo",               {0, -0.75f, 0, 0, 0, 0, 0, 0}, 0, kEveryBand},
-    {732, "Rhythm Delay 5",                        L"Tempo",               {0, -0.75f, 0, 0, 0, 0, 0, 0}, 0, kEveryBand},
-    {813, "Sound Effect 3",                        L"Alters Sound",        {0, 1, 0, 0, 0, 0, 0, 0},    0, 0x03u},   // the two resonators
-    {821, "Techno Sound",                          L"Alters Sound",        {0, 1, 0, 0, 0, 0, 0, 0},    0, 0x03u},
-    {822, "Steel Drum",                            L"Stereo Effect",       {0, 0, 0, 1, 0, 0, 0, 0},    0, kEveryBand},
-    {823, "Tape Echo w/Abnormal Head",             L"Tape Speed",          {0, -0.75f, 0, 0, 0, 0, 0, 0}, 0, kEveryBand},
-    {832, "Doppler Effect",                        L"Delay Time",          {0, 1, 0, 0, 0, 0, 0, 0},    0, kEveryBand},
+constexpr ExpressionDefault kExpressionDefaults[] = {
+    //                                                                       the sheet's controller
+    {321, "8-Band Chorus 1", kMarkSpread},                                // Stereo Effect
+    {323, "Rotary Chorus", kMarkRate},                                    // Rotary Speed
+    {331, "Flanger Chorus", kMarkFeedback},                               // Flanger Feedback
+    {421, "Short + Long Delay for Distortion Solo", kMarkFeedback},       // Long Delay Feedback
+    {431, "Multi Tap Pan Delay", kMarkDelayTime},                         // Delay Time
+    {433, "Volume Style Delay", kMarkDelayTime},                          // Delay Time
+    {511, "3-Head Monaural Tape Echo", kMarkDelayTime},                   // Tape Speed
+    {512, "4-Head Monaural Tape Echo", kMarkDelayTime},                   // Tape Speed
+    {513, "5-Head Monaural Tape Echo", kMarkDelayTime},                   // Tape Speed
+    {523, "Tremolo Chorus", kMarkRate},                                   // Speed
+    {532, "Simple Stereo Chorus 2", kMarkModulation | kMarkRate},         // Speed + Depth
+    {611, "Reverb 1", kMarkDelayTime},                                    // Reverb Time: C2's name there
+    {621, "Chorus + Delay + Reverb", kMarkSpace},                         // Chorus Level
+    {631, "6-Tap Multi Tap Delay", kMarkDelayTime},                       // Tempo
+    {633, "Tremolo Delay", kMarkDelayTime},                               // Tremolo Depth
+    {711, "Rhythm Delay 1", kMarkDelayTime},                              // Tempo, as the four below
+    {712, "Rhythm Delay 2", kMarkDelayTime},
+    {713, "Rhythm Delay 3", kMarkDelayTime},
+    {721, "Rhythm Delay 4", kMarkDelayTime},
+    {732, "Rhythm Delay 5", kMarkDelayTime},
+    {813, "Sound Effect 3", kMarkDelayTime},                              // Alters Sound
+    {821, "Techno Sound", kMarkDelayTime},                                // Alters Sound
+    {822, "Steel Drum", kMarkSpread},                                     // Stereo Effect
+    {823, "Tape Echo w/Abnormal Head", kMarkDelayTime},                   // Tape Speed
+    {832, "Doppler Effect", kMarkDelayTime},                              // Delay Time
 };
-constexpr int kExpressionRecipeCount = static_cast<int>(sizeof(kExpressionRecipes) / sizeof(kExpressionRecipes[0]));
-static_assert(kExpressionRecipeCount == 25, "the sheet's 25 patches with a controller");
+static_assert(sizeof(kExpressionDefaults) / sizeof(kExpressionDefaults[0]) == 25, "the sheet's 25 patches with a controller");
 
-/// The recipe of a factory patch by the original's number, or none.
-constexpr const ExpressionRecipe* RecipeOfNumber(int number) {
-    for (const auto& recipe : kExpressionRecipes) {
-        if (recipe.number == number) {
-            return &recipe;
+/// What the 25 have from the start, by the original's number; none for any other patch.
+constexpr const ExpressionDefault* ExpressionDefaultOf(int number) {
+    for (const auto& entry : kExpressionDefaults) {
+        if (entry.number == number) {
+            return &entry;
         }
     }
     return nullptr;
@@ -918,8 +922,8 @@ constexpr DisplayNames MakeDisplayNames() {
     for (int i = 0; i < ud::kFactoryPatchCount; ++i) {
         const auto& source = ud::kFactoryPatchNames[i];
         result.names[i] = source.name;
-        if (const ExpressionRecipe* recipe = RecipeOfNumber(source.number)) {
-            result.names[i] = recipe->patch;        // "(AC: ...)" is the Expression now
+        if (const ExpressionDefault* entry = ExpressionDefaultOf(source.number)) {
+            result.names[i] = entry->patch;         // "(AC: ...)" is the Expression now
         }
         for (const auto& entry : legacy) {
             if (entry.number == source.number) {
@@ -1286,8 +1290,8 @@ constexpr Steinberg_Vst_ParamID kFirstControlParameter = 3;     // 3 .. 10
 constexpr bool IsControlParameter(Steinberg_Vst_ParamID id) {
     return id >= kFirstControlParameter && id < kFirstControlParameter + kControls;
 }
-/// The twelfth parameter (0.3.1): Expression, the sheet's assignable controller as a pedal - at its middle the patch plays
-/// as it is kept (kExpressionRecipes).
+/// The twelfth parameter (0.3.1): Expression, a pedal on the macros marked EXP - at its middle the patch plays as it is
+/// kept (kExpressionDefaults).
 constexpr Steinberg_Vst_ParamID kExpressionParameter = kFirstControlParameter + kControls;     // 11
 /// The thirteenth (0.7): Morph, from the sound captured as A (0) to the one captured as B (1). The audio thread blends.
 constexpr Steinberg_Vst_ParamID kMorphParameter = kExpressionParameter + 1;                    // 12
@@ -1329,8 +1333,6 @@ int PlaceOfProgramChange(int bank, int program) {
     }
     return bank == 1 ? kFactoryPlaces + program : -1;
 }
-static_assert(sizeof(ExpressionRecipe::macro) / sizeof(float) == kControls, "a recipe moves each macro");
-
 /// The place a value of CC70's or CC71's parameter chooses; -1: none (90..127).
 int PlaceOfPresetCc(Steinberg_Vst_ParamID id, double normalized) {
     const long n = std::lround((normalized < 0.0 ? 0.0 : (normalized > 1.0 ? 1.0 : normalized)) * 127.0);
@@ -1874,33 +1876,70 @@ bool GroupSounds(const ud::Patch& patch, int head) {
     return false;
 }
 
+/// Delay Time on a loop that is a note moves it from note to note (the author's decision 24 of 23.12.2026): five equal parts
+/// of the way - half as long, dotted of the half, as it is, dotted, twice as long. 1/4 goes 1/8, 1/8 dotted, 1/4, 1/4
+/// dotted, 1/2: the loop and every TAP in it stay on notes. A loop in milliseconds goes smoothly, by up to twice.
+constexpr double kDelaySteps[] = {0.5, 0.75, 1.0, 1.5, 2.0};
+constexpr int kDelayStepAsKept = 2;
+int DelayStepOf(float offset) { return Within(static_cast<int>(std::floor((static_cast<double>(offset) + 1.0) * 2.5)), 0, 4); }
+
+/// The note of the list `wholes` whole notes long; 0: none.
+int NoteOfWholes(double wholes) {
+    for (int note = 1; note <= kNoteCount; ++note) {
+        if (std::fabs(NoteWholes(note) - wholes) < 1e-4 * wholes) {
+            return note;
+        }
+    }
+    return 0;
+}
+
+/// The note a loop on `note` plays where Delay Time - the macro's, Expression's, or both - has moved it from `kept_ms` to
+/// `heard_ms`; 0: a length the list has no note for.
+int HeardNote(int note, float kept_ms, float heard_ms) {
+    if (note == 0 || kept_ms <= 0.0f || heard_ms == kept_ms) {
+        return note;
+    }
+    const double ratio = static_cast<double>(heard_ms) / kept_ms;
+    for (const double by_macro : kDelaySteps) {
+        for (const double by_pedal : kDelaySteps) {
+            if (std::fabs(ratio / (by_macro * by_pedal) - 1.0) < 1e-4) {
+                return NoteOfWholes(NoteWholes(note) * by_macro * by_pedal);
+            }
+        }
+    }
+    return note;                                    // the window and what plays a moment apart
+}
+
 // Apply offsets once to an unmodified sound. Midpoint is an exact bypass. The effect
 // follows the active voices, their group owners, note locks and the preset's tail.
-// The macros' rules, for offsets `d` on the lines of `bands` (a bit each; the head of a group carries its TIME,
-// FEEDBACK and HIGH CUT). `role`: what C2 does - 1 the patch's own, 2 time, 3 decay, 4 offbeats. `contrast` draws the
-// lines' levels apart from the loudest of them (> 0) or together (< 0).
-void ShapeWith(ud::Patch& patch, const Tempo& tempo, int place, const float* d, int role, unsigned bands, float contrast,
-               bool notes_by_tempo = false) {
+// The macros' rules, for offsets `d`. `role`: what C2 does - 1 the patch's own, 2 time, 3 decay, 4 offbeats.
+void ShapeWith(ud::Patch& patch, const Tempo& tempo, int place, const float* d, int role) {
     bool used[ud::kBands] = {};
     float longest = 0.02f;
-    float loudest = 0.f;
     for (int i = 0; i < ud::kBands; ++i) {
         if (!patch.band[i].on) continue;
         const int h = ud::GroupHead(patch, i);
         used[h] = true;
         longest = std::fmax(longest, patch.band[h].time_ms);
-        if (bands >> i & 1u) loudest = std::fmax(loudest, patch.band[i].level);
     }
     const bool tail = role == 3 || (role == 1 && TailProgram(place));
+    const bool timed = role != 4 && !tail && d[1] != 0.f;
+    // Notes step together, so that loops keep their proportions: the longest step every one of them has the memory for.
+    int step = timed ? DelayStepOf(d[1]) : kDelayStepAsKept;
+    for (int i = 0; i < ud::kBands; ++i) {
+        while (step > kDelayStepAsKept && used[i] && tempo.time[i] != 0
+               && patch.band[i].time_ms * kDelaySteps[step] > LongestTimeMs(patch, i)) {
+            --step;
+        }
+    }
     const auto ten = [](float x) { return WithinF(x, 0.f, 10.f); };
     for (int i = 0; i < ud::kBands; ++i) {
         auto& b = patch.band[i];
-        if (!(bands >> i & 1u)) continue;
         if (used[i]) {
             const float late = b.time_ms / longest;
-            // Delay Time moves a loop on a note as one in milliseconds (the author's decision of 22.12.2026; 0.6 and 0.7 left
-            // notes where they were) - except where the tempo moves it: the sheet's Tempo, `notes_by_tempo`.
-            if (role != 4 && !tail && d[1] && !(notes_by_tempo && tempo.time[i])) {
+            if (timed && tempo.time[i] != 0) {
+                b.time_ms = std::fmax(static_cast<float>(b.time_ms * kDelaySteps[step]), ud::scale::kMinTimeMs);
+            } else if (timed) {
                 b.time_ms = WithinF(b.time_ms * std::exp2(d[1]), ud::scale::kMinTimeMs, LongestTimeMs(patch, i));
             }
             // Reverb decay is weighted towards long loops, not a second delay multiplier.
@@ -1911,7 +1950,6 @@ void ShapeWith(ud::Patch& patch, const Tempo& tempo, int place, const float* d, 
         if (!b.on) continue;
         if (d[0]) b.level = ten(b.level * (1.f + 0.65f * d[0]));
         if (role == 4 && d[1]) b.level = ten(b.level + ((i & 1) ? 2.f : -2.f) * d[1]);
-        if (contrast) b.level = ten(loudest - (loudest - b.level) * (1.f + contrast));
         if (d[2]) b.depth = ten(b.depth + 5.f * d[2]);
         if (d[3] || d[7]) {
             const float side = b.pan == 0.f ? ((i & 1) ? 1.f : -1.f) : (b.pan > 0.f ? 1.f : -1.f);
@@ -1931,70 +1969,51 @@ void ShapeVoices(ud::Patch& patch, const Tempo& tempo, int place, const ud::Cont
         changed |= d[i] != 0;
     }
     if (!changed) return;
-    ShapeWith(patch, tempo, place, d, IsMacro(maps[1]) ? maps[1].band : 1, kEveryBand, 0.f);
+    ShapeWith(patch, tempo, place, d, IsMacro(maps[1]) ? maps[1].band : 1);
 }
 
-/// What Expression moves at a place: the factory sheet's recipe - not for a demo loaded there, whose sound is another -,
-/// else the macros the user has tagged for it, all the way on every line.
+/// The marks EXP of a place as the window keeps them: the user's own (kMarksOwn and a bit for each macro), or 0 - then the
+/// preset's from the start; a demo loaded there, whose sound is another, has none of those.
+constexpr std::uint16_t kMarksOwn = 1u << kControls;
+unsigned FirstMarks(int place, int scene) {
+    const ExpressionDefault* entry = IsUser(place) || scene != 0 ? nullptr : ExpressionDefaultOf(NumberOf(place));
+    return entry != nullptr ? entry->marks : 0u;
+}
+unsigned MarksOf(int place, int scene, std::uint16_t own) {
+    return (own & kMarksOwn) != 0 ? own & (kMarksOwn - 1u) : FirstMarks(place, scene);
+}
+
+/// What Expression moves at a place: the macros marked EXP, all the way on every line.
 struct ExpressionPlan {
-    const ExpressionRecipe* recipe = nullptr;
-    float macro[kControls] = {};
-    float contrast = 0.f;
-    unsigned bands = kEveryBand;
+    unsigned marks = 0;
     int role = 1;
-    bool any = false;
+    bool Moves(int macro) const { return (marks >> macro & 1u) != 0; }
 };
-ExpressionPlan PlanOf(int place, int scene, unsigned tagged) {
-    ExpressionPlan plan;
-    plan.recipe = !IsUser(place) && scene == 0 ? RecipeOfNumber(NumberOf(place)) : nullptr;
-    if (plan.recipe != nullptr) {
-        for (int i = 0; i < kControls; ++i) plan.macro[i] = plan.recipe->macro[i];
-        plan.contrast = plan.recipe->contrast;
-        plan.bands = plan.recipe->bands;
-        plan.any = true;
-        return plan;
-    }
-    plan.role = scene ? SceneRole(scene) : 1;
-    for (int i = 0; i < kControls; ++i) {
-        plan.macro[i] = (tagged >> i & 1u) ? 1.f : 0.f;
-        plan.any = plan.any || plan.macro[i] != 0.f;
-    }
-    return plan;
+ExpressionPlan PlanOf(int place, int scene, std::uint16_t own) {
+    return {MarksOf(place, scene, own), scene != 0 ? SceneRole(scene) : 1};
 }
 
-/// Expression as the sheet's "Tempo" (631, 711 .. 732; 3.6 - the author's decisions of 22.12.2026 after G16, TP-01): it moves
-/// the tempo, by 2^(0.75 e), e = 2 x Expression - 1 - the pace 0.7 moved these loops at: x0.59 at the heel, x1.68 at the
-/// toe, none at the middle. The loops on notes follow the tempo - the host's with Host sync, else the preset's own - and are
-/// not moved on top; a loop in milliseconds is moved by Delay Time, by the same factor, as in 0.7.
-bool IsTempoRecipe(const ExpressionPlan& plan) { return plan.recipe != nullptr && std::wcscmp(plan.recipe->name, L"Tempo") == 0; }
-float TempoFactorOf(float position) { return std::exp2(0.75f * (2.0f * WithinF(position, 0.0f, 1.0f) - 1.0f)); }
-
-/// Expression on top of whatever else has shaped the sound; at 0.5 nothing changes. `notes_by_tempo`: the sheet's Tempo moves
-/// the tempo the loops on notes follow - Delay Time leaves them to it.
-void ShapeExpression(ud::Patch& patch, const Tempo& tempo, int place, const ExpressionPlan& plan, float position,
-                     bool notes_by_tempo = false) {
+/// Expression on top of whatever else has shaped the sound; at 0.5 nothing changes.
+void ShapeExpression(ud::Patch& patch, const Tempo& tempo, int place, const ExpressionPlan& plan, float position) {
     const float e = 2.f * position - 1.f;
-    if (!plan.any || e == 0.f) return;
+    if (plan.marks == 0 || e == 0.f) return;
     float d[kControls] = {};
-    for (int i = 0; i < kControls; ++i) d[i] = WithinF(plan.macro[i] * e, -1.f, 1.f);
-    ShapeWith(patch, tempo, place, d, plan.role, plan.bands, plan.contrast * e, notes_by_tempo);
+    for (int i = 0; i < kControls; ++i) d[i] = plan.Moves(i) ? WithinF(e, -1.f, 1.f) : 0.f;
+    ShapeWith(patch, tempo, place, d, plan.role);
 }
 
-/// What Expression does at a place, as the window and the host write it: "Tape Speed", "Feedback + Rate", or nothing.
+/// What Expression does at a place, as the window and the host write it: "Delay Time", "Feedback + Rate", or nothing.
 std::wstring ExpressionNameOf(const ExpressionPlan& plan, int place) {
-    if (plan.recipe != nullptr) {
-        return plan.recipe->name;
-    }
     std::wstring name;
     for (int i = 0; i < kControls; ++i) {
-        if (plan.macro[i] == 0.f) continue;
+        if (!plan.Moves(i)) continue;
         if (!name.empty()) name += L" + ";
         name += MacroName(i, place, plan.role);
     }
     return name;
 }
 
-/// The host's text of Expression: "Tape Speed 63%", or "63%" where it moves nothing.
+/// The host's text of Expression: "Delay Time 63%", or "63%" where it moves nothing.
 void ExpressionText(const ExpressionPlan& plan, int place, double position, wchar_t* text, std::size_t room) {
     const std::wstring name = ExpressionNameOf(plan, place);
     const int percent = static_cast<int>(std::floor(100.0 * position + 0.5));
@@ -2138,8 +2157,13 @@ constexpr int kNameBytes = 4 + 2 * kNameRoom;                       // a name
 constexpr int kSettingsBytes = 4;
 // From 0.3.1 the settings may end in "EX01", where Expression stands (a float) and the macros the user has given it (a
 // bit each) - only when it is off its middle or has macros: a project without it is byte for byte what 0.3.0 wrote, and
-// 0.3.0 steps over the record as over any it does not know.
+// 0.3.0 steps over the record as over any it does not know. Until 0.8 the marks were the instance's, one set for every
+// preset without a recipe of its own; from 0.8 each preset has its own (decision 24): "EP01" before EX01, how many presets
+// follow and for each its number and marks (bits 16 up) - only those whose marks the user has set. EX01 has the marks of
+// the preset that plays, for 0.7 and before. A project of theirs - EX01's marks, no EP01 - has them on every preset but
+// the 25 that have some from the start, and is written back byte for byte while nothing else is marked.
 constexpr int kExpressionBytes = 12;
+constexpr int kMarksHeadBytes = 8, kMarksEntryBytes = 4;
 
 // The active sound stays in the normal edit buffer. Only the opposite side is parked.
 // Mix overrides never mutate a bank slot. Global gain and bypass are not part of A/B.
@@ -2409,6 +2433,7 @@ struct EditPoint {
     bool expression_morph = false;                  // Expression moves Morph (0.7)
     bool mod_wheel = true;                          // CC1 moves Morph (0.8, decision 23)
     float expression = 0.5f;                        // where Expression stood: for the switch's own step (EX-01)
+    std::uint16_t marks = 0;                        // the marks EXP the user has set in the current preset (0.8, decision 24)
     std::wstring name;                              // the current user patch's name when not the bank's (3.10)
 };
 struct EditStep {
@@ -2501,10 +2526,29 @@ struct Kept {
     std::vector<std::wstring> names;                // ... and their names
     bool sync = false;                              // Sync to host
     float expression = 0.5f;                        // where Expression stands (0.3.1) ...
-    unsigned expression_macros = 0;                 // ... and the macros the user has given it
+    std::uint16_t expression_marks[kPlaces] = {};   // ... and the marks EXP the user has set, by preset (MarksOf)
     bool expression_morph = false;                  // 0.7: Expression moves Morph instead (bit 8 of EX01's macros)
 };
-constexpr unsigned kExpressionMorphBit = 1u << 8;   // 0.6 reads bits 0..7 only: it opens the project with the recipe
+constexpr unsigned kExpressionMorphBit = 1u << 8;   // 0.6 reads bits 0..7 only: Expression has its macros back there
+
+/// 0.7's and before one set of marks for every preset but the 25: whether `marks` are such a set, and which.
+bool OneSetOfMarks(const std::uint16_t* marks, unsigned& set) {
+    set = 0;
+    for (int place = 0; place < kPlaces; ++place) {
+        if (IsUser(place) || ExpressionDefaultOf(NumberOf(place)) == nullptr) {
+            set = marks[place];
+            break;
+        }
+    }
+    for (int place = 0; place < kPlaces; ++place) {
+        const bool from_the_start = !IsUser(place) && ExpressionDefaultOf(NumberOf(place)) != nullptr;
+        if (marks[place] != (from_the_start ? 0u : set)) {
+            return false;
+        }
+    }
+    set &= kMarksOwn - 1u;
+    return true;
+}
 
 void PutNumber(unsigned char* to, std::uint32_t value) {
     for (int byte = 0; byte < 4; ++byte) {
@@ -2698,7 +2742,8 @@ bool TakeCompare(const unsigned char* bytes, CompareState& compare) {
 // The first record is always AB01. Older v6 readers already skip unknown trailing bytes.
 constexpr int kMorphBytes = 16 + 2 * kCompareBytes;
 constexpr int kBarsBytes = 8;                       // MS01: the sweep's length when it is in bars (0.7)
-static_assert(kSettingsBytes + kCompareBytes + kMorphBytes + 8 + kBarsBytes + 12 <= 4096, "settings bound");
+static_assert(kSettingsBytes + kCompareBytes + kMorphBytes + 8 + kBarsBytes + kMarksHeadBytes + kPlaces * kMarksEntryBytes + 12 <= 4096,
+              "settings bound");
 void PutMorph(unsigned char* at, const MorphMemory& m) {
     std::memcpy(at, "MR01", 4);
     PutFloat(at + 4, m.position);
@@ -2730,9 +2775,17 @@ bool WriteState(Steinberg_IBStream* stream, const Kept& kept) {
     const bool scenes = kept.scene || kept.compare.other.scene || m.pin[0].scene || m.pin[1].scene || bars;
     const bool morph = m.Used() || scenes;
     const bool extended = morph || kept.compare.other.place >= 0 || kept.compare.hold.mask;
-    const bool expression = kept.expression != 0.5f || kept.expression_macros != 0 || kept.expression_morph;
+    unsigned old_marks = 0;                         // EX01's: what 0.7 and before know of the marks
+    const bool one_set = OneSetOfMarks(kept.expression_marks, old_marks);
+    int marked = 0;
+    if (!one_set) {
+        for (const std::uint16_t marks : kept.expression_marks) marked += marks != 0 ? 1 : 0;
+        old_marks = MarksOf(kept.place, kept.scene, kept.expression_marks[kept.place]);
+    }
+    const bool expression = kept.expression != 0.5f || old_marks != 0 || marked > 0 || kept.expression_morph;
+    const int marks_bytes = marked > 0 ? kMarksHeadBytes + marked * kMarksEntryBytes : 0;
     const int settings = kSettingsBytes + (extended ? kCompareBytes : 0) + (morph ? kMorphBytes : 0) + (scenes ? 8 : 0)
-        + (bars ? kBarsBytes : 0) + (expression ? kExpressionBytes : 0);
+        + (bars ? kBarsBytes : 0) + marks_bytes + (expression ? kExpressionBytes : 0);
     const std::size_t edited = kept.edited_places.size(), named = kept.named_places.size();
     std::vector<unsigned char> bytes(kHeadBytes + 4 + kControls * kControlBytes + 8 + edited * kTempoEditedBytes + 8 + named * kNameBytes
                                          + 4 + settings, 0);
@@ -2788,11 +2841,22 @@ bool WriteState(Steinberg_IBStream* stream, const Kept& kept) {
         std::memcpy(record, "MS01", 4);
         PutNumber(record + 4, m.duration);
     }
+    if (marked > 0) {                               // right before EX01, which is then always there
+        unsigned char* record = at + 4 + settings - kExpressionBytes - marks_bytes;
+        std::memcpy(record, "EP01", 4);
+        PutNumber(record + 4, static_cast<std::uint32_t>(marked));
+        record += kMarksHeadBytes;
+        for (int place = 0; place < kPlaces; ++place) {
+            if (kept.expression_marks[place] == 0) continue;
+            PutNumber(record, static_cast<std::uint32_t>(NumberOf(place)) | (kept.expression_marks[place] & (kMarksOwn - 1u)) << 16);
+            record += kMarksEntryBytes;
+        }
+    }
     if (expression) {                               // always the last record of the settings
         unsigned char* record = at + 4 + settings - kExpressionBytes;
         std::memcpy(record, "EX01", 4);
         PutFloat(record + 4, kept.expression);
-        PutNumber(record + 8, kept.expression_macros | (kept.expression_morph ? kExpressionMorphBit : 0u));
+        PutNumber(record + 8, old_marks | (kept.expression_morph ? kExpressionMorphBit : 0u));
     }
     const Steinberg_int32 size = static_cast<Steinberg_int32>(bytes.size());
     Steinberg_int32 written = 0;
@@ -2905,6 +2969,29 @@ bool ReadNames(Steinberg_IBStream* stream, Kept& kept) {
     return true;
 }
 
+/// The marks EXP by preset (EP01, 0.8) from the settings `rest`: the record behind those this version writes before it.
+/// False: none, `marks` untouched.
+bool TakeMarks(const std::vector<unsigned char>& rest, std::uint16_t* marks) {
+    const auto is = [&](std::size_t at, const char* name) { return rest.size() >= at + 4 && std::memcmp(rest.data() + at, name, 4) == 0; };
+    std::size_t at = is(0, "AB01") ? kCompareBytes : 0;
+    if (at != 0 && is(at, "MR01")) at += kMorphBytes;
+    if (is(at, "SC01")) at += 8;
+    if (is(at, "MS01")) at += kBarsBytes;
+    if (!is(at, "EP01") || rest.size() < at + kMarksHeadBytes) {
+        return false;
+    }
+    const std::uint32_t count = TakeNumber(rest.data() + at + 4);
+    if (count > static_cast<std::uint32_t>(kPlaces) || rest.size() < at + kMarksHeadBytes + count * kMarksEntryBytes) {
+        return false;
+    }
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const std::uint32_t entry = TakeNumber(rest.data() + at + kMarksHeadBytes + index * kMarksEntryBytes);
+        const int place = PlaceOfNumber(static_cast<int>(entry & 0xFFFFu));
+        if (place >= 0) marks[place] = static_cast<std::uint16_t>(kMarksOwn | (entry >> 16 & (kMarksOwn - 1u)));
+    }
+    return true;
+}
+
 /// False, and `kept` untouched, when the stream holds something else or a patch the list does not have. Of a version 4
 /// state that is cut short after its first twenty-four bytes, those are taken.
 bool ReadState(Steinberg_IBStream* stream, Kept& kept) {
@@ -2962,8 +3049,14 @@ bool ReadState(Steinberg_IBStream* stream, Kept& kept) {
                     const unsigned char* record = rest.data() + rest.size() - kExpressionBytes;
                     const float position = TakeFloat(record + 4);
                     read.expression = position >= 0.0f && position <= 1.0f ? position : 0.5f;
-                    read.expression_macros = TakeNumber(record + 8) & ((1u << kControls) - 1u);
                     read.expression_morph = (TakeNumber(record + 8) & kExpressionMorphBit) != 0;
+                    if (!TakeMarks(rest, read.expression_marks)) {
+                        const unsigned marks = TakeNumber(record + 8) & (kMarksOwn - 1u);
+                        for (int place = 0; place < kPlaces; ++place) {
+                            const bool from_the_start = !IsUser(place) && ExpressionDefaultOf(NumberOf(place)) != nullptr;
+                            read.expression_marks[place] = static_cast<std::uint16_t>(marks != 0 && !from_the_start ? kMarksOwn | marks : 0u);
+                        }
+                    }
                 }
             }
         }
@@ -3292,8 +3385,8 @@ struct Mailbox {
     ud::ControlSetting control[kControls];
     bool controls_changed = false;
     bool reload = false;
-    std::uint8_t scene[kPlaces] = {};               // the demo loaded at each place, 0: none (Expression's recipe)
-    unsigned expression_macros = 0;                 // the macros the user has given Expression, a bit each
+    std::uint8_t scene[kPlaces] = {};               // the demo loaded at each place, 0: none (Expression's marks)
+    std::uint16_t expression_marks[kPlaces] = {};   // the marks EXP the user has set at each place (MarksOf)
     bool expression_morph = false;                  // ... or Expression moves Morph (0.7)
     // Morph (0.7): both ends and where the window put it, counted when they change; and the places the user edited
     // (not only a mirror of where Morph stands): an edit ends Morph's hold on the sound.
@@ -3321,8 +3414,8 @@ struct Seen {
     int place = -1;
     ud::Patch patch = ud::BlankPatch();
     Tempo tempo;                                    // which values are notes, and the patch's own tempo ...
-    float bpm = kTempoAtFirst;                      // ... and the tempo they are worked out at now
-    float base_bpm = kTempoAtFirst;                 // ... the tempo followed, as TEMPO shows it: Expression's factor aside
+    float bpm = kTempoAtFirst;                      // ... and the tempo they are worked out at now, as TEMPO shows it
+    std::uint8_t heard_note[ud::kBands] = {};       // ... the note each loop on a note plays: Delay Time steps it (HeardNote)
     bool host_tempo = false;                        // ... the host's
     float time_scale[ud::kBands] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
     bool edited = false;
@@ -3660,24 +3753,14 @@ class Plugin {
         const float host = host_bar_quarters_.load(std::memory_order_relaxed);
         return sync_host() && host_bpm() > 0.0f && host > 0.0f ? host : 4.0f;
     }
-    /// The tempo a place follows, as TEMPO shows it: the host's, when synced and it gives one, else the patch's own (or
-    /// Mix Lock's).
-    float BaseBpm(int place) const {
+    /// The tempo a place's notes are worked out at, as TEMPO shows it: the host's, when synced and it gives one, else the
+    /// patch's own (or Mix Lock's). Nothing else moves it - no pedal (the author's decision 24).
+    float ShownBpm(int place) const {
         const float host = host_bpm();
         if (sync_host() && host > 0.0f) {
             return host;
         }
         return (Locks() & MixHold::Bpm) ? compare_.hold.bpm : tempo_view_[place].bpm;
-    }
-    /// The tempo a place's notes are worked out at in the window: the tempo it follows, times Expression's factor where
-    /// Expression is the preset's Tempo (3.6).
-    float ShownBpm(int place) const {
-        const float base = BaseBpm(place);
-        return TempoByExpressionShown(place) ? base * TempoFactorOf(shown_expression()) : base;
-    }
-    /// The window's TempoByExpression (3.6): Expression the shown preset's tempo - with Host sync or without.
-    bool TempoByExpressionShown(int place) const {
-        return !ExpressionMorphShown() && IsTempoRecipe(expression_plan(place));
     }
 
     /// A band's TIME, TAP or SPEED becomes a note - or a number again (`note` 0). TIME and TAP keep, as numbers, what the
@@ -4016,19 +4099,22 @@ class Plugin {
     UserSlot CaptureForSave(int from) const {
         UserSlot captured{true, DraftName(from), bank_view_[from], tempo_view_[from]};
         if (from == shown_place()) {
-            // A loop on a note that Delay Time has moved (0.8) is kept as it sounds: in milliseconds, the TAPs of its group
-            // in per cent of it - as 0.7 kept a moved loop in milliseconds.
-            ud::Patch heard = Resolve(captured.patch, captured.tempo, BaseBpm(from), from);
+            // A loop on a note that Delay Time has moved (0.8) is kept as it sounds: on the note it plays, or in
+            // milliseconds where the list has none; the TAPs of its group in per cent of it.
+            const double bpm = ShownBpm(from);
+            ud::Patch heard = Resolve(captured.patch, captured.tempo, bpm, from);
             const ud::Patch resolved = heard;
             PreviewMacros(heard, captured.tempo, from);
             PreviewMacros(captured.patch, captured.tempo, from);
             for (int band = 0; band < ud::kBands; ++band) {
-                if (captured.tempo.time[band] == 0 || ud::GroupHead(captured.patch, band) != band
-                    || heard.band[band].time_ms == resolved.band[band].time_ms) {
+                const float kept_ms = resolved.band[band].time_ms, heard_ms = heard.band[band].time_ms;
+                if (captured.tempo.time[band] == 0 || ud::GroupHead(captured.patch, band) != band || heard_ms == kept_ms) {
                     continue;
                 }
-                captured.tempo.time[band] = 0;
-                captured.patch.band[band].time_ms = heard.band[band].time_ms;
+                const int note = HeardNote(captured.tempo.time[band], kept_ms, heard_ms);
+                const double note_ms = std::ldexp(NoteMs(note, bpm), -HalvingsToFit(NoteMs(note, bpm), LongestTimeMs(captured.patch, band)));
+                captured.tempo.time[band] = static_cast<std::uint8_t>(note != 0 && std::fabs(note_ms - heard_ms) < 0.01 ? note : 0);
+                captured.patch.band[band].time_ms = heard_ms;
                 for (int member = band; member <= ud::GroupEnd(captured.patch, band); ++member) {
                     if (captured.tempo.tap[member] != 0) {
                         captured.tempo.tap[member] = 0;
@@ -4050,7 +4136,9 @@ class Plugin {
                                   BankAction::Save, request, bank, bank_stamp_);
         if (bank_result_ != BankResult::Ok) return false;
         if (from == shown_place()) SetupMacros(false);
+        const unsigned marks = MarksOf(from, scene_[from], expression_marks_[from]);
         LeaveShow(from);
+        SetMarks(to, marks);                        // the preset's pedal goes with it - in this project: the bank keeps none
         bank_view_[to] = request.patch;
         tempo_view_[to] = request.tempo;
         kept_name_[UserIndex(to)].clear();          // the bank holds its name now
@@ -4095,6 +4183,7 @@ class Plugin {
                                   BankAction::Empty, UserSlot{}, bank, bank_stamp_);
         if (bank_result_ != BankResult::Ok) return false;
         LeaveShow(place);
+        expression_marks_[place] = 0;
         kept_name_[UserIndex(place)].clear();
         TakeBank(bank);
         bank_view_[place] = Stored(place);
@@ -4210,9 +4299,8 @@ class Plugin {
     }
 
     float shown_expression() const { return shown_expression_.load(std::memory_order_relaxed); }
-    unsigned expression_macros() const { return expression_macros_; }
-    /// What Expression moves at a place, and its name there ("Tape Speed"; empty: nothing).
-    ExpressionPlan expression_plan(int place) const { return PlanOf(place, scene_[place], expression_macros_); }
+    /// What Expression moves at a place - the macros marked EXP -, and its name there ("Delay Time"; empty: nothing).
+    ExpressionPlan expression_plan(int place) const { return PlanOf(place, scene_[place], expression_marks_[place]); }
     std::wstring ExpressionName(int place) const { return ExpressionNameOf(expression_plan(place), place); }
     /// Expression -> Morph (0.7), as the window has it: the switch, and whether it moves Morph now (both ends).
     bool expression_morph() const { return expression_morph_; }
@@ -4263,15 +4351,20 @@ class Plugin {
         }
         Gesture(kExpressionParameter, position, begin, end);
     }
-    /// The user gives Expression a macro or takes it back - where the patch has no recipe of the sheet's. The project
-    /// keeps it. False: the patch has its own.
-    bool ToggleExpressionMacro(int macro) {
-        if (expression_plan(shown_place()).recipe != nullptr || macro < 0 || macro >= kControls) {
-            return false;
+    /// The mark EXP of a macro in the shown preset, set or taken back - in every preset alike (decision 24): a step of Undo,
+    /// kept with the project.
+    void ToggleExpressionMark(int macro) {
+        if (macro < 0 || macro >= kControls) {
+            return;
         }
-        expression_macros_ ^= 1u << macro;
+        BeginStep(L"EXP mark");
+        const int place = shown_place();
+        SetMarks(place, expression_plan(place).marks ^ 1u << macro);
         PostControls();
-        return true;
+    }
+    /// The marks of a place, as the preset's from the start where they are the same.
+    void SetMarks(int place, unsigned marks) {
+        expression_marks_[place] = static_cast<std::uint16_t>(marks == FirstMarks(place, scene_[place]) ? 0u : kMarksOwn | marks);
     }
 
     // Eight independent paths from IN: no chain of feedback loops. The rhythms
@@ -4446,7 +4539,6 @@ class Plugin {
         now.tempo = tempo_view_[now.place];
         if (Locks() & MixHold::Bpm) now.tempo.bpm = compare_.hold.bpm;
         now.bpm = ShownBpm(now.place);
-        now.base_bpm = BaseBpm(now.place);
         now.host_tempo = sync_host() && host_bpm() > 0.0f;
         latch_.Take();
         now.timing = mail_.timing;
@@ -4459,15 +4551,21 @@ class Plugin {
         compare_.hold.Apply(now.patch);
         if (!now.playing) {
             PreviewMacros(now.patch, now.tempo, now.place);
-            ShapeExpression(now.patch, now.tempo, now.place, expression_plan(now.place), shown_expression(),
-                            TempoByExpressionShown(now.place));
+            if (!ExpressionMorphShown()) {
+                ShapeExpression(now.patch, now.tempo, now.place, expression_plan(now.place), shown_expression());
+            }
+        }
+        if (AnyNote(now.tempo)) {
+            const ud::Patch kept = Resolve(bank_view_[now.place], now.tempo, now.bpm, now.place);
+            for (int band = 0; band < ud::kBands; ++band) {
+                now.heard_note[band] = static_cast<std::uint8_t>(HeardNote(now.tempo.time[band], kept.band[band].time_ms, now.patch.band[band].time_ms));
+            }
         }
         now.edited |= OffsetActive();
         bool same = now.place == seen.place && now.edited == seen.edited && now.playing == seen.playing && SamePatch(now.patch, seen.patch)
-            && SameTempo(now.tempo, seen.tempo) && now.bpm == seen.bpm && now.base_bpm == seen.base_bpm
-            && now.host_tempo == seen.host_tempo;
+            && SameTempo(now.tempo, seen.tempo) && now.bpm == seen.bpm && now.host_tempo == seen.host_tempo;
         for (int band = 0; band < ud::kBands; ++band) {
-            same = same && now.time_scale[band] == seen.time_scale[band];
+            same = same && now.time_scale[band] == seen.time_scale[band] && now.heard_note[band] == seen.heard_note[band];
         }
         seen = now;
         return !same;
@@ -4519,6 +4617,7 @@ class Plugin {
         bank_view_[place] = Stored(place);
         tempo_view_[place] = StoredTempo(place);
         if (IsUser(place) && user_used(place)) kept_name_[UserIndex(place)].clear();     // the bank's name too (3.10)
+        if (!IsUser(place)) expression_marks_[place] = 0;                                // the factory's EXP too
         if (place == shown_place()) SetupMacros(false);
         LeaveShow(place);
         Post(place, false);
@@ -4752,7 +4851,7 @@ class Plugin {
     }
     EditPoint CapturePoint() const {
         return {CaptureSound(shown_place()), compare_, shown_level(), shown_bypass(), expression_morph_, mod_wheel(), shown_expression(),
-                NameDraft(shown_place())};
+                expression_marks_[shown_place()], NameDraft(shown_place())};
     }
     // History lives on the UI thread only. Start at the first actual write, not the mouse down:
     // selecting a tap, moving over the editor and incoming DAW automation are not edits.
@@ -4763,6 +4862,7 @@ class Plugin {
         if (place >= 0 && place != shown_place()) {
             step_.before.current = CaptureSound(place);
             step_.before.name = NameDraft(place);
+            step_.before.marks = expression_marks_[place];
             step_.background = true;
         }
         step_.title = title;
@@ -4777,10 +4877,12 @@ class Plugin {
         if (step_.background) {
             b.current = CaptureSound(a.current.place);
             b.name = NameDraft(a.current.place);
+            b.marks = expression_marks_[a.current.place];
         }
         // A host program change in the middle of a drag is not an editor preset selection.
         if (a.current.place != b.current.place && !step_.navigation) return;
         if (a.output == b.output && a.bypass == b.bypass && a.expression_morph == b.expression_morph && a.mod_wheel == b.mod_wheel
+            && a.marks == b.marks
             && a.compare.side_b == b.compare.side_b
             && a.compare.hold.Same(b.compare.hold) && SameSound(a.compare.other, b.compare.other)
             && SameMorph(a.compare.morph, b.compare.morph)
@@ -4842,6 +4944,7 @@ class Plugin {
         if (write_name) kept_name_[UserIndex(target.place)] = to.name;
         morph_jump_ = morph_jump_ || (!history && compare_.morph.position != morph_kept);   // a command's place: to the processor
         expression_morph_ = to.expression_morph;
+        if (!program && to.marks != from.marks) expression_marks_[target.place] = to.marks;
         // Only by its own step - a project's view may have changed it since - and the host told only of a change.
         if (to.mod_wheel != from.mod_wheel && to.mod_wheel != mod_wheel()) SetModWheel(to.mod_wheel);
         if (target.sync != prior.sync || comparing) sync_base_ = target.sync;
@@ -5136,7 +5239,7 @@ class Plugin {
         kept.sync = plugin.sync_base_;
         kept.compare = plugin.compare_;
         kept.expression = plugin.wanted_expression_.load(std::memory_order_relaxed);
-        kept.expression_macros = plugin.expression_macros_;
+        std::memcpy(kept.expression_marks, plugin.expression_marks_, sizeof(kept.expression_marks));
         kept.expression_morph = plugin.expression_morph_;
         return WriteState(state, kept) ? Steinberg_kResultOk : Steinberg_kResultFalse;
     }
@@ -5439,11 +5542,6 @@ class Plugin {
             wchar_t wide[96];
             if (plugin.ExpressionMorphShown()) {
                 WideFormat(wide, 96, L"Morph %d%%", static_cast<int>(std::floor(100.0 * PositionOfNormalized(normalized) + 0.5)));
-                PutWide(text, 128, wide);
-                return Steinberg_kResultOk;
-            }
-            if (plugin.TempoByExpressionShown(plugin.shown_place())) {      // 3.6: the factor on the host's tempo
-                WideFormat(wide, 96, L"Tempo \u00d7%.2f", static_cast<double>(TempoFactorOf(PositionOfNormalized(normalized))));
                 PutWide(text, 128, wide);
                 return Steinberg_kResultOk;
             }
@@ -6020,7 +6118,7 @@ class Plugin {
         scene_[kept.place] = kept.scene;
         sync_base_ = kept.sync;
         shown_expression_.store(kept.expression, std::memory_order_relaxed);
-        expression_macros_ = kept.expression_macros;
+        std::memcpy(expression_marks_, kept.expression_marks, sizeof(expression_marks_));
         expression_morph_ = kept.expression_morph;
         RefreshSync();
         ClearHistory();
@@ -6067,12 +6165,12 @@ class Plugin {
         latch_.Give();
     }
 
-    /// What decides Expression's doing, into the mail (under the latch): the demos loaded and the user's macros.
+    /// What decides Expression's doing, into the mail (under the latch): the demos loaded and the marks EXP.
     void PostExpressionPlan() {
         for (int place = 0; place < kPlaces; ++place) {
             mail_.scene[place] = static_cast<std::uint8_t>(scene_[place]);
+            mail_.expression_marks[place] = expression_marks_[place];
         }
-        mail_.expression_macros = expression_macros_;
         mail_.expression_morph = expression_morph_;
     }
 
@@ -6302,12 +6400,12 @@ class Plugin {
     /// Expression moves Morph (0.7): the switch is on and Morph has both ends - else Expression does what it always did.
     bool ExpressionMorphNow() const { return expression_morph_now_ && morph_audio_.Ready(); }
     /// What Expression shapes in what plays: nothing while it moves Morph; while Morph's blend holds the sound, the
-    /// recipe of the demo the blend belongs to, on Morph's grid (not the window's).
+    /// marks as the demo the blend belongs to has them, on Morph's grid (not the window's).
     ExpressionPlan PlayingPlan() const {
         if (ExpressionMorphNow()) {
             return ExpressionPlan{};
         }
-        return PlanOf(asked_place_, morph_engaged_ ? morph_scene_ : scene_now_[asked_place_], expression_macros_now_);
+        return PlanOf(asked_place_, morph_engaged_ ? morph_scene_ : scene_now_[asked_place_], marks_now_[asked_place_]);
     }
 
     // ---- Morph on the audio thread (0.7) ----------------------------------------------------------------------------
@@ -6490,7 +6588,7 @@ class Plugin {
         }
         reload_ = reload_ || mail_.reload;
         mail_.reload = false;
-        if (mail_.expression_macros != expression_macros_now_ || mail_.scene[asked_place_] != scene_now_[asked_place_]) {
+        if (mail_.expression_marks[asked_place_] != marks_now_[asked_place_] || mail_.scene[asked_place_] != scene_now_[asked_place_]) {
             reload_playing = true;
         }
         if (mail_.expression_morph != expression_morph_now_) {
@@ -6501,7 +6599,7 @@ class Plugin {
             morph_has_last_ = false;
             reload_playing = true;
         }
-        expression_macros_now_ = mail_.expression_macros;
+        std::memcpy(marks_now_, mail_.expression_marks, sizeof(marks_now_));
         std::memcpy(scene_now_, mail_.scene, sizeof(scene_now_));
         edits_taken_ = mail_.edits;
         latch_.Give();
@@ -6578,17 +6676,11 @@ class Plugin {
     }
 
     /// The tempo the notes of a place play at: the host's when synced and it gives one, else the patch's own (or Mix
-    /// Lock's) - times Expression's factor where it is the preset's "Tempo" (3.6), with Host sync or without.
+    /// Lock's).
     float PlayBpm(int place) const {
-        const float base = sync_host_.load(std::memory_order_relaxed) && host_bpm_now_ > 0.0f
-                               ? host_bpm_now_
-                               : (mix_audio_.mask & MixHold::Bpm) ? mix_audio_.bpm : tempo_[place].bpm;
-        return place == asked_place_ && TempoByExpression() ? base * TempoFactorOf(expression_) : base;
-    }
-    /// Expression is the playing preset's tempo (3.6): the sheet's "Tempo", Morph not holding the sound (and Expression
-    /// not moving Morph: PlayingPlan has no recipe then).
-    bool TempoByExpression() const {
-        return !morph_engaged_ && IsTempoRecipe(PlayingPlan());
+        return sync_host_.load(std::memory_order_relaxed) && host_bpm_now_ > 0.0f
+                   ? host_bpm_now_
+                   : (mix_audio_.mask & MixHold::Bpm) ? mix_audio_.bpm : tempo_[place].bpm;
     }
 
     /// The tempo and notes of what plays: Morph's blend while it holds the sound, else the preset's.
@@ -6683,7 +6775,7 @@ class Plugin {
         playing_ = morph_engaged_ ? morph_bank_ : bank_[asked_place_];
         const Tempo& tempo = PlayingTempo();
         ShapeVoices(playing_, tempo, asked_place_, control_, position_);
-        ShapeExpression(playing_, tempo, asked_place_, PlayingPlan(), expression_, TempoByExpression());
+        ShapeExpression(playing_, tempo, asked_place_, PlayingPlan(), expression_);
         for (int band = 0; band < ud::kBands; ++band) {
             scale_[band] = 1.0f;
         }
@@ -6722,7 +6814,7 @@ class Plugin {
         const float expression = wanted_expression_.load(std::memory_order_relaxed);
         if (expression != expression_) {
             expression_ = expression;
-            reshape |= PlayingPlan().any;
+            reshape |= PlayingPlan().marks != 0;
         }
         if (reshape) ReloadPlaying();
     }
@@ -7109,7 +7201,7 @@ class Plugin {
     bool grid_triplet_ = false;                     // ... straight
     int scene_[kPlaces] = {};
     ud::ControlSetting assignment_[kControls];      // what the controls are assigned to
-    unsigned expression_macros_ = 0;                // the macros the user has given Expression, a bit each
+    std::uint16_t expression_marks_[kPlaces] = {};  // the marks EXP the user has set in each preset (MarksOf)
     bool expression_morph_ = false;                 // ... or Expression moves Morph (0.7)
     std::atomic<bool> mod_wheel_{true};             // CC1 moves Morph (0.8): the window's, a host may ask from elsewhere
     std::uint32_t edits_ = 0;                       // counts what the window has handed the audio thread
@@ -7191,9 +7283,9 @@ class Plugin {
     ud::ControlSetting control_[kControls];         // the controls, as the window has assigned them ...
     float position_[kControls] = {};                // ... and where they stand
     float expression_ = 0.5f;                       // where Expression stands ...
-    unsigned expression_macros_now_ = 0;            // ... the macros the user has given it ...
+    std::uint16_t marks_now_[kPlaces] = {};         // ... the marks EXP the user has set in each preset ...
     bool expression_morph_now_ = false;             // ... or Morph, which it then moves (0.7) ...
-    std::uint8_t scene_now_[kPlaces] = {};          // ... and the demos loaded, which set aside the sheet's recipes
+    std::uint8_t scene_now_[kPlaces] = {};          // ... and the demos loaded, which have none from the start
     MorphMemory morph_audio_;                       // Morph's ends as the audio thread has them ...
     std::uint32_t morph_serial_now_ = 0;
     bool morph_engaged_ = false;                    // ... whether its blend holds the sound (it moved; no edit since) ...
@@ -7202,7 +7294,7 @@ class Plugin {
     ud::Patch morph_raw_ = ud::BlankPatch();        // ... the blend, as kept ...
     ud::Patch morph_bank_ = ud::BlankPatch();       // ... and with its notes worked out
     Tempo morph_tempo_;
-    int morph_scene_ = 0;                           // ... and the demo it belongs to (Expression's recipe)
+    int morph_scene_ = 0;                           // ... and the demo it belongs to (Expression's marks)
     float morph_resolved_bpm_ = 0.0f;
     // The host's queues of Morph and of Expression in this block (process() keeps them alive till it returns) ...
     Steinberg_Vst_IParamValueQueue* morph_queue_ = nullptr;
@@ -10930,12 +11022,11 @@ class TapView final : public EditorSurface {
                 if (Inside(MacroAction(1), x, y)) hit.spot = Spot::CenterMacro;
                 if (Inside(ExpressionStrip(), x, y)) hit.spot = Spot::Expression;
                 if (Inside(ExpressionMorphKey(), x, y)) hit.spot = Spot::ExpressionMorph;
-                const bool own_recipe = plugin_.expression_plan(plugin_.shown_place()).recipe != nullptr;
                 for (int i = 0; i < kControls; ++i) {
                     if (!Inside(MacroCard(i), x, y)) continue;
                     hit.control = i;
                     hit.spot = plugin_.assignment(i).target == ud::ControlTarget::Off ? Spot::MapMacro : Spot::ControlBar;
-                    if (!own_recipe && Inside(ExpressionTag(i), x, y)) hit.spot = Spot::ExpressionTag;
+                    if (Inside(ExpressionTag(i), x, y)) hit.spot = Spot::ExpressionTag;
                 }
                 return hit;
             }
@@ -11833,6 +11924,12 @@ class TapView final : public EditorSurface {
         return CanBeNote(field) ? NoteOf(state_.seen.tempo, OwnerOf(state_.seen.patch, band, field), field) : 0;
     }
 
+    /// The note a value of the grid shows: NoteAt - for TIME the one the loop plays, where Delay Time has stepped it (0: a
+    /// length no note of the list has: shown in milliseconds).
+    int NoteShownAt(int band, Field field) const {
+        return field == Field::Time && NoteAt(band, field) != 0 ? state_.seen.heard_note[ud::GroupHead(state_.seen.patch, band)] : NoteAt(band, field);
+    }
+
     /// The notes' list for a value, over the graph.
     void OpenNotes(int band, Field field) {
         notes_open_ = true;
@@ -12233,7 +12330,7 @@ class TapView final : public EditorSurface {
                 Redraw();
                 return;
             case Spot::ExpressionTag:
-                plugin_.ToggleExpressionMacro(hit.control);
+                plugin_.ToggleExpressionMark(hit.control);
                 Look();
                 Redraw();
                 return;
@@ -13882,7 +13979,7 @@ class TapView final : public EditorSurface {
                     g.Block(cell, held ? WideFinish::cell_held : Colours().hover, 3);
                 }
                 const int owner = OwnerOf(patch, i, field);
-                const int note = NoteAt(i, field);
+                const int note = NoteShownAt(i, field);
                 const bool on = patch.band[i].on;
                 const int control = plugin_.ControlOf(patch, i, field);
                 const float v = ValueOf(patch, i, field);
@@ -14017,7 +14114,7 @@ class TapView final : public EditorSurface {
                 const bool picked = i == selected;
                 const bool dim = !patch.band[i].on || OwnerOf(patch, i, field) != i;
                 const float value = ValueOf(patch, i, field);
-                const int note = NoteAt(i, field);
+                const int note = NoteShownAt(i, field);
                 const int control = plugin_.ControlOf(patch, i, field);
                 const bool edited = value != ValueOf(stored, i, field);
                 const int cy = (cell.top + cell.bottom) / 2;
@@ -14447,7 +14544,7 @@ class TapView final : public EditorSurface {
             const bool held = (drag_ == Drag::Value || drag_ == Drag::Choice || drag_ == Drag::Note) && drag_field_ == field;
             const bool primary = field == Field::Time || field == Field::Tap;
             const float value = ValueOf(patch, focus, field);
-            const int note = NoteAt(focus, field);
+            const int note = NoteShownAt(focus, field);
             const int control = plugin_.ControlOf(patch, focus, field);
             const int x = r.left + Px(12), end = r.right - Px(12), y = r.top;
             const wchar_t* label = InspectorName(field);
@@ -14522,7 +14619,7 @@ class TapView final : public EditorSurface {
             }
             wchar_t text[32];
             if (tempo) {
-                WideFormat(text, 32, L"%.1f", static_cast<double>(state_.seen.base_bpm));
+                WideFormat(text, 32, L"%.1f", static_cast<double>(state_.seen.bpm));
                 g.Label({x, Px(627), end, Px(662)}, text, V::Large, Colours().bright, V::Left);
                 g.Label({x, Px(662), end, Px(683)}, L"BPM", V::Caption, Colours().muted, V::Left);
                 continue;
@@ -14575,7 +14672,7 @@ class TapView final : public EditorSurface {
             g.Label(content, names[i], V::Caption, Colours().muted, V::Left);
             wchar_t text[40];
             if (tempo) {
-                WideFormat(text, 40, L"%.1f", static_cast<double>(state_.seen.base_bpm));
+                WideFormat(text, 40, L"%.1f", static_cast<double>(state_.seen.bpm));
             } else if (field == Field::PatchLevel) {
                 WideFormat(text, 40, L"%.1f dB", static_cast<double>(state_.seen.patch.level_db));
             } else {
@@ -14850,7 +14947,7 @@ class TapView final : public EditorSurface {
             g.Block(TempoCell(), Pedal::glass_field, 5);
         }
         g.Label(Box(628, 103, 782, 125), L"TEMPO    /    BPM", V::Caption, Pedal::etch);
-        WideFormat(text, 64, L"%.1f", static_cast<double>(state_.seen.base_bpm));
+        WideFormat(text, 64, L"%.1f", static_cast<double>(state_.seen.bpm));
         g.Label(Box(628, 121, 782, 158), text, V::Large, Pedal::phosphor);
         RECT sync_box = SyncButton();
         g.Block(sync_box, hover_.spot == Spot::Sync ? Pedal::sync_hot : sync ? Pedal::phosphor : Pedal::sync_off, 5);
@@ -14950,7 +15047,7 @@ class TapView final : public EditorSurface {
             const bool hot = (hover_.spot == Spot::Cell && hover_.field == field) ||
                 ((drag_ == Drag::Value || drag_ == Drag::Note || drag_ == Drag::Choice) && drag_field_ == field);
             const bool assigned = plugin_.ControlOf(patch, focus, field) >= 0;
-            const int note = NoteAt(focus, field);
+            const int note = NoteShownAt(focus, field);
             const float v = ValueOf(patch, focus, field);
             wchar_t text[32];
             TapText(focus, field, v, note, text);
@@ -15418,7 +15515,9 @@ class TapView final : public EditorSurface {
             case Spot::Expression:
                 return {ExpressionStrip(), plugin_.ExpressionName(plugin_.shown_place()).empty()
                                                ? L"Expression moves nothing in this preset yet: tag macro cards with EXP."
-                                               : L"The preset's pedal, the host's Expression parameter. Drag to play it; double-click for 50%, the saved sound."};
+                                               : plugin_.ExpressionMorphShown()
+                                               ? L"Moves Morph, heel A, toe B: the host's Expression parameter. The macros marked EXP rest."
+                                               : L"Moves the macros marked EXP: the host's Expression parameter. Drag to play it; double-click for 50%, the saved sound."};
             case Spot::ExpressionMorph:
                 return {ExpressionMorphKey(),
                         plugin_.expression_morph()
@@ -15427,9 +15526,11 @@ class TapView final : public EditorSurface {
                             : L"Let Expression move Morph instead of macros: heel A, toe B. Nothing jumps: Expression starts where Morph "
                               L"is. While Morph moves, this instance uses about twice the CPU."};
             case Spot::ExpressionTag:
-                return {ExpressionTag(hit.control), plugin_.expression_plan(plugin_.shown_place()).macro[hit.control] != 0.f
-                                                        ? L"Expression moves this macro. Click to release it."
-                                                        : L"Let Expression move this macro too."};
+                return {ExpressionTag(hit.control), !plugin_.expression_plan(plugin_.shown_place()).Moves(hit.control)
+                                                        ? L"Let Expression move this macro in this preset."
+                                                        : plugin_.ExpressionMorphShown()
+                                                        ? L"Rests while Expression moves Morph. Click to release it."
+                                                        : L"Expression moves this macro in this preset. Click to release it."};
             case Spot::Morph: {
                 const RECT box = MorphKey(hit.action);
                 const bool ready = plugin_.Morph().Ready();
@@ -15464,14 +15565,6 @@ class TapView final : public EditorSurface {
                 return {SyncButton(), plugin_.sync_host() ? L"Switch back to the preset's own tempo. Right-click for In time and Snap to grid."
                                                           : L"Follow the DAW tempo and transport. Right-click for In time and Snap to grid."};
             case Spot::Tempo:
-                if (plugin_.TempoByExpressionShown(plugin_.shown_place())) {     // 3.6: the factor on the tempo followed
-                    const float factor = TempoFactorOf(plugin_.shown_expression());
-                    WideFormat(tempo_tip_, 160,
-                               plugin_.sync_host() ? L"The host's tempo, \u00d7%.2f by Expression (Tempo): the echoes at %.1f BPM."
-                                                   : L"Drag to set BPM. \u00d7%.2f by Expression (Tempo): the echoes at %.1f BPM.",
-                               static_cast<double>(factor), static_cast<double>(state_.seen.base_bpm * factor));
-                    return {TempoCell(), tempo_tip_};
-                }
                 return {TempoCell(), plugin_.sync_host() ? L"Turn off Host sync to edit the preset tempo."
                                                          : L"Drag to set BPM. Hold Shift for fine adjustment."};
             case Spot::Wire:
@@ -16484,11 +16577,7 @@ class TapView final : public EditorSurface {
         VFill({mid, cy - Px(5), mid + Px(1), cy + Px(5)}, BarHeldInkColour());
         VFill({x - Px(2), cy - Px(7), x + Px(2), cy + Px(7)}, ink);
         wchar_t value[16];
-        if (!to_morph && plugin_.TempoByExpressionShown(plugin_.shown_place())) {     // 3.6: the factor on the tempo
-            WideFormat(value, 16, L"\u00d7%.2f", static_cast<double>(TempoFactorOf(position)));
-        } else {
-            WideFormat(value, 16, L"%d%%", Whole(100.0f * position));
-        }
+        WideFormat(value, 16, L"%d%%", Whole(100.0f * position));
         face_ = V::UiCell;
         VWrite(value, ExpressionValue(), ink, kCentred);
     }
@@ -16554,19 +16643,18 @@ class TapView final : public EditorSurface {
             else ControlText(lane, pos, text, 48);
             face_ = V::UiCell;
             VWrite(text, MacroNumber(i), vacant ? FaintInkColour() : ink, kCentred);
-            // EXP: Expression moves this macro - filled; where the preset has no recipe of its own, an outline to click.
-            const bool moved = plan.macro[i] != 0.f;
-            if (moved || plan.recipe == nullptr) {
-                const RECT tag = ExpressionTag(i);
-                const bool over = hover_.spot == Spot::ExpressionTag && hover_.control == i;
-                face_ = V::UiSmall;
-                if (moved) {
-                    VFill(tag, TempoInkColour());
-                    VWrite(L"EXP", tag, ListPaperColour(), kCentred);
-                } else {
-                    VFrame(tag, over ? DimInkColour() : EdgeColour());
-                    VWrite(L"EXP", tag, over ? DimInkColour() : FaintInkColour(), kCentred);
-                }
+            // EXP, on every card of every preset: filled where Expression moves the macro, an outline to click where it does
+            // not; a mark that rests while Expression moves Morph is an outline in the tempo's colour.
+            const RECT tag = ExpressionTag(i);
+            const bool over = hover_.spot == Spot::ExpressionTag && hover_.control == i;
+            const bool set = plan.Moves(i), rests = plugin_.ExpressionMorphShown();
+            face_ = V::UiSmall;
+            if (set && !rests) {
+                VFill(tag, TempoInkColour());
+                VWrite(L"EXP", tag, ListPaperColour(), kCentred);
+            } else {
+                VFrame(tag, set ? TempoInkColour() : over ? DimInkColour() : EdgeColour());
+                VWrite(L"EXP", tag, set ? TempoInkColour() : over ? DimInkColour() : FaintInkColour(), kCentred);
             }
         }
         DeckNote(free ? L"Auto map fills free controls only. Click a card to map just that control."
@@ -16894,7 +16982,7 @@ class TapView final : public EditorSurface {
         }
         wchar_t text[32];
         CellText(state_.seen.patch, band, field, text, 32);
-        const int note = OfPatch(field) ? 0 : NoteAt(band, field);
+        const int note = OfPatch(field) ? 0 : NoteShownAt(band, field);
         if (note != 0) {                            // a note: its name, in the tempo's colour
             WideFormat(text, 32, L"%ls", kNotes[note - 1].name);
         }
@@ -17021,7 +17109,7 @@ class TapView final : public EditorSurface {
         VFill(tempo, drag_ == Drag::Tempo ? ChosenPaperColour() : ListPaperColour());
         VFrame(tempo, !synced && hover_.spot == Spot::Tempo ? BarInkColour() : EdgeColour());
         wchar_t text[32];
-        WideFormat(text, 32, L"%.1f", static_cast<double>(state_.seen.base_bpm));
+        WideFormat(text, 32, L"%.1f", static_cast<double>(state_.seen.bpm));
         VWrite(text, tempo, synced ? (state_.seen.host_tempo ? FaintInkColour() : DimInkColour()) : TempoInkColour(), kCentred);
         const RECT sync = SyncButton();
         VFill(sync, synced ? TempoPaperColour() : (hover_.spot == Spot::Sync ? UnderMousePaperColour() : ListPaperColour()));
@@ -17048,10 +17136,8 @@ class TapView final : public EditorSurface {
         const float limit_ms = field == Field::Time ? Longest(band)
                              : (field == Field::Tap ? state_.seen.patch.band[ud::GroupHead(state_.seen.patch, band)].time_ms : 0.0f);
         wchar_t head[128];
-        const bool factor = state_.seen.bpm != state_.seen.base_bpm;     // Expression's Tempo (3.6)
-        WideFormat(head, 128, L"%ls  band %d   -   tempo %.1f (%ls%ls)   -   %ls at this tempo on the right", ShortNameOf(field), band + 1,
-                      bpm, state_.seen.host_tempo ? L"host" : L"patch", factor ? L" \u00d7 Expression" : L"",
-                      field == Field::Speed ? L"one turn a note, Hz" : L"ms");
+        WideFormat(head, 128, L"%ls  band %d   -   tempo %.1f (%ls)   -   %ls at this tempo on the right", ShortNameOf(field), band + 1,
+                      bpm, state_.seen.host_tempo ? L"host" : L"patch", field == Field::Speed ? L"one turn a note, Hz" : L"ms");
         face_ = V::UiCell;
         VWrite(head, RECT{box.left + Px(8), box.top, box.right - Px(8), box.top + Px(kNotesHead - 2)}, FaintInkColour(), kLeft);
         VFill(RECT{box.left + 1, box.top + Px(kNotesHead - 2), box.right - 1, box.top + Px(kNotesHead - 1)}, EdgeColour());
