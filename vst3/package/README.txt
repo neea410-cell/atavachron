@@ -40,13 +40,15 @@ WHAT'S NEW IN 0.8.0 (since 0.6.0; 0.7 was not released)
 - Sweeps in bars: To A / To B in 1, 2, 4 or 8 bars of the host's tempo (with Host sync), as
   well as in 0.5, 2 or 8 seconds.
 - Expression can move Morph (heel A, toe B) instead of macros: right-click Morph's bar and
-  choose Expression moves Morph. Nothing jumps; the EXP marks rest meanwhile.
+  choose Expression moves Morph. Morph stays where it is; the EXP marks rest meanwhile - if
+  the pedal was changing the sound through them, that change goes.
 - A project keeps the names of the user presets it carries: opened on another computer, it
   shows and saves its own names, not those of that computer's bank.
 - Different from 0.6: an unedited rhythmic factory preset follows the host's tempo when Host
   sync is on, also in an old project; a note longer than the memory is halved instead of cut.
   Delay Time (C2, Expression) now moves a loop on a note too, by notes: a project with such a
-  loop and Delay Time off its middle sounds different. The fixed pedals of 25 presets (Tape
+  loop and Delay Time off its middle sounds different. Save as keeps what the macros and
+  Expression do to the sound and puts them back to 50%. The fixed pedals of 25 presets (Tape
   Speed, Tempo, Tremolo Depth ...) gave way to EXP marks: a project with Expression automated
   there sounds different off 50% - the toe now makes the delay longer, not the tape faster.
   Morph no longer moves the macro controls - they keep their own lanes. Host sync stays the
