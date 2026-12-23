@@ -8903,6 +8903,52 @@ void CheckExpressionNotes(Module& module, HostContext& host) {
                sync ? "with Host sync, the host at 120" : "without Host sync, the preset at 130", right, stops, heard.c_str(), text.c_str());
     }
 
+    // SY-01 (decision 24): a new instance follows the host's tempo - Host sync is on from the start; a project keeps its own.
+    // 712, the host at 90: the new instance plays the bits of the project with Host sync, not of the one without; where the
+    // host gives no tempo, the preset's own - the bits of the project without Host sync.
+    {
+        const Stereo music = TestSound(rate, 2.0);
+        const auto play = [&](const std::vector<unsigned char>* state, double host_bpm, bool* saved_sync) {
+            Instance plugin;
+            Stereo out;
+            bool ready = plugin.Make(module, host, nullptr);
+            if (ready && state != nullptr) ready = plugin.RecallState(*state);
+            if (ready && plugin.Start(rate)) {      // 712 chosen by the host with the first block, in all three alike
+                out.Resize(music.size());
+                Steinberg_Vst_ProcessContext context = {};
+                context.state = host_bpm > 0.0 ? Steinberg_Vst_ProcessContext_StatesAndFlags_kTempoValid : 0;
+                context.sampleRate = rate;
+                context.tempo = host_bpm;
+                for (std::size_t at = 0; at < music.size(); at += 512) {
+                    const int count = static_cast<int>(std::min<std::size_t>(512, music.size() - at));
+                    Changes changes;
+                    if (at == 0) changes.Add(kPatchParameter, NormalizedOf(PlaceOfName("712")));
+                    plugin.Play(music.left.data() + at, music.right.data() + at, out.left.data() + at, out.right.data() + at, count, &changes,
+                                nullptr, &context);
+                }
+                if (saved_sync != nullptr) {        // the settings are the last eight bytes: their length 4, Host sync
+                    const auto saved = plugin.State();
+                    *saved_sync = saved.size() > 8 && TakeNumber(saved.data() + saved.size() - 8) == 4
+                        && TakeNumber(saved.data() + saved.size() - 4) == 1;
+                }
+                plugin.Stop();
+            }
+            plugin.Free();
+            return out;
+        };
+        const auto on = StateBytes(11, false, 0, std::vector<ControlBytes>(8), {}, 6, 404, {}, true);
+        const auto off = StateBytes(11, false, 0, std::vector<ControlBytes>(8), {}, 6, 404, {}, false);
+        bool new_saves = false, on_saves = false, off_saves = true;
+        const Stereo fresh = play(nullptr, 90.0, &new_saves), synced = play(&on, 90.0, &on_saves), own = play(&off, 90.0, &off_saves);
+        const Stereo fresh_alone = play(nullptr, 0.0, nullptr), own_alone = play(&off, 0.0, nullptr);
+        const bool follows = fresh.size() > 0 && Compare(fresh, synced).samples == 0 && Compare(fresh, own).samples > 0;
+        const bool alone_ok = fresh_alone.size() > 0 && Compare(fresh_alone, own_alone).samples == 0;
+        Report(follows && alone_ok && new_saves && on_saves && !off_saves,
+               "SY-01 a new instance follows the host: 712 at the host's 90 plays the bits of a project with Host sync, not of one without "
+               "(%d), and saves it on (%d); a project keeps its own, on (%d) or off (%d); a host without a tempo: the preset's own (%d)",
+               follows, new_saves, on_saves, !off_saves, alone_ok);
+    }
+
     // Every factory preset as the factory has it, without Host sync: the pedal at the heel and at the toe.
     const Stereo music = TestSound(rate, 1.5);
     int marked = 0, moving_marked = 0, still_others = 0;
@@ -11953,7 +11999,26 @@ void CheckExpressionSwitch(Module& module, HostContext& host, const Paths& paths
                "the project keeps both: \"%s\", \"%s\"",
                both.c_str(), plain.c_str(), tagged.c_str(), back.c_str(), lit[4], kept_first.c_str(), kept_other.c_str());
 
-        // While Expression moves Morph (Feedback marked in 011, no factor of the preset): outlines, clicks still count.
+        // At once, in what plays: the pedal at the toe, Delay Time's mark clicked in the window - another sound than without.
+        const auto live = [&](bool clicked) {
+            MorphWindow playing;
+            Stereo out;
+            if (playing.Open(module, host, StateBytes(712, false, 0))) {
+                ClickAt(playing.child, 500, 71);
+                playing.Play(music, 1.0, kExpressionParameter);
+                if (clicked) click(playing.child, 1);
+                out = playing.Play(music);
+            }
+            playing.Close();
+            return out;
+        };
+        const Stereo live_clicked = live(true), live_not = live(false);
+        const auto live_apart = Compare(live_clicked, live_not);
+        Report(live_clicked.size() > 0 && live_apart.samples > 0,
+               "EX-02 712 playing, the pedal at the toe: the click on Delay Time's mark is heard at once (%zu samples apart from no click)",
+               live_apart.samples);
+
+        // While Expression moves Morph: outlines, clicks still count.
         int there_led = 0, there_after = 0;
         unsigned lit_led = 0, lit_after = 0;
         bool counted = false;
