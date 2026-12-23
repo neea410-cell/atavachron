@@ -122,10 +122,11 @@ struct MemoryStream {
 };
 
 /// A host's component handler that counts what the plug-in says has changed in the project (IComponentHandler2::
-/// setDirty); edits and restarts it takes and forgets.
+/// setDirty) and that the CCs' table has (M14); edits and other restarts it takes and forgets.
 struct DirtyCounter {
     Face face, second;
     int dirty = 0;
+    int midi = 0;                                   // restartComponent(kMidiCCAssignmentChanged)
     DirtyCounter() : face{&kTable, this}, second{&kSecondTable, this} {}
     Steinberg_Vst_IComponentHandler* AsHandler() { return reinterpret_cast<Steinberg_Vst_IComponentHandler*>(&face); }
     static DirtyCounter& Self(void* face) { return *static_cast<DirtyCounter*>(static_cast<Face*>(face)->self); }
@@ -143,7 +144,10 @@ struct DirtyCounter {
     static Steinberg_uint32 SMTG_STDMETHODCALLTYPE Count(void*) { return 1; }
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE Edit(void*, Steinberg_Vst_ParamID) { return Steinberg_kResultOk; }
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE Perform(void*, Steinberg_Vst_ParamID, Steinberg_Vst_ParamValue) { return Steinberg_kResultOk; }
-    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Restart(void*, Steinberg_int32) { return Steinberg_kResultOk; }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Restart(void* face, Steinberg_int32 flags) {
+        Self(face).midi += (flags & Steinberg_Vst_RestartFlags_kMidiCCAssignmentChanged) != 0 ? 1 : 0;
+        return Steinberg_kResultOk;
+    }
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE SetDirty(void* face, Steinberg_TBool state) {
         Self(face).dirty += state ? 1 : 0;
         return Steinberg_kResultOk;
@@ -1011,6 +1015,96 @@ int main(int count, char** arguments) {
                "C2 at the middle: U6 keeps the note 1/2 and 1150 ms (%d)",
                heard.patch.band[0].time_ms, expected, heard.tempo.time[0], as_heard, note_kept);
         saver.reset();
+    }
+
+    // ---- M14 (the author's decision 23 of 23.12.2026): the mod wheel let go of Morph - a setting of the instance ----------
+    {
+        DirtyCounter counter;
+        auto wheel = std::make_unique<Plugin>();
+        Attach(*wheel, counter);
+        const auto cc1 = [&]() {
+            Face face{nullptr, wheel.get()};
+            int mapped = 0;
+            for (Steinberg_int16 channel = 0; channel < 16; ++channel) {
+                Steinberg_Vst_ParamID id = kNoParameter;
+                mapped += Plugin::GetMidiControllerAssignment(&face, 0, channel, 1, &id) == Steinberg_kResultOk && id == kMorphParameter ? 1 : 0;
+            }
+            return mapped;
+        };
+        const auto bank_before = FileOf(bank);
+        wheel->LoadPresetInWindow(user1);
+        wheel->EndStep();
+        const auto sound = TakeState(*wheel);
+        const int dirty_before = counter.dirty;
+        const bool on_first = wheel->mod_wheel() && cc1() == 16 && counter.midi == 0;
+        wheel->ToggleModWheel();
+        wheel->EndStep();
+        const bool off = !wheel->mod_wheel() && cc1() == 0 && counter.midi == 1 && counter.dirty == dirty_before + 1 && TakeState(*wheel) == sound;
+        const bool titled = std::wcscmp(wheel->StepTitle(false), L"Mod wheel to Morph") == 0;
+        wheel->Traverse(false);
+        const bool undone = wheel->mod_wheel() && cc1() == 16 && counter.midi == 2;
+        wheel->Traverse(true);
+        const bool redone = !wheel->mod_wheel() && cc1() == 0 && counter.midi == 3 && TakeState(*wheel) == sound;
+        Report(on_first && off && titled && undone && redone && FileOf(bank) == bank_before,
+               "M14 the item switched: CC1 on 16 channels at first (%d), then on none, the host told once, the project changed once, the "
+               "sound's state the same (%d); one step of Undo, \"Mod wheel to Morph\" (%d): undone, told (%d), done again, told (%d)",
+               on_first, off, titled, undone, redone);
+
+        // What is not its business leaves it off, and the host is told nothing of CCs: presets, A/B, Capture, demos,
+        // Revert, Save as, a project's sound recalled - and Undo and Redo of them.
+        std::string moved;
+        const auto left = [&](const char* what) {
+            wheel->EndStep();
+            if (wheel->mod_wheel() || cc1() != 0 || counter.midi != 3) moved += std::string(" ") + what;
+        };
+        wheel->LoadPresetInWindow(PlaceOfNumber(611));
+        left("preset");
+        wheel->PinMorph(0);
+        left("capture-A");
+        wheel->EditInWindow(0, Field::Time, 123.0f, true, true);
+        left("edit");
+        wheel->PinMorph(1);
+        left("capture-B");
+        wheel->CopySide();
+        left("copy");
+        wheel->SelectSide(true);
+        left("side-B");
+        wheel->SwapSides();
+        left("swap");
+        wheel->PinMorph(2);
+        left("use-A/B");
+        wheel->ToggleExpressionMorph();
+        left("expression-to-morph");
+        wheel->ToggleExpressionMorph();
+        left("expression-from-morph");
+        wheel->LoadShow(1);
+        left("demo");
+        wheel->PinMorph(3);
+        left("clear");
+        wheel->RevertInWindow(wheel->shown_place());
+        left("revert");
+        const auto project = TakeState(*wheel);
+        int back = 0, forth = 0;
+        while (back < 100 && std::wcscmp(wheel->StepTitle(false), L"Mod wheel to Morph") != 0 && wheel->Traverse(false)) ++back;
+        left("undo-of-all");
+        while (forth < back && wheel->Traverse(true)) ++forth;
+        left("redo-of-all");
+        const bool recalled = GiveState(*wheel, project);
+        left("project's-sound");
+
+        // A project's view changes it outside the history: Undo of an older edit does not bring the old one back.
+        wheel->EditInWindow(1, Field::Time, 234.0f, true, true);
+        wheel->EndStep();
+        const auto off_view = TakeView(*wheel);
+        const bool given_on = GiveView(*wheel, std::vector<unsigned char>(off_view.begin(), off_view.begin() + 60));
+        const int told = counter.midi;
+        wheel->Traverse(false);
+        const bool stays_on = given_on && wheel->mod_wheel() && cc1() == 16 && told == 4 && counter.midi == 4;
+        Report(moved.empty() && recalled && back >= 8 && forth == back && stays_on && FileOf(bank) == bank_before,
+               "M14 left as it was by presets, Capture, an edit, A/B, Expression to Morph, a demo, Clear, Revert, %d steps of Undo and "
+               "%d of Redo, a project's sound%s%s; switched by a project's view, Undo of an older edit does not switch it back (%d)",
+               back, forth, moved.empty() ? "" : " - MOVED BY", moved.c_str(), stays_on);
+        wheel.reset();
     }
 
     plugin.reset();

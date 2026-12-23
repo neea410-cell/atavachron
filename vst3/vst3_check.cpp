@@ -11796,7 +11796,9 @@ void CheckModWheelMenu(Module& module, HostContext& host, const Paths& paths) {
             save("on", ticked);
             view->lpVtbl->onKeyDown(view, 0, 6, 0);     // Escape
             const double menu_share = ShareApart(closed, ticked);
-            const bool opens = menu_share > 0.002 && menu_share < 0.05 && ShareApart(closed, PictureOf(child, false)) < 0.0005 && wheel_is(true)
+            RightClickAt(child, bar[mode].x - (mode == 0 ? 221 : 253), bar[mode].y - 79);     // Capture A: a key, no menu
+            const bool bar_only = ShareApart(closed, PictureOf(child, false)) < 0.0005;
+            const bool opens = bar_only && menu_share > 0.002 && menu_share < 0.05 && ShareApart(closed, PictureOf(child, false)) < 0.0005 && wheel_is(true)
                 && handler.midi_changes == 0;
             const int dirty_before = handler.dirty;
             choose();
@@ -11814,7 +11816,7 @@ void CheckModWheelMenu(Module& module, HostContext& host, const Paths& paths) {
             key(5);
             const bool redone = wheel_is(false) && handler.midi_changes == 3 && plugin.State() == sound;
             Report(opens && off && tick_seen && undone && one_step && redone && handler.begun == 0 && FileBytes(paths.bank) == bank_before,
-                   "M14 %s: a right click on Morph's bar opens the menu, ticked, and changes nothing (%d, %.2f %% of the window); the item "
+                   "M14 %s: a right click on Morph's bar (on Capture A none) opens the menu, ticked, and changes nothing (%d, %.2f %% of the window); the item "
                    "lets CC1 go on all channels, tells the host and marks the project changed, the sound's state as it was (%d), the tick "
                    "gone (%d); one step of Undo - back on, told (%d, %d), and Redo off, told (%d); no edit of a parameter, no bank written",
                    names[mode], opens, 100.0 * menu_share, off, tick_seen, undone, one_step, redone);

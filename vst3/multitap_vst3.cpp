@@ -2405,6 +2405,7 @@ struct EditPoint {
     int output = kLevelZeroStep;
     bool bypass = false;
     bool expression_morph = false;                  // Expression moves Morph (0.7)
+    bool mod_wheel = true;                          // CC1 moves Morph (0.8, decision 23)
     std::wstring name;                              // the current user patch's name when not the bank's (3.10)
 };
 struct EditStep {
@@ -4221,6 +4222,15 @@ class Plugin {
         Post(-1, false);
         ParamValuesChanged();                       // the texts of Expression and Morph say who moves Morph
     }
+    /// The mod wheel, CC1, moves Morph (0.8, the author's decision 23) - or is let go of it: a setting of this instance, on at
+    /// first; the project keeps it with the window's view, no preset, bank or side of Compare has it.
+    bool mod_wheel() const { return mod_wheel_.load(std::memory_order_relaxed); }
+    /// The item of the menu on Morph's bar: a step of Undo, the project changed, the host to read the CCs' table anew.
+    void ToggleModWheel() {
+        BeginStep(L"Mod wheel to Morph");
+        SetModWheel(!mod_wheel());
+        Dirty();
+    }
     /// Expression moved in the window: one gesture of the host's parameter. Not a step of Undo - a pedal, not an edit.
     void ExpressionInWindow(float position, bool begin, bool end) {
         shown_expression_.store(position, std::memory_order_relaxed);
@@ -4719,7 +4729,7 @@ class Plugin {
         return sound;
     }
     EditPoint CapturePoint() const {
-        return {CaptureSound(shown_place()), compare_, shown_level(), shown_bypass(), expression_morph_, NameDraft(shown_place())};
+        return {CaptureSound(shown_place()), compare_, shown_level(), shown_bypass(), expression_morph_, mod_wheel(), NameDraft(shown_place())};
     }
     // History lives on the UI thread only. Start at the first actual write, not the mouse down:
     // selecting a tap, moving over the editor and incoming DAW automation are not edits.
@@ -4747,7 +4757,8 @@ class Plugin {
         }
         // A host program change in the middle of a drag is not an editor preset selection.
         if (a.current.place != b.current.place && !step_.navigation) return;
-        if (a.output == b.output && a.bypass == b.bypass && a.expression_morph == b.expression_morph && a.compare.side_b == b.compare.side_b
+        if (a.output == b.output && a.bypass == b.bypass && a.expression_morph == b.expression_morph && a.mod_wheel == b.mod_wheel
+            && a.compare.side_b == b.compare.side_b
             && a.compare.hold.Same(b.compare.hold) && SameSound(a.compare.other, b.compare.other)
             && SameMorph(a.compare.morph, b.compare.morph)
             && SameSound(a.current, b.current)) return;
@@ -4807,6 +4818,8 @@ class Plugin {
         if (write_name) kept_name_[UserIndex(target.place)] = to.name;
         morph_jump_ = morph_jump_ || (!history && compare_.morph.position != morph_kept);   // a command's place: to the processor
         expression_morph_ = to.expression_morph;
+        // Only by its own step - a project's view may have changed it since - and the host told only of a change.
+        if (to.mod_wheel != from.mod_wheel && to.mod_wheel != mod_wheel()) SetModWheel(to.mod_wheel);
         if (target.sync != prior.sync || comparing) sync_base_ = target.sync;
         RefreshSync();
         bool titles = false;
@@ -5158,9 +5171,11 @@ class Plugin {
     // UDMV v9 appends the Modern Dusk preference to v8 (Vintage zoom).
     // A legacy project reopens in its original mint palette; new instances start in Dusk.
     // Read and validate all layout indices before using them in the independent per-view zoom array.
-    // 0.8 (R-24): after v9's bytes, a record "GS01" - Snap to grid's step, its denominator and 1 for triplets -, written
-    // only when the step is not 1/16 straight: a view as 0.7 keeps it is byte for byte the same, and a reader that does
-    // not know the record (0.6, 0.7) never reads that far. Without it, or with a step not known, the step is 1/16.
+    // 0.8: after v9's bytes, records known by their names, in any order - "GS01" (R-24), Snap to grid's step, its denominator
+    // and 1 for triplets, written only when the step is not 1/16 straight; "MW01" (the author's decision 23), the number 0,
+    // written only when the mod wheel is let go of Morph. A view as 0.7 keeps it is byte for byte the same, and a reader that
+    // does not know the records (0.6, 0.7) never reads that far. Without them, or with a value not known: 1/16, and the wheel
+    // moves Morph. The host is told of the wheel when it changes, and always when a project has it off.
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE SetControllerState(void* face, Steinberg_IBStream* state) {
         unsigned char bytes[60] = {};
         if (!state || !ReadBytes(state, bytes, 12) || std::memcmp(bytes, "UDMV", 4) != 0) {
@@ -5197,14 +5212,27 @@ class Plugin {
         plugin.set_view_zoom(UiMode::Modern, version >= 5 ? TakeFloat(bytes + 36) : 1.0f);
         plugin.set_view_zoom(UiMode::Vintage, version >= 8 ? TakeFloat(bytes + 52) : 1.0f);
         plugin.RememberView(mode, previous);
-        unsigned char grid[kGridBytes] = {};
-        const bool has_grid = version >= 9 && ReadBytes(state, grid, kGridBytes) && std::memcmp(grid, "GS01", 4) == 0
-            && KnownGrid(TakeNumber(grid + 4)) && TakeNumber(grid + 8) <= 1;
-        plugin.grid_denominator_ = has_grid ? static_cast<int>(TakeNumber(grid + 4)) : 16;
-        plugin.grid_triplet_ = has_grid && TakeNumber(grid + 8) == 1;
+        int denominator = 16;
+        bool triplet = false, wheel = true;
+        unsigned char record[kGridBytes] = {};
+        while (version >= 9 && ReadBytes(state, record, 4)) {
+            if (std::memcmp(record, "GS01", 4) == 0 && ReadBytes(state, record + 4, kGridBytes - 4)) {
+                if (KnownGrid(TakeNumber(record + 4)) && TakeNumber(record + 8) <= 1) {
+                    denominator = static_cast<int>(TakeNumber(record + 4));
+                    triplet = TakeNumber(record + 8) == 1;
+                }
+            } else if (std::memcmp(record, "MW01", 4) == 0 && ReadBytes(state, record + 4, kWheelBytes - 4)) {
+                wheel = TakeNumber(record + 4) != 0;
+            } else {
+                break;                              // not a record of this version: nothing after it is known either
+            }
+        }
+        plugin.grid_denominator_ = denominator;
+        plugin.grid_triplet_ = triplet;
+        if (wheel != plugin.mod_wheel() || !wheel) plugin.SetModWheel(wheel);
         return Steinberg_kResultOk;
     }
-    static constexpr int kGridBytes = 12;
+    static constexpr int kGridBytes = 12, kWheelBytes = 8;
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetControllerState(void* face, Steinberg_IBStream* state) {
         if (!state) {
             return Steinberg_kInvalidArgument;
@@ -5229,14 +5257,22 @@ class Plugin {
         if (state->lpVtbl->write(state, bytes, sizeof(bytes), &written) != Steinberg_kResultOk || written != sizeof(bytes)) {
             return Steinberg_kResultFalse;
         }
-        if (plugin.grid_denominator_ == 16 && !plugin.grid_triplet_) {
-            return Steinberg_kResultOk;             // the step at first: nothing more, as 0.7 writes it
+        // The step at first and the wheel on Morph: nothing more, as 0.7 writes it.
+        if (plugin.grid_denominator_ != 16 || plugin.grid_triplet_) {
+            unsigned char grid[kGridBytes] = {'G', 'S', '0', '1'};
+            PutNumber(grid + 4, static_cast<std::uint32_t>(plugin.grid_denominator_));
+            PutNumber(grid + 8, plugin.grid_triplet_ ? 1u : 0u);
+            if (state->lpVtbl->write(state, grid, kGridBytes, &written) != Steinberg_kResultOk || written != kGridBytes) {
+                return Steinberg_kResultFalse;
+            }
         }
-        unsigned char grid[kGridBytes] = {'G', 'S', '0', '1'};
-        PutNumber(grid + 4, static_cast<std::uint32_t>(plugin.grid_denominator_));
-        PutNumber(grid + 8, plugin.grid_triplet_ ? 1u : 0u);
-        return state->lpVtbl->write(state, grid, kGridBytes, &written) == Steinberg_kResultOk && written == kGridBytes
-                   ? Steinberg_kResultOk : Steinberg_kResultFalse;
+        if (!plugin.mod_wheel()) {
+            unsigned char wheel[kWheelBytes] = {'M', 'W', '0', '1'};    // ... and the number 0
+            if (state->lpVtbl->write(state, wheel, kWheelBytes, &written) != Steinberg_kResultOk || written != kWheelBytes) {
+                return Steinberg_kResultFalse;
+            }
+        }
+        return Steinberg_kResultOk;
     }
     static Steinberg_int32 SMTG_STDMETHODCALLTYPE GetParameterCount(void*) { return kHostParameterCount; }
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetParameterInfo(void* face, Steinberg_int32 index, Steinberg_Vst_ParameterInfo* info) {
@@ -5704,6 +5740,7 @@ class Plugin {
         for (int lane = 0; lane < 2; ++lane) {      // what was told the old host is nothing to the new one
             plugin.told_open_[lane] = false;
         }
+        if (!plugin.mod_wheel()) plugin.MidiMappingChanged();   // a project's view came before the handler
         return Steinberg_kResultOk;
     }
     static Steinberg_IPlugView* SMTG_STDMETHODCALLTYPE CreateView(void* face, Steinberg_FIDString name);
@@ -5777,13 +5814,14 @@ class Plugin {
     }
 
     // ---- IMidiMapping (0.8): the host turns a MIDI CC on the MIDI input into a parameter's change ---------------------------
-    static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetMidiControllerAssignment(void*, Steinberg_int32 bus, Steinberg_int16 channel,
+    // CC1 moves Morph only while the mod wheel is on it (the author's decision 23).
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetMidiControllerAssignment(void* face, Steinberg_int32 bus, Steinberg_int16 channel,
                                                                               Steinberg_Vst_CtrlNumber cc, Steinberg_Vst_ParamID* id) {
         if (id == nullptr || bus != 0 || channel < 0 || channel >= 16) {
             return Steinberg_kResultFalse;
         }
         const Steinberg_Vst_ParamID mapped = ParameterOfCc(cc);
-        if (mapped == kNoParameter) {
+        if (mapped == kNoParameter || (mapped == kMorphParameter && !Of<Plugin>(face).mod_wheel())) {
             return Steinberg_kResultFalse;
         }
         *id = mapped;
@@ -5829,6 +5867,17 @@ class Plugin {
         if (handler_ != nullptr) {
             handler_->lpVtbl->restartComponent(handler_, Steinberg_Vst_RestartFlags_kParamTitlesChanged);
         }
+    }
+
+    /// The host is to ask again what each CC moves (IMidiMapping): the mod wheel put on Morph or let go of it.
+    void MidiMappingChanged() {
+        if (handler_ != nullptr) {
+            handler_->lpVtbl->restartComponent(handler_, Steinberg_Vst_RestartFlags_kMidiCCAssignmentChanged);
+        }
+    }
+    void SetModWheel(bool on) {
+        mod_wheel_.store(on, std::memory_order_relaxed);
+        MidiMappingChanged();
     }
 
     void LetGoOfHost() {
@@ -7034,6 +7083,7 @@ class Plugin {
     ud::ControlSetting assignment_[kControls];      // what the controls are assigned to
     unsigned expression_macros_ = 0;                // the macros the user has given Expression, a bit each
     bool expression_morph_ = false;                 // ... or Expression moves Morph (0.7)
+    std::atomic<bool> mod_wheel_{true};             // CC1 moves Morph (0.8): the window's, a host may ask from elsewhere
     std::uint32_t edits_ = 0;                       // counts what the window has handed the audio thread
     bool morph_jump_ = false;                       // the window put Morph somewhere by a command: to the processor
     // The lanes that move Morph (0: Morph's, 1: Expression's): a gesture of the window's open for the host ...
@@ -9703,7 +9753,7 @@ class TapView final : public EditorSurface {
     enum class Drag : std::uint8_t { None, Level, ListBar, Value, Choice, Node, Connect, ControlBar, Range, Grip, Note, Tempo, Motion, Morph, Expression };
     /// What an item of a menu does.
     enum class Action : std::uint8_t { None, Choose, Assign, Release, Factory, Revert, SwitchOn, Listen, WholeRange, Zoom, SwitchView, ToggleTooltips, ToggleFlow, Palette, Save, SaveAs, Rename, Clear, Tools, Lock, History, Number, About,
-                                       InTime, Snap, Grid, Triplet, Notes, NoNote };
+                                       InTime, Snap, Grid, Triplet, Notes, NoNote, ModWheel };
     struct Item {
         wchar_t text[64] = {};
         Action action = Action::None;
@@ -13009,6 +13059,12 @@ class TapView final : public EditorSurface {
         Add(L"Triplet", Action::Triplet, 0, true, plugin_.grid_triplet());
         ShowMenu(x, y);
     }
+    /// The menu on Morph's bar (0.8, the author's decision 23): whether the mod wheel moves it.
+    void OpenMorphMenu(int x, int y) {
+        menu_ = Menu{};
+        Add(L"Mod wheel (CC1) moves Morph", Action::ModWheel, 0, true, plugin_.mod_wheel());
+        ShowMenu(x, y);
+    }
     /// A word for the user over the graph, for a few seconds.
     void Say(const std::wstring& words) {
         notice_ = words;
@@ -13160,6 +13216,9 @@ class TapView final : public EditorSurface {
             case Spot::Sync:
                 OpenSyncMenu(x, y);
                 return;
+            case Spot::Morph:
+                if (hit.action == 10) OpenMorphMenu(x, y);      // the bar; the page's keys have no menu
+                return;
             case Spot::Grip: {                      // the window's sizes
                 menu_ = Menu{};
                 for (const int percent : {75, 100, 125, 150, 175, 200}) {
@@ -13305,6 +13364,9 @@ class TapView final : public EditorSurface {
             case Action::Triplet:
                 plugin_.GridInWindow(plugin_.grid_denominator(), !plugin_.grid_triplet());
                 return;
+            case Action::ModWheel:
+                plugin_.ToggleModWheel();
+                break;
             case Action::ToggleTooltips:
                 plugin_.ToggleTooltips();
                 tip_at_ = 0;
