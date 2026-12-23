@@ -20,7 +20,8 @@ written from the owner's manual and from measurements of a related unit.
   the light Matrix and the pedal-style Vintage.
 - 90 factory presets, 12 demo performances and 90 user slots; a preset browser with search, types and favourites.
 - A/B compare, undo and redo with history, Mix Lock, solo, input and output meters.
-- Eight macro controls and an Expression parameter for the host, a pattern generator, a randomizer with locks, morph.
+- Eight macro controls and an Expression parameter that moves the macros you mark, a pattern generator, a randomizer
+  with locks, morph.
 - A MIDI input (VST3): an expression pedal on CC11 or CC4 plays Expression, CC1 Morph, CC20-27 the macros, and
   CC70 / CC71 or Program Change (Bank Select CC0: factory or user) call presets from a foot controller - nothing to
   set up. The mod wheel can be switched off Morph with a right click on its bar.

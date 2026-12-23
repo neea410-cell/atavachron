@@ -7,15 +7,18 @@ feedback, level, pan, filters and modulation, and can listen to the input or to 
 line: from a simple stereo echo to dense chorus clouds and long ambient trails.
 
 WHAT'S NEW IN 0.8.0 (since 0.6.0; 0.7 was not released)
-- Lines in time with the host. With Host sync on, the 16 rhythmic factory presets (Rhythm
-  Delay 1 - 5, 16-Beat, the multi-head tape echoes and others) play at the host's tempo,
-  pattern and all; without Host sync they sound as before. Pressing Host sync in the window
+- Lines in time with the host. With Host sync on - as in a new instance - the 16 rhythmic
+  factory presets (Rhythm Delay 1 - 5, 16-Beat, the multi-head tape echoes and others) play
+  at the host's tempo, pattern and all; without it they sound as before. Switching it on
   puts the delay times of the preset you hear on the nearest notes - one step of undo.
   Right-click Host sync for In time (delay times to notes) and Snap to grid (tap points to
   a 1/4 ... 1/64 grid, straight or triplet). A note too long for the delay memory at a slow
   tempo is halved until it fits, so the repeats stay in time. Right-click Time, Tap or
-  Speed for the note list or Milliseconds. The Tempo pedal of Rhythm Delay 1 - 5 changes
-  the tempo, x0.59 ... x1.68, as the hardware's did - the host's tempo with Host sync.
+  Speed for the note list or Milliseconds.
+- One Expression for every preset. It moves the macros marked EXP on the Macros page; click a
+  mark to set it or take it back. 25 presets start with one set, each preset has its own and
+  the project keeps them. Delay Time takes loops on notes from note to note - 1/8, 1/8 dotted,
+  1/4, 1/4 dotted, 1/2 -, loops in milliseconds smoothly.
 - MIDI pedal (VST3). An expression pedal on CC11 or CC4 moves Expression, CC1 moves Morph,
   CC20 - 27 move Control 1 - 8, and a button sending CC70 or CC71 with value n calls factory
   preset n+1 or user preset U(n+1). Program Change 0 - 89 calls them too: factory presets,
@@ -38,8 +41,10 @@ WHAT'S NEW IN 0.8.0 (since 0.6.0; 0.7 was not released)
   shows and saves its own names, not those of that computer's bank.
 - Different from 0.6: an unedited rhythmic factory preset follows the host's tempo when Host
   sync is on, also in an old project; a note longer than the memory is halved instead of cut.
-  Delay Time (C2, and the Delay Time and Tape Speed pedals) now moves a loop on a note too, as
-  one in milliseconds: a project with such a loop and Delay Time off its middle sounds different.
+  Delay Time (C2, Expression) now moves a loop on a note too, by notes: a project with such a
+  loop and Delay Time off its middle sounds different. The fixed pedals of 25 presets (Tape
+  Speed, Tempo, Tremolo Depth ...) gave way to EXP marks: a project with Expression automated
+  there sounds different off 50% - the toe now makes the delay longer, not the tape faster.
   Morph no longer moves the macro controls - they keep their own lanes. Host sync stays the
   plug-in's setting while Morph moves (0.6 took it from the end). Dragging the Morph bar or a
   sweep is no longer a step of undo, as with a knob in the host, and undo / redo never move
@@ -47,8 +52,8 @@ WHAT'S NEW IN 0.8.0 (since 0.6.0; 0.7 was not released)
 - While Morph moves, the instance needs more processor time (plan for up to twice; about a
   third more measured with every line changing); standing still it costs nothing.
 - Projects of earlier versions open with the same sound. A 0.8 project opens in 0.6 with all
-  that 0.6 knows: no Morph lane, a sweep in bars becomes the nearest seconds, Expression gets
-  its recipe back.
+  that 0.6 knows: no Morph lane, a sweep in bars becomes the nearest seconds, Expression has
+  its 0.6 pedals back.
 - Also: the user bank is safer when several instances or hosts write it (a lock, a .bak
   copy, conflicts are reported, see USER BANK BACKUP AND RECOVERY); the name, search and value
   fields have a caret, selection, Home / End; a new instance opens in Modern; an Audio Unit

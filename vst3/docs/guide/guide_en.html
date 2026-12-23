@@ -144,9 +144,9 @@ host, the macOS version, the Mac and what happened.</p>
       Time, Tap, Feedback, Level and Pan; drag any value in any direction – right or up increases.</li>
   <li><b>Balance it.</b> Set <span class="ui">Effect</span> and <span class="ui">Direct</span> at the bottom, and the
       overall <span class="ui">Output</span> at the top.</li>
-  <li><b>Play in time.</b> Press <span class="ui">Host sync</span> at the bottom to follow the project's tempo. The
-      rhythmic factory presets then play at the host's tempo, and in a preset of your own the delay times move to the
-      nearest notes (chapter 12).</li>
+  <li><b>Play in time.</b> <span class="ui">Host sync</span> at the bottom is on in a new instance: the rhythmic factory
+      presets play at the project's tempo. Switch it off for a tempo of the preset's own; right-click it to put any
+      preset on notes (chapter 12).</li>
   <li><b>Compare.</b> Press <span class="ui">B</span> to try a variation and <span class="ui">A</span> to go back.
       <kbd>Ctrl</kbd>+<kbd>Z</kbd> undoes any step.</li>
   <li><b>Save.</b> Right-click the preset name and choose <span class="ui">Save as ...</span>; pick a user slot and type a name.</li>
@@ -266,8 +266,8 @@ host, the macOS version, the Mac and what happened.</p>
 sets the loudness of this preset (−20 to +6 dB), and <b>Output</b> the loudness of all presets together.</p>
 <h3>Tempo and note values</h3>
 <p>Every preset has a <b>Tempo</b> (30–300 BPM). Time, Tap and Speed can be set as note values – 1/4, 1/8 dotted,
-1/16 triplet and 75 others – and then follow the tempo. Switch on <span class="ui">Host sync</span> to follow the
-host's tempo and transport instead; it is a setting of the plug-in, not of a preset. More in chapter 12.</p>
+1/16 triplet and 75 others – and then follow the tempo. With <span class="ui">Host sync</span> on – as in a new
+instance – that is the host's tempo and transport; it is a setting of the plug-in, not of a preset. More in chapter 12.</p>
 
 <h2 id="window"><span class="num">5</span>The window</h2>
 <p>The top row and the mix strip at the bottom are the same in every 1120-wide layout; the middle changes with the
@@ -521,19 +521,19 @@ as saved.</p>
   <li><span class="ui">Center</span> returns every macro to 50 % – the saved sound. Manual assignments are not touched.</li>
   <li>A control that is free shows <span class="ui">+ Map</span>: click the card to make it a macro, or press
       <span class="ui">Auto map</span> to fill all free controls at once. Right-click a card to unmap it.</li>
-  <li>Delay Time stretches each loop, on a note or in milliseconds; <span class="ui">Save as</span> keeps what you hear.</li>
+  <li>Delay Time moves loops on notes from note to note (chapter 12), others smoothly; <span class="ui">Save as</span> keeps what you hear.</li>
   <li>The macros are the host parameters Control 1–8, named after what they do.</li>
 </ul>
 <h3>Expression</h3>
 <p>The strip at the top of the Macros page is the host's <b>Expression</b> parameter – a pedal you can play or automate.
-25 Legacy presets have their own Expression recipe (Tape Speed, Reverb Time, Tempo and others); in any other preset,
-click the <span class="ui">EXP</span> tag of the macros Expression should move. At 50 % – double-click the strip – every
-preset sounds as saved. With the recipe <b>Tempo</b> the strip shows the factor on the tempo (chapter 12). A MIDI pedal
-plays Expression directly: chapter 13.</p>
-<p><span class="ui">→ Morph</span> in the strip lets Expression move Morph instead: heel at A, toe at B. Its recipe and tags
-rest meanwhile, and Morph's own lane is not heard – one source moves Morph. Without both Morph ends the switch changes nothing.
-The project keeps the switch; 0.6 opens such a project with Expression's recipe.</p>
-<figure class="panel"><img src="images/panel-expression.png" alt="Expression tags"><figcaption>A preset without a recipe: Feedback (C5) tagged for Expression; the other controls are free.</figcaption></figure>
+It moves the macros marked <span class="ui">EXP</span>, in every preset alike: click a card's mark to set it or to take it
+back. 25 presets start with one set – Delay Time in the rhythm delays and tape echoes, Rate in Rotary Chorus –, the others
+with none; each preset has its own marks, kept in the project. At 50 % – double-click the strip – every preset sounds as
+saved. A MIDI pedal plays Expression directly: chapter 13.</p>
+<p><span class="ui">→ Morph</span> in the strip lets Expression move Morph instead: heel at A, toe at B. Nothing jumps – Expression
+goes to where Morph stands. The EXP marks rest meanwhile, shown as outlines, and Morph's own lane and the mod wheel are not
+heard – one source moves Morph. Without both Morph ends the switch changes nothing. The project keeps it.</p>
+<figure class="panel"><img src="images/panel-expression.png" alt="Expression tags"><figcaption>Feedback (C5) marked for Expression; the other controls are free.</figcaption></figure>
 <h3>Routing</h3>
 <p>The Routing view shows the eight host controls the way the original hardware assigns them: each can move any one
 parameter of a tap or of the mix, between a lower and an upper limit. Right-click a parameter anywhere in the editor and
@@ -592,11 +592,12 @@ does not change them.</p>
 </table>
 <p>Tempo: the tempo the preset was made for. Fits from: the slowest tempo at which every loop fits the delay memory;
 below it a note is halved (see below).</p>
-<h3>The pedal on Tempo</h3>
-<p>In 61 6-Tap Multi Tap Delay and Rhythm Delay 1–5 Expression's recipe is <b>Tempo</b>: the pedal changes the tempo, ×0.59
-at the heel to ×1.68 at the toe, as the hardware's controller did – the host's tempo with Host sync, the preset's without.
-TEMPO keeps showing that tempo; the Expression strip shows the factor, the tip over TEMPO the tempo the echoes play at. Tape
-Speed, the Delay Time pedal and the Delay Time macro stretch the loop itself, on a note or in milliseconds.</p>
+<h3>Delay Time by notes</h3>
+<p>The Delay Time macro, and Expression where Delay Time is marked EXP, take loops on notes from note to note: from left to
+right – from heel to toe – half as long, 3/4, as saved, 1 1/2 times and twice as long, a fifth of the way each. A loop of 1/4
+goes 1/8, 1/8 dotted, 1/4, 1/4 dotted, 1/2; Time shows the note that plays. The whole pattern moves together and stays in
+time; a step too long for the delay memory is not taken. Loops in milliseconds move smoothly. The tempo itself is only the
+preset's or the host's.</p>
 <h3>Switching Host sync on</h3>
 <p>Pressing <span class="ui">Host sync</span> in the window puts the preset you hear in time: every loop still set in
 milliseconds becomes the nearest note at the preset's tempo – as <b>In time</b> does – and from then on follows the host.
