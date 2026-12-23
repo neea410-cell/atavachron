@@ -7413,21 +7413,14 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
                "of the host's (%s)",
                on_time, timings.c_str());
         // Expression -> Morph in the window (M13): the switch in the Macros page's EXPRESSION strip is a step of Undo
-        // and marks the project changed; Morph's text then says what moves it. Switched on, Morph goes where the pedal
-        // stands; Undo switches it off and - as no Undo moves Morph (variant 3) - leaves Morph there, the draft the
-        // blend there, as the bar shows; Redo brings the switch back.
+        // and marks the project changed; Morph's text then says what moves it. Switched on, Morph and the sound stay and
+        // Expression goes to where Morph stands (EX-01, 23.12.2026; before, Morph went to the pedal); Undo gives the
+        // project back as it was; Redo brings the switch back.
         ClickAt(child, 500, 71);                    // Macros
         const auto before_switch = plugin.State();
+        const double morph_before = morph_value();
+        const auto design_before = current_design();
         const int dirty_switch = handler.dirty;
-        ClickAt(child, 688, 111);                   // -> Morph
-        Steinberg_Vst_String128 morph_text = {}, expression_text = {};
-        controller->lpVtbl->getParamStringByValue(controller, kExpressionParameter + 1, 0.5, morph_text);
-        controller->lpVtbl->getParamStringByValue(controller, kExpressionParameter, 0.63, expression_text);
-        const auto switched_on = plugin.State();
-        const double morph_on = morph_value();
-        const auto design_on = current_design();
-        save("expression_morph.png");
-        const bool texts = Narrow(morph_text) == "by Expression" && Narrow(expression_text) == "Morph 63%";
         const auto same_design = [](const ud::Patch& one, const ud::Patch& other) {
             bool same = true;
             for (int b = 0; b < 8; ++b) {
@@ -7436,19 +7429,29 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
             }
             return same;
         };
+        ClickAt(child, 688, 111);                   // -> Morph
+        Steinberg_Vst_String128 morph_text = {}, expression_text = {};
+        controller->lpVtbl->getParamStringByValue(controller, kExpressionParameter + 1, 0.5, morph_text);
+        controller->lpVtbl->getParamStringByValue(controller, kExpressionParameter, 0.63, expression_text);
+        const auto switched_on = plugin.State();
+        const double morph_on = morph_value();
+        const auto design_on = current_design();
+        const bool stayed = morph_on == morph_before && same_design(design_on, design_before)
+            && controller->lpVtbl->getParamNormalized(controller, kExpressionParameter) == morph_on;
+        save("expression_morph.png");
+        const bool texts = Narrow(morph_text) == "by Expression" && Narrow(expression_text) == "Morph 63%";
         bool undone = switched_on != before_switch && handler.dirty > dirty_switch && ctrl_z(false);
         Steinberg_Vst_String128 undone_text = {};
         controller->lpVtbl->getParamStringByValue(controller, kExpressionParameter, 0.63, undone_text);
-        undone = undone && plugin.State() != switched_on && Narrow(undone_text) != "Morph 63%" && morph_value() == morph_on
-            && same_design(current_design(), design_on);
+        undone = undone && plugin.State() == before_switch && Narrow(undone_text) != "Morph 63%" && morph_value() == morph_on;
         const bool step = undone && ctrl_z(true) && plugin.State() == switched_on;
         ClickAt(child, 688, 111);                   // off again
         const bool off = plugin.State() != switched_on;
         ClickAt(child, 798, 72);                    // back to Morph
-        Report(texts && step && off,
-               "M13 Expression -> Morph in the window: Morph \"%s\", Expression \"%s\" %d; one step of Undo that marks the project "
-               "changed %d; off again %d",
-               Narrow(morph_text).c_str(), Narrow(expression_text).c_str(), texts, step, off);
+        Report(texts && stayed && step && off,
+               "M13 Expression -> Morph in the window: Morph \"%s\", Expression \"%s\" %d; Morph and the sound stay, Expression goes "
+               "there %d; one step of Undo that marks the project changed and gives it back %d; off again %d",
+               Narrow(morph_text).c_str(), Narrow(expression_text).c_str(), texts, stayed, step, off);
         controller->lpVtbl->setComponentHandler(controller, nullptr);
         plugin.RecallState(at_start);
         feed();
@@ -11731,6 +11734,165 @@ void CheckMorphWindow(Module& module, HostContext& host) {
 #endif
 
 #if defined(_WIN32)
+/// The author's report of 23.12.2026 on 0.8 in Cubase 16 (EX-01, EX-02), in Modern, a host that gives the window's edits to
+/// process(). EX-01: the key "-> Morph" of the EXPRESSION strip changes no sound - Expression goes to where Morph stands,
+/// in one gesture, and Morph stays; Undo gives everything back, Redo the same again; switched off by the key, Expression
+/// goes to its middle and Morph stays. Before, Morph jumped to where the pedal stood - from A to 50 %, with B's routing - and
+/// neither Undo nor the key brought A back. EX-02: in a preset with a pedal of its own (the sheet's 25) all eight EXP
+/// marks are there; a click on one maps no macro and changes nothing; while Expression moves Morph no mark is lit.
+void CheckExpressionSwitch(Module& module, HostContext& host, const Paths& paths) {
+    const ud::Patch a = ud::kPedalPatches.patch[PlaceOfName("011")];
+    const ud::Patch b = ud::kPedalPatches.patch[PlaceOfName("712")];
+    const Stereo music = TestSound(48000.0, 1.0);
+    constexpr Steinberg_Vst_ParamID kMorph = kExpressionParameter + 1;
+    const auto value = [](MorphWindow& window, Steinberg_Vst_ParamID id) {
+        return window.plugin.controller->lpVtbl->getParamNormalized(window.plugin.controller, id);
+    };
+    // One run: Morph at `position`, the key pressed `presses` times, then the host's Expression and the music.
+    struct Run {
+        bool open = false, one_gesture = false;
+        double morph = -1.0, expression = -1.0;
+        std::vector<unsigned char> state;
+        Stereo out;
+    };
+    const auto run = [&](float position, int presses) {
+        Run result;
+        MorphWindow window;
+        if (window.Open(module, host, MorphStateBytes(712, a, b, position))) {
+            result.open = true;
+            window.Play(music, position, kMorph);       // Morph's lane at its place: the blend holds the sound
+            ClickAt(window.child, 500, 71);             // Macros
+            window.handler.Forget();
+            for (int press = 0; press < presses; ++press) {
+                ClickAt(window.child, 688, 111);        // -> Morph
+                window.Play(music, value(window, kExpressionParameter), kExpressionParameter);
+            }
+            result.one_gesture = window.handler.begun == presses && window.handler.ended == presses && window.handler.in_order;
+            if (presses == 0) window.Play(music, value(window, kExpressionParameter), kExpressionParameter);
+            if (presses == 1) window.Play(music);       // as long as the run of two
+            if (presses == 0) window.Play(music);
+            Pump(100);
+            result.morph = window.Morph();
+            result.expression = value(window, kExpressionParameter);
+            result.state = window.plugin.State();
+            result.out = window.Play(music);
+        }
+        window.Close();
+        return result;
+    };
+    int on_right = 0, off_right = 0;
+    std::string seen;
+    for (const float position : {0.0f, 0.3f, 1.0f}) {
+        const Run never = run(position, 0), on = run(position, 1), off = run(position, 2);
+        const auto same = [&](const Run& one) {
+            return one.open && one.morph == static_cast<double>(position) && one.out.size() > 0 && Compare(one.out, never.out).samples == 0;
+        };
+        on_right += same(on) && on.one_gesture && on.expression == static_cast<double>(position) ? 1 : 0;
+        off_right += same(off) && off.one_gesture && off.expression == 0.5 ? 1 : 0;
+        char line[96];
+        std::snprintf(line, sizeof(line), " %.1f: on %.2f/%.2f off %.2f/%.2f", static_cast<double>(position), on.morph, on.expression, off.morph, off.expression);
+        seen += line;
+    }
+    Report(on_right == 3 && off_right == 3,
+           "EX-01 the key -> Morph, Morph at 0, 30 and 100 %%: pressed, Morph stays and Expression goes there in one gesture, the bits "
+           "of no press (%d/3); pressed again, Morph stays and Expression goes to 50 %%, the same bits (%d/3) - Morph/Expression%s",
+           on_right, off_right, seen.c_str());
+
+    // Undo and Redo, the wheel, and a switch without two ends.
+    {
+        bool undone = false, redone = false, wheel_rests = false, wheel_back = false, alone = false;
+        MorphWindow window;
+        if (window.Open(module, host, MorphStateBytes(712, a, b, 0.0f))) {
+            ClickAt(window.child, 500, 71);
+            const auto before = window.plugin.State();
+            ClickAt(window.child, 688, 111);
+            const auto on = window.plugin.State();
+            window.Undo();
+            undone = window.plugin.State() == before && value(window, kExpressionParameter) == 0.5 && window.Morph() == 0.0;
+            window.Redo();
+            redone = window.plugin.State() == on && on != before && value(window, kExpressionParameter) == 0.0 && window.Morph() == 0.0;
+            window.Play(music, 0.8, kMorph);            // the wheel, while Expression moves Morph
+            Pump(100);
+            wheel_rests = window.Morph() == 0.0;
+            ClickAt(window.child, 688, 111);
+            window.Play(music, 0.8, kMorph);
+            Pump(100);
+            const bool up = std::fabs(window.Morph() - 0.8) < 1e-6;
+            window.Play(music, 0.0, kMorph);
+            Pump(100);
+            wheel_back = up && window.Morph() == 0.0;
+        }
+        window.Close();
+        MorphWindow bare;
+        if (bare.Open(module, host, StateBytes(712, false, 0))) {
+            ClickAt(bare.child, 500, 71);
+            bare.handler.Forget();
+            ClickAt(bare.child, 688, 111);
+            alone = bare.handler.performed == 0 && value(bare, kExpressionParameter) == 0.5;
+        }
+        bare.Close();
+        Report(undone && redone && wheel_rests && wheel_back && alone,
+               "EX-01 Undo of the key gives the project back byte for byte, Expression at 50 %% and Morph at A (%d), Redo the switch "
+               "again (%d); Morph's lane, the mod wheel, rests while it is on (%d) and brings A back when it is off (%d); without "
+               "two ends Expression stays where it is (%d)", undone, redone, wheel_rests, wheel_back, alone);
+    }
+
+    // The marks: a mark is there when its place on the card is not plain; lit when it is filled.
+    {
+        const auto tag = [](int card) { return POINT{452 + 12 + 159 * (card % 4) + 151 - 29, 53 + 79 + 115 * (card / 4) + 13}; };
+        const auto marks = [&](HWND child, unsigned& lit) {
+            const Picture picture = PictureOf(child, false);
+            int there = 0;
+            lit = 0;
+            for (int card = 0; card < 8; ++card) {
+                const POINT at = tag(card);
+                const COLORREF paper = ColourAt(picture, at.x, at.y + 14);     // the card under the mark
+                int other = 0;
+                for (int x = -20; x <= 20; ++x) other += ColourAt(picture, at.x + x, at.y) != paper ? 1 : 0;
+                there += other > 4 ? 1 : 0;
+                if (ColourAt(picture, at.x - 15, at.y - 5) != paper && ColourAt(picture, at.x + 14, at.y + 4) != paper) lit |= 1u << card;
+            }
+            return there;
+        };
+        int there_own = 0, there_led = 0, there_free = 0;
+        unsigned lit_own = 0, lit_led = 0, lit_free = 0;
+        bool no_change = false, tagged = false;
+        MorphWindow window;
+        if (window.Open(module, host, MorphStateBytes(712, a, b, 0.0f))) {
+            ClickAt(window.child, 500, 71);
+            there_own = marks(window.child, lit_own);
+            const auto before = window.plugin.State();
+            for (const int card : {1, 0, 6}) ClickAt(window.child, tag(card).x, tag(card).y);
+            no_change = window.plugin.State() == before;
+            const Picture own = PictureOf(window.child, false);
+            png::WriteRgb(paths.folder + "\\expression_own_pedal.png", own.rgb.data(), own.width, own.height);
+            ClickAt(window.child, 688, 111);
+            there_led = marks(window.child, lit_led);
+            const Picture led = PictureOf(window.child, false);
+            png::WriteRgb(paths.folder + "\\expression_moves_morph.png", led.rgb.data(), led.width, led.height);
+            ClickAt(window.child, 798, 72);             // the Morph page says what moves Morph
+            const Picture page = PictureOf(window.child, false);
+            png::WriteRgb(paths.folder + "\\morph_by_expression.png", page.rgb.data(), page.width, page.height);
+        }
+        window.Close();
+        MorphWindow plain;
+        if (plain.Open(module, host, StateBytes(11, false, 0))) {
+            ClickAt(plain.child, 500, 71);
+            const auto before = plain.plugin.State();
+            ClickAt(plain.child, tag(4).x, tag(4).y);
+            tagged = plain.plugin.State() != before;
+            there_free = marks(plain.child, lit_free);
+        }
+        plain.Close();
+        Report(there_own == 8 && lit_own == 2u && no_change && there_led == 8 && lit_led == 0u && tagged && there_free == 8 && lit_free == 16u,
+               "EX-02 the EXP marks: 712, with a pedal of its own, shows %d of 8, lit %#x (Delay Time: 0x2), and clicks on them change "
+               "nothing (%d); while Expression moves Morph %d of 8, lit %#x (none); in 011, without one, a click lights a mark (%d): %d of "
+               "8, lit %#x", there_own, lit_own, no_change, there_led, lit_led, tagged, there_free, lit_free);
+    }
+}
+#endif
+
+#if defined(_WIN32)
 /// The item in the window (M14): in each layout a right click on Morph's bar opens a menu of one line, ticked; a click on
 /// it lets CC1 go - the host told, the project marked changed, one step of Undo that Ctrl+Z and Ctrl+Shift+Z go through,
 /// each told -, the sound's state and the bank untouched. In Modern then: Capture A, Use A/B's neighbours Clear and a demo,
@@ -12019,7 +12181,7 @@ int main(int count, char** arguments) {
     }
 #endif
     if (count < 3) {
-        std::printf("vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe> | --check-recall | --check-morph | --check-shared-window | --check-sync-menu | --check-value-notes | --check-tempo-shown | --check-midi | --check-midi-steps | --check-tempo-factor]\n"
+        std::printf("vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe> | --check-recall | --check-morph | --check-shared-window | --check-sync-menu | --check-value-notes | --check-tempo-shown | --check-midi | --check-midi-steps | --check-tempo-factor | --check-expression-switch]\n"
                     "vst3_check unseen <file for what it prints> <program> [its arguments ...]\n");
         return 2;
     }
@@ -12119,6 +12281,10 @@ int main(int count, char** arguments) {
 #endif
             return module.Unload() && !checks_failed ? 0 : 1;
         }
+        if (count == 4 && std::string(arguments[3]) == "--check-expression-switch") {
+            CheckExpressionSwitch(module, host, paths);
+            return module.Unload() && !checks_failed ? 0 : 1;
+        }
         if (count == 4 && std::string(arguments[3]) == "--check-sync-menu") {
             CheckSyncMenu(module, host, paths);
             return module.Unload() && !checks_failed ? 0 : 1;
@@ -12185,6 +12351,7 @@ int main(int count, char** arguments) {
         CheckMidiSteps(module, host);
         CheckMidiWindow(module, host);
         CheckModWheelMenu(module, host, paths);
+        CheckExpressionSwitch(module, host, paths);
         CheckTempoFactor(module, host);
 #else
         // Linux and macOS: everything that does not drive the Win32 window
