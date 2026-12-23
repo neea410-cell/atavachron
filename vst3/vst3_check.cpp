@@ -1995,8 +1995,8 @@ void CheckState(Module& module, HostContext& host) {
     Stream kept;
     const bool written = first.component->lpVtbl->getState(first.component, kept.AsStream()) == Steinberg_kResultOk;
     // The fourth version: the third's twenty-four bytes (LEVEL: -35 tenths of a decibel), eight controls assigned to
-    // nothing, no patch edited; Host sync on, as a new instance has it (0.8, decision 24).
-    const bool as_described = kept.bytes == StateBytes(221, true, -35, std::vector<ControlBytes>(8), {}, 6, 404, {}, true);
+    // nothing, no patch edited.
+    const bool as_described = kept.bytes == StateBytes(221, true, -35);
     // ... and the other plug-in takes them.
     kept.at = 0;
     const bool taken = second.component->lpVtbl->setState(second.component, kept.AsStream()) == Steinberg_kResultOk;
@@ -8903,9 +8903,9 @@ void CheckExpressionNotes(Module& module, HostContext& host) {
                sync ? "with Host sync, the host at 120" : "without Host sync, the preset at 130", right, stops, heard.c_str(), text.c_str());
     }
 
-    // SY-01 (decision 24): a new instance follows the host's tempo - Host sync is on from the start; a project keeps its own.
-    // 712, the host at 90: the new instance plays the bits of the project with Host sync, not of the one without; where the
-    // host gives no tempo, the preset's own - the bits of the project without Host sync.
+    // SY-01 (decision 24, as the author settled it on 23.12.2026): a new instance plays the preset's own tempo - Host sync is
+    // off until it is switched on, the click that puts a preset in time; a project keeps its own. 712, the host at 90: the new
+    // instance plays the bits of the project without Host sync, not of the one with it.
     {
         const Stereo music = TestSound(rate, 2.0);
         const auto play = [&](const std::vector<unsigned char>* state, double host_bpm, bool* saved_sync) {
@@ -8938,15 +8938,13 @@ void CheckExpressionNotes(Module& module, HostContext& host) {
         };
         const auto on = StateBytes(11, false, 0, std::vector<ControlBytes>(8), {}, 6, 404, {}, true);
         const auto off = StateBytes(11, false, 0, std::vector<ControlBytes>(8), {}, 6, 404, {}, false);
-        bool new_saves = false, on_saves = false, off_saves = true;
+        bool new_saves = true, on_saves = false, off_saves = true;
         const Stereo fresh = play(nullptr, 90.0, &new_saves), synced = play(&on, 90.0, &on_saves), own = play(&off, 90.0, &off_saves);
-        const Stereo fresh_alone = play(nullptr, 0.0, nullptr), own_alone = play(&off, 0.0, nullptr);
-        const bool follows = fresh.size() > 0 && Compare(fresh, synced).samples == 0 && Compare(fresh, own).samples > 0;
-        const bool alone_ok = fresh_alone.size() > 0 && Compare(fresh_alone, own_alone).samples == 0;
-        Report(follows && alone_ok && new_saves && on_saves && !off_saves,
-               "SY-01 a new instance follows the host: 712 at the host's 90 plays the bits of a project with Host sync, not of one without "
-               "(%d), and saves it on (%d); a project keeps its own, on (%d) or off (%d); a host without a tempo: the preset's own (%d)",
-               follows, new_saves, on_saves, !off_saves, alone_ok);
+        const bool its_own = fresh.size() > 0 && Compare(fresh, own).samples == 0 && Compare(fresh, synced).samples > 0;
+        Report(its_own && !new_saves && on_saves && !off_saves,
+               "SY-01 a new instance has Host sync off: 712 at the host's 90 plays the bits of a project without it, not of one with it "
+               "(%d), and saves it off (%d); a project keeps its own, on (%d) or off (%d)",
+               its_own, !new_saves, on_saves, !off_saves);
     }
 
     // Every factory preset as the factory has it, without Host sync: the pedal at the heel and at the toe.

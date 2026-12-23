@@ -7190,7 +7190,7 @@ class Plugin {
     // The user-interface thread's.
     bool initialized_ = false;
     CompareState compare_;
-    bool sync_base_ = true;                         // Host sync, the project's own: on in a new instance (decision 24)
+    bool sync_base_ = false;                        // Host sync, the project's own: off in a new instance (decision 24)
     std::vector<EditStep> history_;
     std::size_t cursor_ = 0;
     unsigned history_revision_ = 0;
@@ -7261,7 +7261,7 @@ class Plugin {
     TapMonitor tap_monitor_;                        // audio thread
     std::atomic<std::uint32_t> blocks_played_{0};   // counts process(): the window sees by it that sound runs
     std::atomic<int> sample_rate_{48000};
-    std::atomic<bool> sync_host_{true};             // Sync to host: the window's switch, the audio thread's to follow
+    std::atomic<bool> sync_host_{false};            // Sync to host: the window's switch, the audio thread's to follow
     std::atomic<float> host_bpm_{0.0f};             // the host's tempo as the audio thread saw it last; 0: none
     std::atomic<float> host_bar_quarters_{0.0f};    // ... and the quarter notes of its bar; 0: no time signature
     Latch latch_;
