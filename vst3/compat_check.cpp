@@ -537,7 +537,8 @@ int main(int count, char** arguments) {
            "the project does not carry sound otherwise (%zu samples differ) - the documented limit",
            SameBits(by_old, with_bank), apart.samples);
 
-    // ---- U01: a new instance, as a host makes one (no view state): the parameters, the state and the sound of 0.6.0's ------
+    // ---- U01: a new instance, as a host makes one (no view state): the parameters, the state and the sound of 0.6.0's - but
+    // Host sync, on from the start since 0.8 (the author's decision 24): the state's last number, 1 for 0 -----------------------
     {
         struct Fresh {
             std::vector<double> values;
@@ -563,10 +564,14 @@ int main(int count, char** arguments) {
         };
         const Fresh by_candidate = fresh_of(candidate), by_060 = fresh_of(v060);
         const bool same_values = by_candidate.values.size() == 12 && by_candidate.values == by_060.values;
-        const bool same_state = !by_candidate.state.empty() && by_candidate.state == by_060.state;
+        auto with_sync = by_060.state;
+        const bool sync_off = with_sync.size() > 8 && TakeNumber(with_sync.data() + with_sync.size() - 8) == 4
+            && TakeNumber(with_sync.data() + with_sync.size() - 4) == 0;
+        if (sync_off) with_sync[with_sync.size() - 4] = 1;
+        const bool same_state = sync_off && by_candidate.state == with_sync;
         Report(same_values && same_state && SameBits(by_candidate.sound, by_060.sound),
                "U01 a new instance as 0.6.0's: the 12 parameters 0.6.0 has - patch, LEVEL, bypass, the controls, Expression - the same (%d), "
-               "the same state bytes (%d), 3 s of the test sound the same bits (%d)",
+               "the same state bytes but Host sync, on (%d), 3 s of the test sound the same bits (%d)",
                same_values, same_state, SameBits(by_candidate.sound, by_060.sound));
     }
 

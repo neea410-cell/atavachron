@@ -1995,8 +1995,8 @@ void CheckState(Module& module, HostContext& host) {
     Stream kept;
     const bool written = first.component->lpVtbl->getState(first.component, kept.AsStream()) == Steinberg_kResultOk;
     // The fourth version: the third's twenty-four bytes (LEVEL: -35 tenths of a decibel), eight controls assigned to
-    // nothing, no patch edited.
-    const bool as_described = kept.bytes == StateBytes(221, true, -35);
+    // nothing, no patch edited; Host sync on, as a new instance has it (0.8, decision 24).
+    const bool as_described = kept.bytes == StateBytes(221, true, -35, std::vector<ControlBytes>(8), {}, 6, 404, {}, true);
     // ... and the other plug-in takes them.
     kept.at = 0;
     const bool taken = second.component->lpVtbl->setState(second.component, kept.AsStream()) == Steinberg_kResultOk;
@@ -12000,7 +12000,8 @@ void CheckExpressionSwitch(Module& module, HostContext& host, const Paths& paths
                both.c_str(), plain.c_str(), tagged.c_str(), back.c_str(), lit[4], kept_first.c_str(), kept_other.c_str());
 
         // At once, in what plays: the pedal at the toe, Delay Time's mark clicked in the window - another sound than without.
-        const auto live = [&](bool clicked) {
+        // And Undo of it as well.
+        const auto live = [&](bool clicked, bool undo) {
             MorphWindow playing;
             Stereo out;
             if (playing.Open(module, host, StateBytes(712, false, 0))) {
@@ -12008,15 +12009,29 @@ void CheckExpressionSwitch(Module& module, HostContext& host, const Paths& paths
                 playing.Play(music, 1.0, kExpressionParameter);
                 if (clicked) click(playing.child, 1);
                 out = playing.Play(music);
+                if (undo) playing.Undo();
+                const Stereo after = playing.Play(music);
+                out.left.insert(out.left.end(), after.left.begin(), after.left.end());
+                out.right.insert(out.right.end(), after.right.begin(), after.right.end());
             }
             playing.Close();
             return out;
         };
-        const Stereo live_clicked = live(true), live_not = live(false);
-        const auto live_apart = Compare(live_clicked, live_not);
-        Report(live_clicked.size() > 0 && live_apart.samples > 0,
-               "EX-02 712 playing, the pedal at the toe: the click on Delay Time's mark is heard at once (%zu samples apart from no click)",
-               live_apart.samples);
+        const auto apart_from = [&](const Stereo& one, const Stereo& other, std::size_t from, std::size_t to) {
+            std::size_t samples = 0;
+            for (std::size_t n = from; n < to && n < one.size() && n < other.size(); ++n) {
+                samples += one.left[n] != other.left[n] || one.right[n] != other.right[n] ? 1 : 0;
+            }
+            return samples;
+        };
+        const Stereo live_clicked = live(true, false), live_not = live(false, false), live_undone = live(true, true);
+        const std::size_t half = music.size();
+        const std::size_t heard = apart_from(live_clicked, live_not, 0, half), undone_before = apart_from(live_clicked, live_undone, 0, half);
+        const std::size_t undone_heard = apart_from(live_clicked, live_undone, half, 2 * half);
+        Report(live_clicked.size() == 2 * half && heard > 0 && undone_before == 0 && undone_heard > 0,
+               "EX-02 712 playing, the pedal at the toe: the click on Delay Time's mark is heard at once (%zu samples apart from no click), "
+               "Undo of it too (%zu apart from no Undo, %zu before it)",
+               heard, undone_heard, undone_before);
 
         // While Expression moves Morph: outlines, clicks still count.
         int there_led = 0, there_after = 0;
