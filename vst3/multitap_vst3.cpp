@@ -10558,7 +10558,7 @@ class TapView final : public EditorSurface {
             int x, y, w, h;
         };
         static constexpr Part full[5] = {{4, 4, 25, 18}, {2, 25, 125, 18}, {6, 43, 50, 17}, {72, 43, 50, 17}, {6, 64, 117, 19}};
-        static constexpr Part compact[5] = {{4, 4, 24, 17}, {1, 23, 70, 18}, {2, 42, 29, 16}, {41, 42, 29, 16}, {4, 63, 64, 19}};
+        static constexpr Part compact[5] = {{4, 4, 24, 17}, {0, 23, 72, 18}, {2, 42, 29, 16}, {41, 42, 29, 16}, {4, 63, 64, 19}};
         const Part& at = Wide ? full[part] : compact[part];
         return InStrip(kMargin + kStripPitch * control + at.x, kStripPage + at.y, at.w, at.h);
     }

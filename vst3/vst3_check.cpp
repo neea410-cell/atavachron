@@ -2604,7 +2604,7 @@ struct StripPlaces {
             static const Area parts[5] = {{4, 4, 29, 22}, {2, 25, 127, 43}, {6, 43, 56, 60}, {72, 43, 122, 60}, {6, 64, 123, 83}};
             return at(left + parts[part].left, high + parts[part].top, parts[part].width(), parts[part].height());
         }
-        static const Area parts[5] = {{4, 4, 28, 21}, {1, 23, 71, 41}, {2, 42, 31, 58}, {41, 42, 70, 58}, {4, 63, 68, 82}};
+        static const Area parts[5] = {{4, 4, 28, 21}, {0, 23, 72, 41}, {2, 42, 31, 58}, {41, 42, 70, 58}, {4, 63, 68, 82}};
         return at(left + parts[part].left, high + parts[part].top, parts[part].width(), parts[part].height());
     }
 
