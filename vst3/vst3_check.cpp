@@ -2542,6 +2542,144 @@ void CheckOddCalls(Module& module, HostContext& host) {
            "silence in, silence out, and the host is told so for the channels it brought; with sound it is told there is some");
 }
 
+// ---- the strip under the window (0.8, UI-03 and UI-04): where its parts are ----------------------------------------------------
+
+struct Place {
+    int x = 0, y = 0;
+};
+struct Area {
+    int left = 0, top = 0, right = 0, bottom = 0;
+    int width() const { return right - left; }
+    int height() const { return bottom - top; }
+    Place middle() const { return {(left + right) / 2, (top + bottom) / 2}; }
+};
+
+/// Where things are at 100 %, written down here apart from the plug-in: the layouts by their numbers - 0 Compact, 1 Wide,
+/// 2 Matrix, 3 Modern, 4 Vintage - and the strip's six tabs - 0 Macros, 1 Patterns, 2 Randomize, 3 Morph, 4 Demos, 5 Routing.
+struct StripPlaces {
+    unsigned mode;
+    bool over = false;                              // no room from the host: the strip lies over the layout's lower part
+    static constexpr int kTabs = 6;
+    bool wide() const { return mode != 0; }
+    int width() const { return wide() ? 1120 : 628; }
+    int top() const { return wide() ? 700 : 608; }              // the layout's height, where the strip begins
+    int height() const { return wide() ? 138 : 163; }
+    int from() const { return over ? top() - height() : top(); }
+    int margin() const { return wide() ? 16 : 12; }
+    Area at(int left, int down, int wide_by, int high) const { return {left, from() + down, left + wide_by, from() + down + high}; }
+    Area whole() const { return at(0, 0, width(), height()); }
+
+    Place button() const {
+        static const Place places[5] = {{516, 22}, {936, 30}, {932, 31}, {938, 31}, {892, 44}};
+        return places[mode];
+    }
+    /// The arrow that opens the strip, in the layout's lower margin, left of the grip; and the one that closes it.
+    Area arrow() const { return wide() ? Area{1060, 685, 1090, 698} : Area{578, 597, 608, 607}; }
+    Area close() const { return wide() ? at(1078, 8, 26, 25) : at(590, 8, 26, 25); }
+    Area tab(int page) const { return wide() ? at(428 + 82 * page, 8, 79, 25) : at(12 + 101 * page, 38, 98, 24); }
+    Area expression_strip() const { return wide() ? at(16, 8, 404, 25) : at(12, 8, 356, 25); }
+    Area expression_label() const { return at(wide() ? 24 : 20, 8, 78, 25); }
+    Area expression_name() const { return at(wide() ? 104 : 100, 8, wide() ? 98 : 94, 25); }
+    Area expression_bar() const { return wide() ? at(208, 8, 164, 25) : at(200, 8, 126, 25); }
+    Area expression_value() const { return wide() ? at(374, 8, 42, 25) : at(328, 8, 38, 25); }
+    Place expression(double share) const {
+        const Area bar = expression_bar();
+        return {bar.left + static_cast<int>(share * bar.width()), bar.middle().y};
+    }
+
+    // Macros and Routing: eight cards in a row.
+    int first() const { return wide() ? 41 : 69; }              // the page, under the head
+    Area auto_map() const { return wide() ? at(926, 8, 72, 25) : at(376, 8, 78, 25); }
+    Area center() const { return wide() ? at(1002, 8, 72, 25) : at(460, 8, 78, 25); }
+    int card_left(int card) const { return wide() ? 16 + 137 * card : 12 + 76 * card; }
+    int card_width() const { return wide() ? 129 : 72; }
+    Area card_box(int card) const { return at(card_left(card), first(), card_width(), 88); }
+    Place card(int card) const { return {card_left(card) + card_width() / 2, from() + first() + 51}; }
+    Place number(int card) const { return {card_left(card) + card_width() / 2, from() + first() + 72}; }
+    Place mark(int card) const { return {card_left(card) + card_width() - (wide() ? 29 : 20), from() + first() + 13}; }
+    /// A control's card in Routing: 0 its number, 1 what it moves, 2 and 3 its two ends, 4 its bar.
+    Area control(int card, int part) const {
+        const int left = card_left(card), high = first();
+        if (wide()) {
+            static const Area parts[5] = {{4, 4, 29, 22}, {2, 25, 127, 43}, {6, 43, 56, 60}, {72, 43, 122, 60}, {6, 64, 123, 83}};
+            return at(left + parts[part].left, high + parts[part].top, parts[part].width(), parts[part].height());
+        }
+        static const Area parts[5] = {{4, 4, 28, 21}, {1, 23, 71, 41}, {2, 42, 31, 58}, {41, 42, 70, 58}, {4, 63, 68, 82}};
+        return at(left + parts[part].left, high + parts[part].top, parts[part].width(), parts[part].height());
+    }
+
+    /// Patterns: 0..5 the shapes, 6..8 short, mid and long, 9..11 the width, 12 Apply.
+    Area pattern(int key) const {
+        if (wide()) {
+            if (key < 6) return at(16 + 122 * (key % 3), 42 + 30 * (key / 3), 119, 27);
+            if (key < 12) return at(396 + 60 * (key % 3), key < 9 ? 42 : 72, 57, 27);
+            return at(1006, 42, 98, 87);
+        }
+        if (key < 6) return at(12 + 101 * key, 69, 98, 23);
+        if (key < 9) return at(12 + 67 * (key - 6), 95, 64, 23);
+        if (key < 12) return at(226 + 67 * (key - 9), 95, 64, 23);
+        return at(440, 95, 176, 23);
+    }
+    Area preview() const { return wide() ? at(590, 41, 407, 88) : at(12, 120, 604, 37); }
+
+    /// Randomize: how far (0 Subtle, 1 Musical, 2 Bold), Lock all, Unlock all, Values..., Randomize, a value's lock in all
+    /// taps, a tap's lock of all values.
+    Area intensity(int key) const { return wide() ? at(16 + 82 * key, 42, 79, 26) : at(12 + 67 * key, 69, 64, 24); }
+    Area lock_all() const { return wide() ? at(660, 42, 89, 26) : at(222, 69, 81, 24); }
+    Area unlock_all() const { return wide() ? at(752, 42, 89, 26) : at(306, 69, 81, 24); }
+    Area values() const { return wide() ? at(844, 42, 89, 26) : at(390, 69, 81, 24); }
+    Area randomize() const { return wide() ? at(948, 42, 156, 26) : at(480, 69, 136, 24); }
+    Area lock_value(int row) const {
+        const int left = wide() ? 112 : 12, all = wide() ? 995 : 607;
+        return at(left + all * row / 9, wide() ? 73 : 100, all * (row + 1) / 9 - all * row / 9 - 3, wide() ? 25 : 24);
+    }
+    Area lock_tap(int tap) const {
+        const int left = wide() ? 112 : 12, all = wide() ? 995 : 607;
+        return at(left + all * tap / 8, wide() ? 103 : 131, all * (tap + 1) / 8 - all * tap / 8 - 3, wide() ? 25 : 24);
+    }
+    /// The table behind Values..., in the panel at its place under the Macros button: row 0 the taps' numbers, 1..9 the
+    /// values; column 0 the values' names, 1..8 the taps.
+    int panel_left() const { return wide() ? 452 : 28; }
+    int panel_top() const { return mode == 4 ? 72 : wide() ? 54 : 42; }
+    int panel_width() const { return wide() ? 652 : 588; }
+    static constexpr int kPanelHeight = 300;
+    Area panel() const { return {panel_left(), panel_top(), panel_left() + panel_width(), panel_top() + kPanelHeight}; }
+    Area panel_close() const { return {panel_left() + panel_width() - 22, panel_top() + 5, panel_left() + panel_width() - 6, panel_top() + 21}; }
+    Area cell(int row, int column) const {
+        const int pitch = (panel_width() - 119) / 8, left = panel_left() + (column ? 107 + (column - 1) * pitch : 12);
+        const int down = panel_top() + 45 + 22 * row;
+        return {left, down, left + (column ? pitch - 2 : 93), down + 20};
+    }
+
+    /// Morph: 0, 1 Capture A and B; 2 Use A/B; 3 Clear; 4..6 the switches; 7..9 0.5, 2 and 8 s; 10 the bar; 11, 12 To A
+    /// and To B; 13 Stop; 14..17 1, 2, 4 and 8 bars.
+    Area morph(int key) const {
+        const int time = key < 10 ? key - 7 : key - 11, way = key == 11 ? 0 : key == 13 ? 1 : 2;
+        if (wide()) {
+            if (key < 2) return at(key ? 604 : 16, 42, 131, 27);
+            if (key < 4) return at(key == 2 ? 16 : 83, 100, 64, 27);
+            if (key < 7) return at(300 + 97 * (key - 4), 100, 94, 27);
+            if (key == 10) return at(164, 42, 424, 31);
+            if (key >= 11 && key <= 13) return at(750 + 119 * way, 100, 116, 27);
+            return at(750 + 51 * time, 59, 48, 26);
+        }
+        if (key < 2) return at(key ? 515 : 12, 69, 101, 25);
+        if (key < 4) return at(key == 2 ? 12 : 81, 111, 66, 22);
+        if (key < 7) return at(160 + 76 * (key - 4), 111, 73, 22);
+        if (key == 10) return at(126, 69, 376, 25);
+        if (key >= 11 && key <= 13) return at(402 + 72 * way, 111, 70, 22);
+        return at(64 + 79 * time, 135, 76, 22);
+    }
+    Place bar(double share) const {
+        const Area track = morph(10);
+        return {track.left + static_cast<int>(share * track.width() + 0.5), track.middle().y};
+    }
+
+    Area demo(int index) const {
+        return wide() ? at(16 + 182 * (index % 6), 41 + 45 * (index / 6), 178, 42) : at(12 + 152 * (index % 4), 69 + 30 * (index / 4), 148, 27);
+    }
+};
+
 // ---- checks: the window ----------------------------------------------------------------------------------------------------
 
 #if defined(_WIN32)
@@ -2762,49 +2900,70 @@ void RightClickAt(HWND window, int x, int y) {
     SendMessageW(window, WM_RBUTTONUP, 0, MAKELPARAM(x, y));
 }
 
-// ---- the macros' strip under the window (0.8, UI-03): where its parts are ------------------------------------------------------
+void ClickAt(HWND window, Place at) { ClickAt(window, at.x, at.y); }
+void ClickAt(HWND window, Area at) { ClickAt(window, at.middle()); }
+void RightClickAt(HWND window, Place at) { RightClickAt(window, at.x, at.y); }
+void DragFrom(HWND window, Place from, Place to) { DragFrom(window, from.x, from.y, to.x, to.y); }
 
-/// Where things are at 100 %: the layouts by their numbers - 0 Compact, 1 Wide, 2 Matrix, 3 Modern, 4 Vintage.
-struct StripPlaces {
-    unsigned mode;
-    bool wide() const { return mode != 0; }
-    int width() const { return wide() ? 1120 : 628; }
-    int top() const { return wide() ? 700 : 608; }              // the layout's height, where the strip begins
-    int height() const { return wide() ? 138 : 163; }
-    POINT button() const {
-        static const POINT at[5] = {{516, 22}, {936, 30}, {932, 31}, {938, 31}, {892, 44}};
-        return at[mode];
-    }
-    int card_left(int card) const { return wide() ? 16 + 137 * card : 12 + 76 * card; }
-    int card_width() const { return wide() ? 129 : 72; }
-    int cards_top() const { return top() + (wide() ? 41 : 69); }
-    POINT card(int card) const { return {card_left(card) + card_width() / 2, cards_top() + 51}; }
-    POINT number(int card) const { return {card_left(card) + card_width() / 2, cards_top() + 72}; }
-    POINT mark(int card) const { return {card_left(card) + card_width() - (wide() ? 29 : 20), cards_top() + 13}; }
-    /// 1 Patterns, 2 Randomize, 3 Morph, 4 Demos, 5 Routing.
-    POINT page(int page) const { return wide() ? POINT{448 + 86 * (page - 1) + 41, top() + 20} : POINT{12 + 121 * (page - 1) + 58, top() + 50}; }
-    POINT expression(double at) const { return {(wide() ? 266 : 262) + static_cast<int>(at * (wide() ? 124 : 60)), top() + 20}; }
-    POINT to_morph() const { return {wide() ? 230 : 226, top() + 20}; }
-    POINT close() const { return {width() - (wide() ? 26 : 22), top() + 20}; }
-    /// The panel at its place under the Macros button: its left, top and width.
-    int panel_left() const { return wide() ? 452 : 28; }
-    int panel_top() const { return mode == 4 ? 72 : wide() ? 54 : 42; }
-    int panel_width() const { return wide() ? 652 : 588; }
-};
-void ClickAt(HWND window, POINT at) { ClickAt(window, at.x, at.y); }
-
-/// The macros' strip opened where it is not (UI-03).
-void OpenStrip(HWND child, unsigned mode) {
+bool StripIsOpen(HWND child, unsigned mode) {
     RECT client = {};
     GetClientRect(child, &client);
-    const StripPlaces at{mode};
-    if (client.bottom <= at.top()) ClickAt(child, at.button());
+    return client.bottom > StripPlaces{mode}.top();
 }
-/// A page of the panel, by its key in the strip: 1 Patterns, 2 Randomize, 3 Morph, 4 Demos, 5 Routing; 0 none, the strip alone.
+/// The strip opened where it is not, by the Macros button: on Macros.
+void OpenStrip(HWND child, unsigned mode) {
+    if (!StripIsOpen(child, mode)) ClickAt(child, StripPlaces{mode}.button());
+}
+void CloseStrip(HWND child, unsigned mode = 3) {
+    if (StripIsOpen(child, mode)) ClickAt(child, StripPlaces{mode}.close());
+}
+/// A page of the strip, by its tab: 0 Macros, 1 Patterns, 2 Randomize, 3 Morph, 4 Demos, 5 Routing.
 void OpenPage(HWND child, int page, unsigned mode = 3) {
     OpenStrip(child, mode);
-    SendMessageW(child, WM_KEYDOWN, VK_ESCAPE, 0);          // the page that is open: its own key would close it
-    if (page > 0) ClickAt(child, StripPlaces{mode}.page(page));
+    ClickAt(child, StripPlaces{mode}.tab(page));
+}
+/// The strip of Modern, Expert Wide, Matrix and Vintage at 100 %: the same in all four but for the Macros button.
+constexpr StripPlaces kStrip{3};
+
+/// The tab of the strip that is lit, the mouse out of the window: the one whose paper the others do not have; -1 when the
+/// strip is not there. `zoom`: the window's.
+int TabShown(HWND child, unsigned mode, bool over = false, double zoom = 1.0) {
+    SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+    const Picture picture = PictureOf(child, false);
+    const StripPlaces at{mode, over};
+    const auto paper = [&](int page) {
+        const Area tab = at.tab(page);
+        const int x = static_cast<int>((tab.left + 7) * zoom), y = static_cast<int>((tab.top + 5) * zoom);
+        if (picture.rgb.empty() || x >= picture.width || y >= picture.height) return -1;
+        const std::uint8_t* pixel = picture.rgb.data() + (static_cast<std::size_t>(y) * picture.width + x) * 3;
+        return pixel[0] << 16 | pixel[1] << 8 | pixel[2];
+    };
+    int lit = -1, others = 0;
+    for (int page = 0; page < StripPlaces::kTabs; ++page) {
+        int alike = 0;
+        for (int other = 0; other < StripPlaces::kTabs; ++other) alike += paper(other) == paper(page) ? 1 : 0;
+        if (alike == 1) lit = page;
+        others += alike == StripPlaces::kTabs - 1 ? 1 : 0;
+    }
+    return others == StripPlaces::kTabs - 1 ? lit : -1;
+}
+
+/// The menu a right click on Morph's bar opens at its middle (UI-04): 0 Expression moves Morph, 1 the mod wheel.
+Place MorphMenuItem(const StripPlaces& at, int item) {
+    const Place bar = at.bar(0.5);
+    const int row = at.wide() ? 24 : 20;
+    return {bar.x + 40, bar.y + 3 + row * item + row / 2};
+}
+void ChooseInMorphMenu(HWND child, int item, unsigned mode = 3) {
+    const StripPlaces at{mode};
+    RightClickAt(child, at.bar(0.5));
+    ClickAt(child, MorphMenuItem(at, item));
+}
+/// Expression moves Morph, switched by its menu as a user does it from Macros, and back to Macros.
+void SwitchExpressionMorph(HWND child, unsigned mode = 3) {
+    OpenPage(child, 3, mode);
+    ChooseInMorphMenu(child, 0, mode);
+    OpenPage(child, 0, mode);
 }
 
 /// As Windows sends a double click: press, release, double click, release.
@@ -4749,8 +4908,6 @@ void CheckWindow(Module& module, HostContext& host, const Paths& paths) {
 // to fit into the window.
 constexpr int kGridLeft = 88, kGridRowsTop = 296, kCellWidth = 66, kCellHeight = 18, kBandButtonsTop = 274;
 constexpr int kTimeRow = 0, kFeedbackRow = 3, kWaveRow = 12;
-constexpr int kPanelLeft = 364, kPanelTop = 42, kPanelBottom = 252;
-constexpr int kControlsTop = 64, kControlRowHeight = 23, kControlNameX = 437, kBarLeft = 554, kBarRight = 610;
 constexpr int kGraphLeft = 12, kGraphTop = 46, kGraphWidth = 604, kGraphHeight = 220;
 /// The colour of each band in the graph - and of each control (multitap_vst3.cpp, kHues).
 constexpr COLORREF kBandHues[8] = {
@@ -4760,18 +4917,7 @@ constexpr COLORREF kBandHues[8] = {
 
 int CellX(int band) { return kGridLeft + band * kCellWidth + kCellWidth / 2; }
 int CellY(int row) { return kGridRowsTop + row * kCellHeight + kCellHeight / 2; }
-int ControlY(int control) { return kControlsTop + control * kControlRowHeight + 10; }
 
-
-/// Is the controls' panel open? Its grey frame's left edge, from its top to its bottom.
-bool PanelShown(const Picture& picture) {
-    for (int y = kPanelTop; y < kPanelBottom; ++y) {
-        if (!PixelIs(picture, kPanelLeft, y, kHeldGrey)) {
-            return false;
-        }
-    }
-    return true;
-}
 
 /// The middle of what is drawn in exactly `colour` in the graph - each band's circle is ringed in its own colour -, or
 /// (-1, -1) when nothing is.
@@ -4945,37 +5091,38 @@ void CheckEditor(Module& module, HostContext& host, const Paths& paths) {
     DragFrom(child, CellX(5), CellY(kFeedbackRow), CellX(5), CellY(kFeedbackRow) - 20);
     const bool grid_moves_control = handler.begun == 1 && handler.ended == 1 && handler.in_order && handler.last_id == kFirstControlParameter
         && handler.last_value == static_cast<double>(9.0f / 10.0f);
-    // The controls' panel, opened by its key in the strip the Macros button opens. The control's bar there: dragging from the edge to the centre puts it at 0.5.
+    // Routing, by its tab in the strip the Macros button opens. The control's bar there: dragging from the edge to the centre
+    // puts it at 0.5.
+    const StripPlaces strip{0};
     ClickAt(child, kControlsButtonX, kTopMiddle);
-    ClickAt(child, StripPlaces{0}.page(5));         // Routing
-    const bool panel_opens = PanelShown(PictureOf(child, false));
+    ClickAt(child, strip.tab(5));
+    const bool panel_opens = TabShown(child, 0) == 5;
     handler.Forget();
-    DragFrom(child, kBarLeft + 1, ControlY(0), (kBarLeft + kBarRight) / 2, ControlY(0));
+    const Area control_bar = strip.control(0, 4), control_name = strip.control(0, 1);
+    DragFrom(child, Place{control_bar.left + 1, control_bar.middle().y}, control_bar.middle());
     const bool bar_moves = handler.begun == 1 && handler.ended == 1 && handler.in_order && handler.last_id == kFirstControlParameter
         && handler.last_value == 0.5;
     Pump(300);
     const Picture assigned_picture = PictureOf(frame.window, true);
     png::WriteRgb(paths.folder + "\\window_control.png", assigned_picture.rgb.data(), assigned_picture.width, assigned_picture.height);
     // Let go of (the right button on its name, the first item): FEEDBACK of band 6 keeps what the control gave it, 5.0,
-    // now in the patch; the control is free, and its title says so. The panel stays open; the button closes it with the
-    // strip, and Escape closes it alone - and is then the host's again.
-    RightClickAt(child, kControlNameX, ControlY(0));
-    const POINT let_go = MenuItemOf(kControlNameX, ControlY(0), 0, 2);
-    ClickAt(child, let_go.x, let_go.y);
+    // now in the patch; the control is free, and its title says so. The page stays; Escape does not close the strip and is
+    // the host's; the button goes to Macros, and from there closes the strip.
+    RightClickAt(child, control_name.middle());
+    ClickAt(child, control_name.middle().x + 40, control_name.middle().y + 3 + 10);     // room below it: it opens at the pointer
     edited_now(now);
     controller->lpVtbl->getParameterInfo(controller, static_cast<Steinberg_int32>(kFirstControlParameter), &info);
     const bool kept_on_letting_go = now.band[5].feedback == 5.0f && ControlIn(plugin.State(), 0).target == ud::ControlTarget::Off
         && Narrow(info.title) == "Control 1";
-    const bool panel_stays = PanelShown(PictureOf(child, false));
+    const bool panel_stays = TabShown(child, 0) == 5;
+    const bool escape_leaves_strip = view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0) != Steinberg_kResultTrue && TabShown(child, 0) == 5;
     ClickAt(child, kControlsButtonX, kTopMiddle);
-    const bool button_closes = !PanelShown(PictureOf(child, false));
-    OpenPage(child, 5, 0);
-    const bool escape_closes_panel = PanelShown(PictureOf(child, false)) && view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0) == Steinberg_kResultTrue
-        && !PanelShown(PictureOf(child, false)) && view->lpVtbl->onKeyDown(view, 0, kKeyEscape, 0) != Steinberg_kResultTrue;
+    const bool to_macros = TabShown(child, 0) == 0;
     ClickAt(child, kControlsButtonX, kTopMiddle);           // the strip closed: the window as it was
+    const bool button_closes = to_macros && !StripIsOpen(child, 0);
     Report(assigned && named && automated && grid_moves_control && panel_opens && bar_moves && kept_on_letting_go && panel_stays && button_closes
-               && escape_closes_panel,
-           "a control: the right button on FEEDBACK of band 6 gives it to Control 1 - \"%s\", \"%s\" at 0.35, where the value stood -; the host moves it, the patch keeps its own value; dragged in the grid and by its bar in the Routing panel, it is the host's parameter that moves, in one gesture; let go of, it leaves its value in the patch (5.0); the panel stays open until the Macros button or Escape closes it",
+               && escape_leaves_strip,
+           "a control: the right button on FEEDBACK of band 6 gives it to Control 1 - \"%s\", \"%s\" at 0.35, where the value stood -; the host moves it, the patch keeps its own value; dragged in the grid and by its bar on the strip's tab Routing, it is the host's parameter that moves, in one gesture; let go of, it leaves its value in the patch (5.0); the page stays, Escape is the host's; the Macros button goes to Macros, then closes the strip",
            title.c_str(), said.c_str());
 
     // The graph. Each band is a circle ringed in its own colour. Band 3 - the first band dragged since the window opened -,
@@ -7221,7 +7368,7 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
            "Numeric: pan left/center %d/%d, Win32 dB %d, fractional step rejected %d", left_pan, centered_pan, db_ok, step_ok);
     press(940);
     const auto pre_macro = plugin.State();
-    ClickAt(child, 929, 720); // fill free lanes
+    ClickAt(child, kStrip.auto_map()); // fill free lanes
     const auto centered = plugin.State();
     const auto lane_value = [&](int i) { return controller->lpVtbl->getParamNormalized(controller, kFirstControlParameter + i); };
     bool neutral = true;
@@ -7252,7 +7399,7 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
            AllNumbers(active_sound) && same_audio.samples == 0 && changed_audio.largest > 0.00001,
            "Macros audio: neutral %zu different samples; active %zu, peak delta %.5f", same_audio.samples,
            changed_audio.samples, changed_audio.largest);
-    ClickAt(child, 1015, 720);
+    ClickAt(child, kStrip.center());
     feed();
     const bool reset_macro = plugin.State() == centered;
     const bool undo_macro = ctrl_z(false) && plugin.State() == macro_sound;
@@ -7273,10 +7420,10 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
     const auto pre_design = plugin.State();
     int valid_patterns = 0;
     for (int kind = 0; kind < 6; ++kind) {
-        ClickAt(child, 510 + 128 * (kind % 3), 115 + 35 * (kind / 3));
+        ClickAt(child, kStrip.pattern(kind));
         if (kind == 2) save("patterns.png");
         bool valid = plugin.State() == pre_design;
-        ClickAt(child, 1030, 367);
+        ClickAt(child, kStrip.pattern(12));
         valid &= std::isfinite(feed());
         const auto patch = current_design();
         for (int i = 0; i < 8; ++i) {
@@ -7298,14 +7445,15 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
     OpenPage(child, 2);
     const auto before_variation = plugin.State();
     const auto original_patch = current_design();
-    ClickAt(child, 858, 112); // lock all
-    ClickAt(child, 1042, 112);
+    ClickAt(child, kStrip.lock_all());
+    ClickAt(child, kStrip.randomize());
     const bool all_held = plugin.State() == before_variation;
-    ClickAt(child, 937, 112); // unlock
-    ClickAt(child, 492, 165); // all times
-    ClickAt(child, 590, 140); // all of tap 1
-    ClickAt(child, 726, 230); // pan of tap 3
-    ClickAt(child, 1042, 112);
+    ClickAt(child, kStrip.unlock_all());
+    ClickAt(child, kStrip.lock_value(0)); // all times
+    ClickAt(child, kStrip.lock_tap(0)); // all of tap 1
+    ClickAt(child, kStrip.values());
+    ClickAt(child, kStrip.cell(4, 3)); // pan of tap 3, in the table
+    ClickAt(child, kStrip.randomize());
     const bool played = std::isfinite(feed());
     save("randomize.png");
     const auto varied = current_design();
@@ -7320,22 +7468,22 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
     const bool history = variant != before_variation && ctrl_z(false) && plugin.State() == before_variation && ctrl_z(true)
         && plugin.State() == variant && ctrl_z(false) && plugin.State() == before_variation;
     Report(all_held && safe && history, "Randomize: all locked %d, row, tap and cell protection + audio %d, undo/redo %d", all_held, safe, history);
-    ClickAt(child, 937, 112);
+    ClickAt(child, kStrip.unlock_all());
     OpenPage(child, 0);
     // Pin the edited program and a new, parallel Ping Pong layout.
     const auto before_morph = plugin.State();
     const auto a_patch = current_design();
     OpenPage(child, 3);
-    ClickAt(child, 528, 118);
+    ClickAt(child, kStrip.morph(0));
     OpenPage(child, 1);
-    ClickAt(child, 510, 115);
-    ClickAt(child, 1030, 367);
+    ClickAt(child, kStrip.pattern(0));
+    ClickAt(child, kStrip.pattern(12));
     feed();
     const auto b_patch = current_design();
     OpenPage(child, 3);
-    ClickAt(child, 1034, 118);
+    ClickAt(child, kStrip.morph(1));
     const auto both_pins = plugin.State();
-    DragFrom(child, 1030, 197, 778, 197);
+    DragFrom(child, kStrip.bar(0.92), kStrip.bar(0.5));
     const bool finite_blend = std::isfinite(feed());
     const auto half = current_design();
     const bool mid = std::fabs(half.band[2].pan - .5f * (a_patch.band[2].pan + b_patch.band[2].pan)) < .0001f;
@@ -7353,16 +7501,16 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
         && ctrl_z(true) && plugin.State() == middle;
     const bool round_trip = plugin.RecallState(middle) && plugin.State() == middle;
     feed();
-    ClickAt(child, 653, 272); // At end
-    ClickAt(child, 950, 197);
+    ClickAt(child, kStrip.morph(6)); // At end
+    ClickAt(child, kStrip.bar(0.79));
     const bool held_a = current_design().band[2].connect == a_patch.band[2].connect;
-    ClickAt(child, 1075, 197);
-    DragFrom(child, 1075, 197, 1090, 197);
+    ClickAt(child, kStrip.bar(0.998));
+    DragFrom(child, kStrip.bar(0.998), kStrip.bar(1.02));
     const auto at_b = current_design();
     const bool endpoint = at_b.band[2].pan == b_patch.band[2].pan && at_b.band[2].connect == b_patch.band[2].connect;
-    ClickAt(child, 890, 272); // 0.5 s
+    ClickAt(child, kStrip.morph(7)); // 0.5 s
     const auto at_start = plugin.State();
-    ClickAt(child, 670, 325); // To A
+    ClickAt(child, kStrip.morph(11)); // To A
     Pump(670);
     const bool sweep_audio = std::isfinite(feed());
     const auto at_a = current_design();
@@ -7381,12 +7529,12 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
         Handler handler;
         controller->lpVtbl->setComponentHandler(controller, handler.AsHandler());
         const auto morph_value = [&]() { return controller->lpVtbl->getParamNormalized(controller, kExpressionParameter + 1); };
-        ClickAt(child, 1050, 271);                  // 8 s: a step of Undo before the drag
+        ClickAt(child, kStrip.morph(9));                  // 8 s: a step of Undo before the drag
         const auto before_drag = plugin.State();
         const double value_before = morph_value();
         const int dirty_before = handler.dirty;
         handler.Forget();
-        DragFrom(child, 1075, 197, 780, 197);
+        DragFrom(child, kStrip.bar(0.998), kStrip.bar(0.5));
         const bool gesture = handler.begun == 1 && handler.ended == 1 && handler.performed >= 1 && handler.in_order
             && handler.last_id == kExpressionParameter + 1 && handler.dirty > dirty_before && morph_value() != value_before;
         const auto dragged = plugin.State();
@@ -7403,7 +7551,7 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
         const bool played = handler.begun == 0 && handler.dirty == dirty_played && morph_value() == 0.25;
         const int restarts_before = handler.restarts;
         handler.Forget();
-        ClickAt(child, 528, 118);                   // Capture A
+        ClickAt(child, kStrip.morph(0));                   // Capture A
         const bool told = handler.restarts > restarts_before && handler.begun == 0 && morph_value() == 0.0;
         Report(gesture && one_undo && played && told,
                "M08 Morph in the window: a drag is one gesture of parameter 12 and marks the project changed %d, no step of Undo of its own %d; "
@@ -7413,25 +7561,25 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
         // M10: sweeps of 0.5, 2 and 8 s and of 1, 2, 4 and 8 bars at 120 BPM end within 60 ms of their length, each
         // one whole gesture of the host's.
         struct Length {
-            int x, y;
+            int key;
             double seconds;
             const char* name;
         };
-        const Length lengths[] = {{894, 271, 0.5, "0.5 s"}, {972, 271, 2.0, "2 s"}, {1050, 271, 8.0, "8 s"},
-                                  {884, 301, 2.0, "1 bar"}, {942, 301, 4.0, "2 bars"}, {1000, 301, 8.0, "4 bars"},
-                                  {1058, 301, 16.0, "8 bars"}};
+        const Length lengths[] = {{7, 0.5, "0.5 s"}, {8, 2.0, "2 s"}, {9, 8.0, "8 s"},
+                                  {14, 2.0, "1 bar"}, {15, 4.0, "2 bars"}, {16, 8.0, "4 bars"},
+                                  {17, 16.0, "8 bars"}};
         save("morph_bars.png");
         int on_time = 0;
         std::string timings;
         LARGE_INTEGER frequency = {};
         QueryPerformanceFrequency(&frequency);
         for (const Length& length : lengths) {
-            ClickAt(child, length.x, length.y);
+            ClickAt(child, kStrip.morph(length.key));
             const double target = morph_value() < 0.5 ? 1.0 : 0.0;
             handler.Forget();
             LARGE_INTEGER start = {}, now = {};
             QueryPerformanceCounter(&start);
-            ClickAt(child, target == 1.0 ? 933 : 670, 330);
+            ClickAt(child, kStrip.morph(target == 1.0 ? 12 : 11));
             double elapsed = -1.0;
             for (;;) {
                 MSG message;
@@ -7475,7 +7623,7 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
             }
             return same;
         };
-        ClickAt(child, StripPlaces{3}.to_morph());                   // -> Morph
+        SwitchExpressionMorph(child);                   // -> Morph
         Steinberg_Vst_String128 morph_text = {}, expression_text = {};
         controller->lpVtbl->getParamStringByValue(controller, kExpressionParameter + 1, 0.5, morph_text);
         controller->lpVtbl->getParamStringByValue(controller, kExpressionParameter, 0.63, expression_text);
@@ -7491,7 +7639,7 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
         controller->lpVtbl->getParamStringByValue(controller, kExpressionParameter, 0.63, undone_text);
         undone = undone && plugin.State() == before_switch && Narrow(undone_text) != "Morph 63%" && morph_value() == morph_on;
         const bool step = undone && ctrl_z(true) && plugin.State() == switched_on;
-        ClickAt(child, StripPlaces{3}.to_morph());                   // off again
+        SwitchExpressionMorph(child);                   // off again
         const bool off = plugin.State() != switched_on;
         OpenPage(child, 3);                    // back to Morph
         Report(texts && stayed && step && off,
@@ -7508,9 +7656,9 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
     const bool intact = !plugin.RecallState(damaged_pins) && plugin.State() == before_bad;
     plugin.RecallState(on_b);
     feed();
-    ClickAt(child, 750, 116); // Use A/B, with 611 on A and 533 on B
+    ClickAt(child, kStrip.morph(2)); // Use A/B, with 611 on A and 533 on B
     const auto linked = plugin.State();
-    ClickAt(child, 480, 197);
+    ClickAt(child, kStrip.bar(0.0));
     feed();
     std::vector<std::pair<int, ud::Patch>> imported;
     EditedIn(plugin.State(), &imported);
@@ -7527,7 +7675,7 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
     plugin.RecallState(before_morph);
     feed();
     // Open the new drawer via the preset list; check the same path as a player.
-    press(940);
+    CloseStrip(child);
     press(335);
     save("afterhours-browser.png");
     ClickAt(child, 420, 104);
@@ -7537,8 +7685,7 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
     double scenes_click = 0.0;
     std::string scenes_apart;
     for (int index = 0; index < 12; ++index) {
-        const int x = 554 + 212 * (index % 3), y = 155 + 51 * (index / 3);
-        ClickAt(child, x, y);
+        ClickAt(child, kStrip.demo(index));
         feed();
         const auto selected = plugin.State();
         const int tag = static_cast<int>(selected.size()) - 8;
@@ -7568,8 +7715,8 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
             }
         }
         const auto clean = hear(selected);
-        ClickAt(child, 1038, 111); // Open Morph
-        DragFrom(child, 480, 197, 1090, 197);
+        OpenPage(child, 3); // the tab beside it
+        DragFrom(child, kStrip.bar(0.0), kStrip.bar(1.02));
         feed();
         const auto transformed = plugin.State();
         const auto wide_audio = hear(transformed);
@@ -7593,20 +7740,20 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
                 take.right.resize(dry.left.size());
                 double high = 0;
                 const int stride = 480;
-                SendMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(480, 197));
+                SendMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(kStrip.bar(0.0).x, kStrip.bar(0.0).y));
                 for (int at = 0; at < static_cast<int>(dry.left.size()); at += stride) {
                     const int count = static_cast<int>(dry.left.size()) - at < stride ? static_cast<int>(dry.left.size()) - at : stride;
                     const double t = static_cast<double>(at) / dry.left.size();
                     const double u = std::fmin(1., std::fmax(0., (t - .25) / .43));
-                    const int axis = 480 + static_cast<int>(596 * u * u * (3 - 2 * u) + .5);
-                    SendMessageW(child, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(axis, 197));
+                    const Place axis = kStrip.bar(u * u * (3 - 2 * u));
+                    SendMessageW(child, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(axis.x, axis.y));
                     ok &= plugin.Play(dry.left.data() + at, dry.right.data() + at, take.left.data() + at, take.right.data() + at, count) == Steinberg_kResultOk;
                     for (int j = at; j < at + count; ++j) {
                         ok &= std::isfinite(take.left[j]) && std::isfinite(take.right[j]);
                         high = std::fmax(high, std::fmax(std::fabs(take.left[j]), std::fabs(take.right[j])));
                     }
                 }
-                SendMessageW(child, WM_LBUTTONUP, 0, MAKELPARAM(1076, 197));
+                SendMessageW(child, WM_LBUTTONUP, 0, MAKELPARAM(kStrip.bar(1.0).x, kStrip.bar(1.0).y));
                 ok &= high > .0001 && high < 1 && wav::Write(paths.folder + "\\scene-" + suffix, take);
             }
         }
@@ -7625,11 +7772,11 @@ void CheckCompare(Module& module, HostContext& host, const Paths& paths, bool re
     plugin.RecallState(before_morph);
     feed();
     OpenPage(child, 0);
-    OpenPage(child, 5); // original routing panel
-    exact(1060, 93, "37.5%");
+    OpenPage(child, 5); // the original routing
+    exact(kStrip.control(0, 4).middle().x, kStrip.control(0, 4).middle().y, "37.5%");
     const double c1 = controller->lpVtbl->getParamNormalized(controller, kFirstControlParameter);
     Report(std::fabs(c1 - 0.375) < 0.0001, "Numeric: free control 1 at %.4f", c1);
-    press(940);
+    CloseStrip(child);
     exact(631, 646, "100 bpm");
     exact(810, 195, "1/8D");
     const float dotted = tap3().time_ms;
@@ -8772,7 +8919,7 @@ void CheckValueNotes(Module& module, HostContext& host, const Paths& paths) {
 void CheckTempoShown(Module& module, HostContext& host, const Paths& paths) {
     constexpr int kWidth = 1120, kHeight = 700;
     const RECT tempo_cell = {584, 596, 706, 684};
-    const RECT strip_value = {394, 708, 436, 733};
+    const RECT strip_value = {374, 708, 416, 733};
     const auto crop = [](const Picture& picture, const RECT& box) {
         Picture part;
         part.width = box.right - box.left;
@@ -10314,10 +10461,11 @@ std::vector<unsigned char> ViewWithRecords(const std::vector<unsigned char>& vie
     return bytes;
 }
 
-/// The view state with the macros' strip open under the window (UI-03): the record "SP01" and the number 1, the last.
-[[maybe_unused]] std::vector<unsigned char> ViewWithStrip(std::vector<unsigned char> view) {
+/// The view state with the strip open under the window (UI-03): the record "SP01", the last, and its tab (UI-04) - 1 Macros,
+/// 2..6 Patterns, Randomize, Morph, Demos and Routing.
+[[maybe_unused]] std::vector<unsigned char> ViewWithStrip(std::vector<unsigned char> view, std::uint32_t tab = 1u) {
     view.insert(view.end(), {'S', 'P', '0', '1'});
-    PushNumber(view, 1u);
+    PushNumber(view, tab);
     return view;
 }
 
@@ -10867,7 +11015,7 @@ void CheckMorph(Module& module, HostContext& host) {
 }
 
 #if defined(_WIN32)
-/// An instance with its window open in Modern on the Macros page's Morph tab, a host's handler that counts its edits
+/// An instance with its window open in Modern on the strip's tab Morph, a host's handler that counts its edits
 /// - for Morph's commands in the window (0.7 review: F-01, F-02, F-03, F-10, S-01).
 struct MorphWindow {
     Instance plugin;
@@ -10876,12 +11024,15 @@ struct MorphWindow {
     Frame frame;
     HWND child = nullptr;
 
-    /// `mode`: another layout than Modern - then nothing is clicked; `strip`: the macros' strip saved open (UI-03).
-    bool Open(Module& module, HostContext& host, const std::vector<unsigned char>& state, int mode = -1, bool strip = false) {
+    /// `mode`: another layout than Modern - then nothing is clicked; `tab`: the strip saved open (UI-03) on this one, 1..6;
+    /// `zoom`: the layout's size.
+    bool Open(Module& module, HostContext& host, const std::vector<unsigned char>& state, int mode = -1, std::uint32_t tab = 0, float zoom = 1.0f) {
         if (!plugin.Make(module, host, &handler)) return false;
         Stream modern;
         modern.bytes = ViewStateBytes(mode < 0 ? 3u : static_cast<unsigned>(mode));
-        if (strip) modern.bytes = ViewWithStrip(modern.bytes);
+        constexpr std::size_t zoom_at[5] = {8, 16, 32, 36, 52};
+        std::memcpy(modern.bytes.data() + zoom_at[mode < 0 ? 3 : mode], &zoom, 4);
+        if (tab != 0) modern.bytes = ViewWithStrip(modern.bytes, tab);
         plugin.controller->lpVtbl->setState(plugin.controller, modern.AsStream());
         if (!plugin.RecallState(state) || !plugin.Start(48000.0, 512)) return false;
         view = plugin.controller->lpVtbl->createView(plugin.controller, "editor");
@@ -10997,12 +11148,12 @@ void CheckMorphWindow(Module& module, HostContext& host) {
     // F-01: Capture A, a pattern applied, Capture B - Morph's parameter never moved by the host.
     double capture_shown = -1.0;
     const auto capture = [](MorphWindow& window) {
-        ClickAt(window.child, 528, 118);            // Capture A
+        ClickAt(window.child, kStrip.morph(0));            // Capture A
         OpenPage(window.child, 1);             // Patterns
-        ClickAt(window.child, 510, 115);            // Ping Pong
-        ClickAt(window.child, 1030, 367);           // Apply
+        ClickAt(window.child, kStrip.pattern(0));            // Ping Pong
+        ClickAt(window.child, kStrip.pattern(12));           // Apply
         OpenPage(window.child, 3);             // Morph
-        ClickAt(window.child, 1034, 118);           // Capture B
+        ClickAt(window.child, kStrip.morph(1));           // Capture B
     };
     const bool captured = same_both_ways(StateBytes(611, false, 0), capture, 1.0, &capture_shown) && capture_shown == 1.0;
     // Use A/B (A the draft, B Compare's other sound) after the host's lane had Morph at B, with no ends yet.
@@ -11019,16 +11170,16 @@ void CheckMorphWindow(Module& module, HostContext& host) {
     const auto use_ab = [&](MorphWindow& window) {
         window.Play(silence, 1.0);
         window.plugin.controller->lpVtbl->setParamNormalized(window.plugin.controller, kExpressionParameter + 1, 1.0);
-        ClickAt(window.child, 750, 116);            // Use A/B
+        ClickAt(window.child, kStrip.morph(2));            // Use A/B
     };
     const bool used = same_both_ways(with_other, use_ab, 0.0, &use_shown) && use_shown == 0.0;
     // A demo, Morph moved to B by the lane, then the next demo: Morph at its A.
     double demo_shown = -1.0;
     const auto demos = [&](MorphWindow& window) {
         OpenPage(window.child, 4);             // Demos
-        ClickAt(window.child, 570, 155);            // 01
+        ClickAt(window.child, kStrip.demo(0));            // 01
         window.Play(silence, 1.0);
-        ClickAt(window.child, 780, 155);            // 02
+        ClickAt(window.child, kStrip.demo(1));            // 02
     };
     const bool demoed = same_both_ways(StateBytes(611, false, 0), demos, 0.0, &demo_shown) && demo_shown == 0.0;
     Report(captured && used && demoed,
@@ -11043,8 +11194,8 @@ void CheckMorphWindow(Module& module, HostContext& host) {
     bool undid_before = false;
     double undo_shown = -1.0, dragged_to = -1.0;
     const auto drag_then_undo = [&](MorphWindow& window) {
-        ClickAt(window.child, 1050, 271);           // 8 s: a step of Undo
-        DragFrom(window.child, 480, 197, 780, 197);
+        ClickAt(window.child, kStrip.morph(9));           // 8 s: a step of Undo
+        DragFrom(window.child, kStrip.bar(0.0), kStrip.bar(0.5));
         dragged_to = window.handler.last_value;
         window.Play(silence, dragged_to);           // the host gives the processor the drag's value
         Pump(150);
@@ -11071,13 +11222,13 @@ void CheckMorphWindow(Module& module, HostContext& host) {
     for (int way = 0; way < 2; ++way) {
         MorphWindow window;
         if (window.Open(module, host, with_ends)) {
-            ClickAt(window.child, 972, 271);        // 2 s
+            ClickAt(window.child, kStrip.morph(8));        // 2 s
             window.handler.Forget();
-            ClickAt(window.child, 933, 330);        // To B
+            ClickAt(window.child, kStrip.morph(12));        // To B
             Pump(400);
             const int begun = window.handler.begun, ended_mid = window.handler.ended;
             if (way == 0) {
-                ClickAt(window.child, 830, 118);    // Clear
+                ClickAt(window.child, kStrip.morph(3));    // Clear
             } else {
                 window.plugin.RecallState(StateBytes(611, false, 0));
             }
@@ -11114,7 +11265,7 @@ void CheckMorphWindow(Module& module, HostContext& host) {
         constexpr std::uint32_t kToMorph = 1u << 8;
         MorphWindow window;
         if (window.Open(module, host, MorphStateBytes(611, a, b, 0.0f, 1, {0, 0, 0, 0}, 0.5f, kToMorph))) {
-            ClickAt(window.child, 1034, 118);       // Capture B
+            ClickAt(window.child, kStrip.morph(1));       // Capture B
             Pump(100);
             by_pedal = window.Morph();
         }
@@ -11127,8 +11278,8 @@ void CheckMorphWindow(Module& module, HostContext& host) {
     // ---- the review of the fixes (9f8b3c8..9c29d8b) -----------------------------------------------------------------
     const auto apply_pattern = [](MorphWindow& window) {
         OpenPage(window.child, 1);             // Patterns
-        ClickAt(window.child, 510, 115);            // Ping Pong
-        ClickAt(window.child, 1030, 367);           // Apply
+        ClickAt(window.child, kStrip.pattern(0));            // Ping Pong
+        ClickAt(window.child, kStrip.pattern(12));           // Apply
         OpenPage(window.child, 3);             // Morph
     };
     // R-01: an edit by hand (a pattern applied) over Morph at A, then a point of the lane where Morph stands - told only to
@@ -11183,7 +11334,7 @@ void CheckMorphWindow(Module& module, HostContext& host) {
             MorphWindow window;
             Stereo out;
             if (window.Open(module, host, with_ends)) {
-                ClickAt(window.child, 1050, 271);   // 8 s
+                ClickAt(window.child, kStrip.morph(9));   // 8 s
                 Pump(100);
                 window.Play(silence, 1.0);
                 Pump(300);
@@ -11217,7 +11368,7 @@ void CheckMorphWindow(Module& module, HostContext& host) {
             MorphWindow window;
             if (window.Open(module, host, MorphStateBytes(611, a, b, 0.0f, 1, {0, 0, 0, 0}, pedal, kToMorph))) {
                 OpenPage(window.child, 4);     // Demos
-                ClickAt(window.child, 570, 155);    // 01
+                ClickAt(window.child, kStrip.demo(0));    // 01
                 Pump(150);
                 if (pedal == 0.5f) {
                     card_shown = window.Morph();
@@ -11258,9 +11409,9 @@ void CheckMorphWindow(Module& module, HostContext& host) {
         for (int sweep = 0; sweep < 2; ++sweep) {
             MorphWindow window;
             if (window.Open(module, host, with_ends)) {
-                ClickAt(window.child, 972, 271);    // 2 s
+                ClickAt(window.child, kStrip.morph(8));    // 2 s
                 window.handler.Forget();
-                if (sweep == 1) ClickAt(window.child, 933, 330);    // To B
+                if (sweep == 1) ClickAt(window.child, kStrip.morph(12));    // To B
                 Pump(400);
                 const int performed = window.handler.performed;
                 window.plugin.RecallState(edited);
@@ -11293,9 +11444,9 @@ void CheckMorphWindow(Module& module, HostContext& host) {
         Stereo one_block;
         one_block.Resize(512);
         const auto drag_to_middle = [](MorphWindow& window) {
-            SendMessageW(window.child, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(480, 197));
+            SendMessageW(window.child, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(kStrip.bar(0.0).x, kStrip.bar(0.0).y));
             for (int step = 1; step <= 8; ++step) {
-                SendMessageW(window.child, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(480 + 300 * step / 8, 197));
+                SendMessageW(window.child, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(kStrip.bar(step / 16.0).x, kStrip.bar(0.0).y));
             }
             return window.Morph();
         };
@@ -11313,7 +11464,7 @@ void CheckMorphWindow(Module& module, HostContext& host) {
                     Pump(200);
                     held = middle && window.Morph() == dragged;
                 }
-                SendMessageW(window.child, WM_LBUTTONUP, 0, MAKELPARAM(780, 197));
+                SendMessageW(window.child, WM_LBUTTONUP, 0, MAKELPARAM(kStrip.bar(0.5).x, kStrip.bar(0.0).y));
                 const bool whole_so_far = window.handler.begun == 1 && window.handler.ended == 1 && window.handler.in_order;
                 if (way == 0) {
                     Pump(150);
@@ -11341,8 +11492,8 @@ void CheckMorphWindow(Module& module, HostContext& host) {
         Handler second;
         MorphWindow window;
         if (window.Open(module, host, with_ends)) {
-            ClickAt(window.child, 972, 271);        // 2 s
-            ClickAt(window.child, 933, 330);        // To B
+            ClickAt(window.child, kStrip.morph(8));        // 2 s
+            ClickAt(window.child, kStrip.morph(12));        // To B
             Pump(500);
             window.plugin.controller->lpVtbl->setComponentHandler(window.plugin.controller, second.AsHandler());
             Pump(2500);
@@ -11370,11 +11521,11 @@ void CheckMorphWindow(Module& module, HostContext& host) {
             context.timeSigDenominator = 4;
             LARGE_INTEGER frequency = {};
             QueryPerformanceFrequency(&frequency);
-            const auto sweep = [&](int x, double target) {
+            const auto sweep = [&](int key, double target) {
                 LARGE_INTEGER start = {}, now = {};
                 window.handler.Forget();
                 QueryPerformanceCounter(&start);
-                ClickAt(window.child, x, 330);
+                ClickAt(window.child, kStrip.morph(key));
                 for (;;) {
                     MSG message;
                     while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
@@ -11389,11 +11540,11 @@ void CheckMorphWindow(Module& module, HostContext& host) {
                 }
             };
             window.Play(one_block, -1.0, kExpressionParameter + 1, &context);
-            ClickAt(window.child, 884, 301);        // 1 bar
-            in_three = sweep(933, 1.0);             // To B
+            ClickAt(window.child, kStrip.morph(14));        // 1 bar
+            in_three = sweep(12, 1.0);              // To B
             context.state = Steinberg_Vst_ProcessContext_StatesAndFlags_kTempoValid;
             window.Play(one_block, -1.0, kExpressionParameter + 1, &context);
-            in_four = sweep(670, 0.0);              // To A
+            in_four = sweep(11, 0.0);               // To A
         }
         window.Close();
     }
@@ -11445,7 +11596,7 @@ void CheckMorphWindow(Module& module, HostContext& host) {
         MorphWindow window;
         if (window.Open(module, host, with_ends)) {
             window.Play(silence, 1.0);
-            ClickAt(window.child, 1050, 271);       // 8 s
+            ClickAt(window.child, kStrip.morph(9));       // 8 s
             window.Play(silence);
             Pump(300);
             window.Play(silence);
@@ -11529,8 +11680,8 @@ void CheckMorphWindow(Module& module, HostContext& host) {
         MorphWindow window;
         Stepped step;
         if (window.Open(module, host, with_ends)) {
-            ClickAt(window.child, 528, 118);        // Capture A
-            if (way != 0) ClickAt(window.child, 660, 271);     // At end
+            ClickAt(window.child, kStrip.morph(0));        // Capture A
+            if (way != 0) ClickAt(window.child, kStrip.morph(6));     // At end
             Pump(100);
             window.Play(silence, 1.0);
             Pump(300);
@@ -11565,7 +11716,7 @@ void CheckMorphWindow(Module& module, HostContext& host) {
         if (window.Open(module, host, with_ends)) {
             window.Play(silence, 0.3);
             Pump(300);
-            if (way != 0) ClickAt(window.child, 1034, 118);    // Capture B
+            if (way != 0) ClickAt(window.child, kStrip.morph(1));    // Capture B
             Pump(100);
             window.Play(silence, 0.6);
             Pump(300);
@@ -11601,7 +11752,7 @@ void CheckMorphWindow(Module& module, HostContext& host) {
         std::vector<unsigned char> saved;
         MorphWindow window;
         if (window.Open(module, host, with_ends)) {
-            DragFrom(window.child, 480, 197, 780, 197);
+            DragFrom(window.child, kStrip.bar(0.0), kStrip.bar(0.5));
             window.CloseView();
             window.Play(silence, 1.0);
             for (int save = 0; save < saves; ++save) window.plugin.State();
@@ -11625,9 +11776,9 @@ void CheckMorphWindow(Module& module, HostContext& host) {
         MorphWindow window;
         Stepped step;
         if (window.Open(module, host, StateBytes(611, false, 0))) {
-            ClickAt(window.child, 528, 118);        // Capture A
+            ClickAt(window.child, kStrip.morph(0));        // Capture A
             apply_pattern(window);
-            if (capture_b) ClickAt(window.child, 1034, 118);   // Capture B
+            if (capture_b) ClickAt(window.child, kStrip.morph(1));   // Capture B
             Pump(100);
             window.Play(silence, 0.5);
             Pump(300);
@@ -11704,13 +11855,13 @@ void CheckMorphWindow(Module& module, HostContext& host) {
     {
         MorphWindow window;
         if (window.Open(module, host, MorphStateBytes(611, a, a, 0.0f))) {
-            ClickAt(window.child, 528, 118);        // Capture A
-            ClickAt(window.child, 1034, 118);       // Capture B: the same draft at both ends
+            ClickAt(window.child, kStrip.morph(0));        // Capture A
+            ClickAt(window.child, kStrip.morph(1));       // Capture B: the same draft at both ends
             Pump(100);
             window.Play(lane_block, 0.5);
             Pump(150);
             const int restarts = window.handler.restarts;
-            ClickAt(window.child, 528, 118);        // Capture A
+            ClickAt(window.child, kStrip.morph(0));        // Capture A
             Pump(100);
             window.Play(silence);
             Pump(300);
@@ -11773,7 +11924,7 @@ void CheckMorphWindow(Module& module, HostContext& host) {
         if (window.Open(module, host, with_ends)) {
             apply_pattern(window);
             Pump(150);
-            ClickAt(window.child, 660, 271);        // At end
+            ClickAt(window.child, kStrip.morph(6));        // At end
             Pump(100);
             switch_undone = window.Undo();
             Pump(150);
@@ -11868,7 +12019,7 @@ void CheckExpressionSwitch(Module& module, HostContext& host, const Paths& paths
             OpenPage(window.child, 0);             // Macros
             window.handler.Forget();
             for (int press = 0; press < presses; ++press) {
-                ClickAt(window.child, StripPlaces{3}.to_morph());        // -> Morph
+                SwitchExpressionMorph(window.child);        // -> Morph
                 window.Play(music, value(window, kExpressionParameter), kExpressionParameter);
             }
             result.one_gesture = window.handler.begun == presses && window.handler.ended == presses && window.handler.in_order;
@@ -11898,8 +12049,8 @@ void CheckExpressionSwitch(Module& module, HostContext& host, const Paths& paths
         seen += line;
     }
     Report(on_right == 3 && off_right == 3,
-           "EX-01 the key -> Morph, Morph at 0, 30 and 100 %%: pressed, Morph stays and Expression goes there in one gesture, the bits "
-           "of no press (%d/3); pressed again, Morph stays and Expression goes to 50 %%, the same bits (%d/3) - Morph/Expression%s",
+           "EX-01 the menu's Expression moves Morph, Morph at 0, 30 and 100 %%: chosen, Morph stays and Expression goes there in one gesture, the bits "
+           "of leaving it (%d/3); chosen again, Morph stays and Expression goes to 50 %%, the same bits (%d/3) - Morph/Expression%s",
            on_right, off_right, seen.c_str());
 
     // Undo and Redo, the wheel, and a switch without two ends.
@@ -11909,7 +12060,7 @@ void CheckExpressionSwitch(Module& module, HostContext& host, const Paths& paths
         if (window.Open(module, host, MorphStateBytes(712, a, b, 0.0f))) {
             OpenPage(window.child, 0);
             const auto before = window.plugin.State();
-            ClickAt(window.child, StripPlaces{3}.to_morph());
+            SwitchExpressionMorph(window.child);
             const auto on = window.plugin.State();
             window.Undo();
             undone = window.plugin.State() == before && value(window, kExpressionParameter) == 0.5 && window.Morph() == 0.0;
@@ -11918,7 +12069,7 @@ void CheckExpressionSwitch(Module& module, HostContext& host, const Paths& paths
             window.Play(music, 0.8, kMorph);            // the wheel, while Expression moves Morph
             Pump(100);
             wheel_rests = window.Morph() == 0.0;
-            ClickAt(window.child, StripPlaces{3}.to_morph());
+            SwitchExpressionMorph(window.child);
             window.Play(music, 0.8, kMorph);
             Pump(100);
             const bool up = std::fabs(window.Morph() - 0.8) < 1e-6;
@@ -11931,12 +12082,12 @@ void CheckExpressionSwitch(Module& module, HostContext& host, const Paths& paths
         if (bare.Open(module, host, StateBytes(712, false, 0))) {
             OpenPage(bare.child, 0);
             bare.handler.Forget();
-            ClickAt(bare.child, StripPlaces{3}.to_morph());
+            SwitchExpressionMorph(bare.child);
             alone = bare.handler.performed == 0 && value(bare, kExpressionParameter) == 0.5;
         }
         bare.Close();
         Report(undone && redone && wheel_rests && wheel_back && alone,
-               "EX-01 Undo of the key gives the project back byte for byte, Expression at 50 %% and Morph at A (%d), Redo the switch "
+               "EX-01 Undo of the switch gives the project back byte for byte, Expression at 50 %% and Morph at A (%d), Redo the switch "
                "again (%d); Morph's lane, the mod wheel, rests while it is on (%d) and brings A back when it is off (%d); without "
                "two ends Expression stays where it is (%d)", undone, redone, wheel_rests, wheel_back, alone);
     }
@@ -11954,7 +12105,7 @@ void CheckExpressionSwitch(Module& module, HostContext& host, const Paths& paths
             int there = 0;
             lit = dimmed = 0;
             for (int card = 0; card < 8; ++card) {
-                const POINT at = tag(card);
+                const Place at = tag(card);
                 const COLORREF paper = ColourAt(picture, at.x + 24, at.y);      // the card beside the mark
                 int other = 0;
                 for (int x = -20; x <= 20; ++x) other += ColourAt(picture, at.x + x, at.y) != paper ? 1 : 0;
@@ -12102,7 +12253,7 @@ void CheckExpressionSwitch(Module& module, HostContext& host, const Paths& paths
         MorphWindow led;
         if (led.Open(module, host, MorphStateBytes(712, a, b, 0.0f))) {
             OpenPage(led.child, 0);
-            ClickAt(led.child, StripPlaces{3}.to_morph());
+            SwitchExpressionMorph(led.child);
             there_led = marks(led.child, lit_led);
             dimmed_led = dimmed;
             save(led.child, "expression_moves_morph.png");
@@ -12115,7 +12266,7 @@ void CheckExpressionSwitch(Module& module, HostContext& host, const Paths& paths
             OpenPage(led.child, 3);                // the Morph page says what moves Morph
             save(led.child, "morph_by_expression.png");
             OpenPage(led.child, 0);
-            ClickAt(led.child, StripPlaces{3}.to_morph());
+            SwitchExpressionMorph(led.child);
             there_after = marks(led.child, lit_after);
             dimmed_after = dimmed;
             save(led.child, "expression_marks_after_morph.png");
@@ -12131,121 +12282,156 @@ void CheckExpressionSwitch(Module& module, HostContext& host, const Paths& paths
 #endif
 
 #if defined(_WIN32)
-/// The item in the window (M14): in each layout a right click on Morph's bar opens a menu of one line, ticked; a click on
-/// it lets CC1 go - the host told, the project marked changed, one step of Undo that Ctrl+Z and Ctrl+Shift+Z go through,
-/// each told -, the sound's state and the bank untouched. In Modern then: Capture A, Use A/B's neighbours Clear and a demo,
-/// another preset by the host and Undo of an edit leave it off. A left click on the bar still moves Morph.
-/// `bar`: where each layout has the bar's middle.
+/// The menu of Morph's bar (M14; UI-04, the author's decision 26): in each layout a right click on the bar, and on no key,
+/// opens two lines. "MIDI mod wheel (CC1) moves Morph", ticked at first: a click lets CC1 go - the host told, the project
+/// marked changed, one step of Undo that Ctrl+Z and Ctrl+Shift+Z go through, each told -, the sound's state and the bank
+/// untouched. "Expression moves Morph": the switch the key -> Morph was - one step, Expression's text "Morph" -, and while it
+/// is on the wheel's line is dim, keeps its tick and does nothing. In Modern then, the wheel let go: Capture A, Clear, a
+/// demo, its Undo and another preset by the host leave it so.
 void CheckModWheelMenu(Module& module, HostContext& host, const Paths& paths) {
     const ud::Patch a = ud::kPedalPatches.patch[PlaceOfName("611")];
     ud::Patch b = a;
     for (ud::BandParams& band : b.band) band.time_ms *= 0.5f;
     const auto project = MorphStateBytes(611, a, b, 0.5f);
     const char* names[5] = {"compact", "wide", "matrix", "modern", "vintage"};
-    const POINT bar[5] = {{320, 185}, {776, 196}, {776, 196}, {776, 196}, {776, 216}};
     const auto bank_before = FileBytes(paths.bank);
     for (unsigned mode = 0; mode < 5; ++mode) {
-        Handler handler;
-        Instance plugin;
-        const auto view_on = ViewStateBytes(mode);
-        if (!plugin.Make(module, host, &handler) || !GiveView(plugin.controller, view_on) || !plugin.RecallState(project) || !plugin.Start(48000.0, 512)) {
-            Report(false, "M14 %s: the plug-in starts", names[mode]);
-            if (plugin.component != nullptr) plugin.Free();
+        const StripPlaces at{mode};
+        MorphWindow window;
+        if (!window.Open(module, host, project, static_cast<int>(mode))) {
+            Report(false, "M14 %s: a window", names[mode]);
+            window.Close();
             continue;
         }
+        Handler& handler = window.handler;
+        Instance& plugin = window.plugin;
         auto* controller = plugin.controller;
-        Steinberg_IPlugView* view = controller->lpVtbl->createView(controller, "editor");
-        Steinberg_ViewRect size = {};
-        if (view != nullptr) view->lpVtbl->getSize(view, &size);
-        Frame frame;
-        frame.window = MakeHostWindow(size.right - size.left, size.bottom - size.top);
-        void* scale_face = nullptr;
-        if (view != nullptr && view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &scale_face) == Steinberg_kResultOk) {
-            auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(scale_face);
-            dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
-            dpi->lpVtbl->release(dpi);
-        }
-        HWND child = nullptr;
-        if (view != nullptr && frame.window != nullptr) {
-            view->lpVtbl->setFrame(view, frame.AsFrame());
-            view->lpVtbl->attached(view, frame.window, "HWND");
-            child = GetWindow(frame.window, GW_CHILD);
-        }
-        if (child != nullptr) {
-            Pump(150);
-            OpenPage(child, 3, mode);
-            const auto save = [&](const char* what, const Picture& picture) {
-                png::WriteRgb(paths.folder + "\\modwheel_" + what + "_" + names[mode] + ".png", picture.rgb.data(), picture.width, picture.height);
-            };
-            const auto choose = [&]() {
-                RightClickAt(child, bar[mode].x, bar[mode].y);
-                ClickAt(child, bar[mode].x + 40, bar[mode].y + (mode == 0 ? 13 : 15));
-            };
-            const auto wheel_is = [&](bool on) {
-                return CcTableOf(controller, on).Right()
-                    && ViewOf(controller) == ViewWithStrip(on ? view_on : ViewWithRecords(view_on, false, true));
-            };
-            const auto key = [&](int modifiers) { return view->lpVtbl->onKeyDown(view, u'z', 0, static_cast<Steinberg_int16>(modifiers)) == Steinberg_kResultTrue; };
-            const auto sound = plugin.State();
-            const Picture closed = PictureOf(child, false);
-            RightClickAt(child, bar[mode].x, bar[mode].y);
-            const Picture ticked = PictureOf(child, false);
-            save("on", ticked);
-            view->lpVtbl->onKeyDown(view, 0, 6, 0);     // Escape
-            const double menu_share = ShareApart(closed, ticked);
-            RightClickAt(child, bar[mode].x - (mode == 0 ? 221 : 253), bar[mode].y - 79);     // Capture A: a key, no menu
-            const bool bar_only = ShareApart(closed, PictureOf(child, false)) < 0.0005;
-            const bool opens = bar_only && menu_share > 0.002 && menu_share < 0.05 && ShareApart(closed, PictureOf(child, false)) < 0.0005 && wheel_is(true)
-                && handler.midi_changes == 0;
-            const int dirty_before = handler.dirty;
-            choose();
-            const bool off = wheel_is(false) && handler.midi_changes == 1 && handler.dirty > dirty_before && plugin.State() == sound;
-            RightClickAt(child, bar[mode].x, bar[mode].y);
-            const Picture unticked = PictureOf(child, false);
-            save("off", unticked);
-            view->lpVtbl->onKeyDown(view, 0, 6, 0);
-            const double tick_share = ShareApart(ticked, unticked);
-            const bool tick_seen = tick_share > 0.0 && tick_share < 0.002;
-            key(4);
-            const bool undone = wheel_is(true) && handler.midi_changes == 2;
-            key(4);                                     // nothing before it
-            const bool one_step = wheel_is(true) && handler.midi_changes == 2;
-            key(5);
-            const bool redone = wheel_is(false) && handler.midi_changes == 3 && plugin.State() == sound;
-            Report(opens && off && tick_seen && undone && one_step && redone && handler.begun == 0 && FileBytes(paths.bank) == bank_before,
-                   "M14 %s: a right click on Morph's bar (on Capture A none) opens the menu, ticked, and changes nothing (%d, %.2f %% of the window); the item "
-                   "lets CC1 go on all channels, tells the host and marks the project changed, the sound's state as it was (%d), the tick "
-                   "gone (%d); one step of Undo - back on, told (%d, %d), and Redo off, told (%d); no edit of a parameter, no bank written",
-                   names[mode], opens, 100.0 * menu_share, off, tick_seen, undone, one_step, redone);
-            if (mode == 3) {
-                ClickAt(child, 528, 118);               // Capture A
-                const bool captured = wheel_is(false);
-                ClickAt(child, 830, 118);               // Clear
-                const bool cleared = wheel_is(false);
-                OpenPage(child, 4);                // Demos
-                ClickAt(child, 570, 155);               // 01
-                const bool demoed = plugin.State() != sound && wheel_is(false);
-                key(4);                                 // Undo of the demo
-                const bool demo_undone = wheel_is(false);
-                controller->lpVtbl->setParamNormalized(controller, kPatchParameter, NormalizedOf(PlaceOfName("431")));
-                SendMessageW(child, WM_TIMER, 1, 0);
-                const bool other_preset = wheel_is(false);
-                Report(captured && cleared && demoed && demo_undone && other_preset && handler.midi_changes == 3,
-                       "M14 modern, the item off: Capture A (%d), Clear (%d), a demo (%d), its Undo (%d) and another preset from the host "
-                       "(%d) leave it off, the host told nothing more of CCs (%d)",
-                       captured, cleared, demoed, demo_undone, other_preset, handler.midi_changes);
+        Steinberg_IPlugView* view = window.view;
+        const HWND child = window.child;
+        const auto view_on = ViewStateBytes(mode);
+        OpenPage(child, 3, mode);
+        const auto save = [&](const char* what, const Picture& picture) {
+            png::WriteRgb(paths.folder + "\\morph_menu_" + what + "_" + names[mode] + ".png", picture.rgb.data(), picture.width, picture.height);
+        };
+        std::uint32_t tab = 4;                          // SP01's number for Morph
+        const auto wheel_is = [&](bool on) {
+            return CcTableOf(controller, on).Right() && ViewOf(controller) == ViewWithStrip(on ? view_on : ViewWithRecords(view_on, false, true), tab);
+        };
+        const auto key = [&](int modifiers) { return view->lpVtbl->onKeyDown(view, u'z', 0, static_cast<Steinberg_int16>(modifiers)) == Steinberg_kResultTrue; };
+        const auto escape = [&]() { view->lpVtbl->onKeyDown(view, 0, 6, 0); };
+        const auto shown = [&]() {
+            SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+            return PictureOf(child, false);
+        };
+        const auto menu = [&](const char* what) {
+            RightClickAt(child, at.bar(0.5));
+            const Picture picture = shown();
+            save(what, picture);
+            return picture;
+        };
+        const auto sound = plugin.State();
+        const Picture closed = shown();
+        const Picture ticked = menu("on");
+        escape();
+        const double menu_share = ShareApart(closed, ticked);
+        RightClickAt(child, at.morph(0).middle());      // Capture A: a key, no menu
+        const bool bar_only = ShareApart(closed, shown()) < 0.0005;
+        const bool opens = bar_only && menu_share > 0.004 && menu_share < 0.05 && wheel_is(true) && handler.midi_changes == 0;
+        const int dirty_before = handler.dirty;
+        ChooseInMorphMenu(child, 1, mode);
+        const bool off = wheel_is(false) && handler.midi_changes == 1 && handler.dirty > dirty_before && plugin.State() == sound;
+        const Picture unticked = menu("off");
+        escape();
+        const double tick_share = ShareApart(ticked, unticked);
+        const bool tick_seen = tick_share > 0.0 && tick_share < 0.002;
+        key(4);
+        const bool undone = wheel_is(true) && handler.midi_changes == 2;
+        key(4);                                         // nothing before it
+        const bool one_step = wheel_is(true) && handler.midi_changes == 2;
+        key(5);
+        const bool redone = wheel_is(false) && handler.midi_changes == 3 && plugin.State() == sound;
+        key(4);
+        Report(opens && off && tick_seen && undone && one_step && redone && handler.begun == 0 && FileBytes(paths.bank) == bank_before,
+               "M14 %s: a right click on Morph's bar (on Capture A none) opens the menu, the wheel ticked, and changes nothing (%d, %.2f %% of the "
+               "window); the item lets CC1 go on all channels, tells the host and marks the project changed, the sound's state as it was (%d), "
+               "the tick gone (%d); one step of Undo - back on, told (%d, %d), and Redo off, told (%d); no edit of a parameter, no bank written",
+               names[mode], opens, 100.0 * menu_share, off, tick_seen, undone, one_step, redone);
+
+        // Expression moves Morph.
+        const auto says = [&]() {
+            Steinberg_Vst_String128 text = {};
+            controller->lpVtbl->getParamStringByValue(controller, kExpressionParameter, 0.63, text);
+            return Narrow(text);
+        };
+        const std::string says_before = says();
+        const auto expression = [&]() { return controller->lpVtbl->getParamNormalized(controller, kExpressionParameter); };
+        const int dirty_switch = handler.dirty, midi_switch = handler.midi_changes;
+        handler.Forget();
+        ChooseInMorphMenu(child, 0, mode);
+        const auto led = plugin.State();
+        const bool switched = led != sound && says() == "Morph 63%" && says_before != "Morph 63%" && handler.dirty > dirty_switch
+            && window.Morph() == 0.5 && expression() == 0.5;
+        const Picture dim = menu("expression");
+        // The dim line: a click does nothing and the menu stays; its tick is there, drawn in the dim ink.
+        ClickAt(child, MorphMenuItem(at, 1));
+        const bool stays_open = ShareApart(dim, shown()) == 0.0;
+        escape();
+        const bool rests = stays_open && wheel_is(true) && handler.midi_changes == midi_switch && plugin.State() == led;
+        const Place wheel = MorphMenuItem(at, 1);
+        const auto brightest = [&](const Picture& picture, int left, int right) {
+            int most = 0;
+            const COLORREF paper = ColourAt(picture, wheel.x + (at.wide() ? 200 : 170), wheel.y + (at.wide() ? 24 : 20) / 2 - 2);
+            for (int y = wheel.y - 7; y <= wheel.y + 7; ++y) {
+                for (int x = left; x < right; ++x) {
+                    const COLORREF one = ColourAt(picture, x, y);
+                    const int apart = std::abs(GetRValue(one) - GetRValue(paper)) + std::abs(GetGValue(one) - GetGValue(paper)) + std::abs(GetBValue(one) - GetBValue(paper));
+                    most = apart > most ? apart : most;
+                }
             }
-        } else {
-            Report(false, "M14 %s: a window", names[mode]);
+            return most;
+        };
+        const int left = at.bar(0.5).x;
+        const int tick_lit = brightest(ticked, left + 3, left + 18), tick_dim = brightest(dim, left + 3, left + 18);
+        const int text_lit = brightest(ticked, left + 24, left + 150), text_dim = brightest(dim, left + 24, left + 150);
+        const bool dimmed = tick_dim > 60 && 4 * text_dim < 3 * text_lit && tick_lit > 0;
+        key(4);
+        const bool back = plugin.State() == sound && says() == says_before;
+        key(5);
+        const bool again = plugin.State() == led && says() == "Morph 63%";
+        ChooseInMorphMenu(child, 0, mode);
+        const bool off_again = says() == says_before && window.Morph() == 0.5;
+        ChooseInMorphMenu(child, 1, mode);              // ... and the wheel's line works again
+        const bool wheel_works = wheel_is(false);
+        // Where the key -> Morph was, there is Expression's bar: a click there switches nothing.
+        const auto before_click = plugin.State();
+        ClickAt(child, at.wide() ? 230 : 226, at.top() + 20);
+        const bool no_key = plugin.State() == before_click && says() == says_before;
+        Report(switched && rests && dimmed && back && again && off_again && wheel_works && no_key,
+               "UI-04 %s: \"Expression moves Morph\" in the menu switches it, Morph and Expression where they were (%d); the wheel's line is "
+               "then dim (its text %d of %d, its tick %d of %d: %d) and does nothing (%d); one step of Undo (%d) and Redo (%d); off again (%d), the "
+               "wheel's line works (%d); no key -> Morph beside EXPRESSION (%d)",
+               names[mode], switched, text_dim, text_lit, tick_dim, tick_lit, dimmed, rests, back, again, off_again, wheel_works, no_key);
+        if (mode == 3) {
+            const int told = handler.midi_changes;
+            ClickAt(child, at.morph(0));                // Capture A
+            const bool captured = wheel_is(false);
+            ClickAt(child, at.morph(3));                // Clear
+            const bool cleared = wheel_is(false);
+            OpenPage(child, 4);                         // Demos
+            tab = 5;
+            ClickAt(child, at.demo(0));                 // 01
+            const bool demoed = plugin.State() != sound && wheel_is(false);
+            key(4);                                     // Undo of the demo
+            const bool demo_undone = wheel_is(false);
+            controller->lpVtbl->setParamNormalized(controller, kPatchParameter, NormalizedOf(PlaceOfName("431")));
+            SendMessageW(child, WM_TIMER, 1, 0);
+            const bool other_preset = wheel_is(false);
+            Report(captured && cleared && demoed && demo_undone && other_preset && handler.midi_changes == told,
+                   "M14 modern, the item off: Capture A (%d), Clear (%d), a demo (%d), its Undo (%d) and another preset from the host "
+                   "(%d) leave it off, the host told nothing more of CCs (%d)",
+                   captured, cleared, demoed, demo_undone, other_preset, handler.midi_changes - told);
         }
-        if (view != nullptr) {
-            view->lpVtbl->removed(view);
-            view->lpVtbl->setFrame(view, nullptr);
-            view->lpVtbl->release(view);
-        }
-        DestroyWindow(frame.window);
-        plugin.Stop();
-        plugin.Free();
+        window.Close();
     }
 }
 #endif
@@ -12253,8 +12439,9 @@ void CheckModWheelMenu(Module& module, HostContext& host, const Paths& paths) {
 #if defined(_WIN32)
 // ---- checks: the macros' strip under the window (0.8, UI-03, the author's decision of 23.12.2026) ------------------------------
 // The panel under the Macros button covered most of the parameters: nothing under it could be seen or edited while a macro
-// was moved. Now the button opens a strip under the layout, in every layout: Expression, the keys of the other pages and the
-// eight macros in a row; the window grows by it. The other pages open in the panel, which its head drags out of the way.
+// was moved. Now the button opens a strip under the layout, in every layout: Expression, the tabs of the pages (UI-04, the
+// author's decision 26) and under them the page, first the eight macros in a row; the window grows by it. Only the table of
+// all values that Randomize works on opens in the panel, which its head drags out of the way.
 
 void CheckStrip(Module& module, HostContext& host, const Paths& paths) {
     const char* names[5] = {"compact", "wide", "matrix", "modern", "vintage"};
@@ -12292,8 +12479,8 @@ void CheckStrip(Module& module, HostContext& host, const Paths& paths) {
             return client.right == at.width() && client.bottom == height && told.right - told.left == at.width() && told.bottom - told.top == height
                 && window.frame.width == at.width() && window.frame.height == height;
         };
-        // The layout without its top row, whose Macros button is lit while the strip is open, and in Vintage without the tempo's
-        // lamp, which beats.
+        // The layout without its top row, whose Macros button is lit while the strip is open, without the arrow that opens the
+        // strip and is not there while it is open, and in Vintage without the tempo's lamp, which beats.
         const int below = mode == 4 ? 70 : 52;
         const auto layout = [&](const Picture& picture) {
             Picture cut = part(picture, 0, below, at.width() - 16, at.top());
@@ -12301,6 +12488,10 @@ void CheckStrip(Module& module, HostContext& host, const Paths& paths) {
                 for (int y = 540 - below; y < 585 - below; ++y) {
                     std::fill_n(cut.rgb.begin() + (static_cast<std::ptrdiff_t>(y) * cut.width + 850) * 3, 60 * 3, static_cast<unsigned char>(0));
                 }
+            }
+            const Area arrow = at.arrow();
+            for (int y = arrow.top - below; y < arrow.bottom - below && !cut.rgb.empty(); ++y) {
+                std::fill_n(cut.rgb.begin() + (static_cast<std::ptrdiff_t>(y) * cut.width + arrow.left) * 3, arrow.width() * 3, static_cast<unsigned char>(0));
             }
             return cut;
         };
@@ -12333,7 +12524,7 @@ void CheckStrip(Module& module, HostContext& host, const Paths& paths) {
         const std::string marked = text_of();
         ClickAt(child, at.mark(4));
         ClickAt(child, at.card(0));                 // Space: mapped by the click
-        const POINT space = at.card(0);
+        const Place space = at.card(0);
         DragFrom(child, space.x, space.y, space.x + 40, space.y);
         const double dragged = value(kFirstControlParameter);
         TurnWheelAt(child, space.x, space.y, 5);
@@ -12344,61 +12535,68 @@ void CheckStrip(Module& module, HostContext& host, const Paths& paths) {
             && std::fabs(expression - 0.53) < 1e-6;
         const Picture used = save("used");
 
-        // The keys open the pages in the panel, a second click closes them; the head drags it away - in Modern to the left, off
-        // the tap's parameters -, a double click on it brings it back.
-        ClickAt(child, at.page(3));
-        const Picture morph = save("morph");
+        // Values... on Randomize opens the table in the panel: the head drags it away - in Modern to the left, off the tap's
+        // parameters -, a double click on it brings it back.
+        OpenPage(child, 2, mode);
+        ClickAt(child, at.values());
+        SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+        const Picture table = save("values");
+        constexpr int kHigh = StripPlaces::kPanelHeight;
         const int left = at.panel_left(), top = at.panel_top(), width = at.panel_width();
-        const bool page_open = ShareApart(part(used, left, top, left + width, top + 340), part(morph, left, top, left + width, top + 340)) > 0.05;
+        const bool page_open = ShareApart(part(used, left, top, left + width, top + kHigh), part(table, left, top, left + width, top + kHigh)) > 0.05;
         DragFrom(child, left + 200, top + 16, left + 200 - (at.wide() ? 430 : 20), top + 16 + 100);
-        const Picture moved = save("morph_moved");
+        const Picture moved = save("values_moved");
         const int now_left = left - (at.wide() ? 430 : 20), now_top = top + 100;
-        const bool dragged_away = ShareApart(part(morph, left + 8, top + 45, left + width - 8, top + 330),
-                                             part(moved, now_left + 8, now_top + 45, now_left + width - 8, now_top + 330)) == 0.0;
-        const bool uncovered = !at.wide() || ShareApart(part(used, 690, top, 1100, top + 300), part(moved, 690, top, 1100, top + 300)) == 0.0;
+        const bool dragged_away = ShareApart(part(table, left + 8, top + 45, left + width - 8, top + kHigh - 10),
+                                             part(moved, now_left + 8, now_top + 45, now_left + width - 8, now_top + kHigh - 10)) == 0.0;
+        const bool uncovered = !at.wide() || ShareApart(part(used, 690, top, 1100, top + kHigh), part(moved, 690, top, 1100, top + kHigh)) == 0.0;
         // Drawn far beyond the corner it stays within the window, whole.
         DragFrom(child, now_left + 200, now_top + 16, now_left + 200 - 3000, now_top + 16 - 3000);
         const Picture cornered = PictureOf(child, false);
-        const bool within = ShareApart(part(morph, left + 8, top + 45, left + width - 8, top + 330),
-                                       part(cornered, 8, 45, width - 8, 330)) == 0.0;
+        const bool within = ShareApart(part(table, left + 8, top + 45, left + width - 8, top + kHigh - 10),
+                                       part(cornered, 8, 45, width - 8, kHigh - 10)) == 0.0;
         DoubleClickAt(child, 200, 16);
-        const bool back = within && ShareApart(part(morph, left, top + 45, left + width, top + 340),
-                                     part(PictureOf(child, false), left, top + 45, left + width, top + 340)) == 0.0;
-        ClickAt(child, at.page(5));
-        const Picture routing = save("routing");
-        const bool routed = ShareApart(part(morph, left, top, left + width, top + 340), part(routing, left, top, left + width, top + 340)) > 0.05;
-        ClickAt(child, at.page(5));
+        const bool back = within && ShareApart(part(table, left, top + 45, left + width, top + kHigh),
+                                     part(PictureOf(child, false), left, top + 45, left + width, top + kHigh)) == 0.0;
+        ClickAt(child, at.values());
+        SendMessageW(child, WM_MOUSELEAVE, 0, 0);
         const bool closed_page = plainly_apart(layout(used), layout(PictureOf(child, false))) == 0.0;
 
-        // The button again: the window as it was, the view's state too.
+        // The button goes to Macros, and there gives the window back as it was, the view's state too.
+        ClickAt(child, at.button());
         ClickAt(child, at.button());
         Pump(50);
         const bool given_back = size_is(at.top()) && ViewOf(window.plugin.controller) == view_before;
-        Report(grown && covered == 0.0 && kept && works && page_open && dragged_away && uncovered && back && routed && closed_page && given_back,
+        Report(grown && covered == 0.0 && kept && works && page_open && dragged_away && uncovered && back && closed_page && given_back,
                "UI-03 %s: the Macros button opens the strip under the layout, the window %d higher (%d), nothing of the layout covered (%.4f "
-               "apart), kept with the view (%d); a mark \"%s\", a macro dragged to %.2f and turned to %.2f, Expression to %.2f (%d); the key "
-               "Morph opens its page (%d), its head drags it (%d) off what it covered (%d), never out of the window, and a double click puts it "
-               "back (%d); Routing (%d), "
-               "closed by its key (%d); the button gives the room back (%d)",
+               "apart), kept with the view (%d); a mark \"%s\", a macro dragged to %.2f and turned to %.2f, Expression to %.2f (%d); Values... "
+               "opens its table (%d), its head drags it (%d) off what it covered (%d), never out of the window, and a double click puts it "
+               "back (%d); closed by its key (%d); the button gives the room back (%d)",
                names[mode], at.height(), grown, covered, kept, marked.c_str(), dragged, turned, expression, works, page_open, dragged_away, uncovered,
-               back, routed, closed_page, given_back);
+               back, closed_page, given_back);
 
-        // A host that gives no room: the macros in the panel over the layout, as before 0.8. And one that opens the project with
+        // A host that gives no room: the same strip over the layout's lower part (UI-04). And one that opens the project with
         // the strip open is told its size at once; the zoom keeps the proportions with it.
+        SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+        const Picture before_refused = PictureOf(child, false);
         window.frame.refuse = true;
         ClickAt(child, at.button());
         Pump(50);
         RECT client = {};
         GetClientRect(child, &client);
         const Picture refused = save("refused");
-        const bool over = client.bottom == at.top() && ShareApart(layout(before), layout(refused)) > 0.05 && ViewOf(window.plugin.controller) == view_before;
+        const bool over = client.bottom == at.top() && ShareApart(layout(before), layout(refused)) > 0.05 && TabShown(child, mode, true) == 0
+            && ViewOf(window.plugin.controller) == ViewWithStrip(view_before);
+        const int asked = window.frame.asked;
         ClickAt(child, at.button());
-        const bool over_closed = plainly_apart(layout(PictureOf(child, false)), layout(used)) == 0.0;
+        SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+        const bool over_closed = window.frame.asked == asked && ViewOf(window.plugin.controller) == view_before
+            && plainly_apart(layout(PictureOf(child, false)), layout(before_refused)) == 0.0;
         window.frame.refuse = false;
         window.Close();
         MorphWindow again;
         bool reopened = false, zoomed = false, gripped = false, switched = mode != 3;
-        if (again.Open(module, host, StateBytes(712, false, 0), mode, true)) {
+        if (again.Open(module, host, StateBytes(712, false, 0), static_cast<int>(mode), 1)) {
             GetClientRect(again.child, &client);
             reopened = client.right == at.width() && client.bottom == at.top() + at.height();
             Steinberg_ViewRect wanted = {0, 0, at.width() * 5 / 4 - 7, (at.top() + at.height()) * 5 / 4 + 9};
@@ -12425,7 +12623,7 @@ void CheckStrip(Module& module, HostContext& host, const Paths& paths) {
         }
         again.Close();
         Report(over && over_closed && reopened && zoomed && gripped && switched,
-               "UI-03 %s: a host that refuses the room gets the macros over the layout, as before (%d), closed again (%d); a project saved with "
+               "UI-03 %s: a host that refuses the room gets the same strip over the layout (%d), closed again (%d); a project saved with "
                "the strip opens with it (%d); 125 %% is 125 %% of all of it (%d), the grip in its corner gives 110 %% (%d); another layout "
                "keeps the strip (%d)",
                names[mode], over, over_closed, reopened, zoomed, gripped, switched);
@@ -12434,60 +12632,765 @@ void CheckStrip(Module& module, HostContext& host, const Paths& paths) {
 #endif
 
 #if defined(_WIN32)
-/// QA pictures (no checks): the Macros page with Expression -> Morph on, and the Morph page with both ends, in each
-/// of the five layouts.
-void SaveMorphViews(Module& module, HostContext& host, const Paths& paths) {
+// ---- checks: the pages as tabs in the strip (0.8, UI-04, the author's decision 26) ---------------------------------------------
+// The macros made room for themselves, the other pages lay over what the user listens to and edits. Now all six are tabs of
+// the strip: the layout stays in sight, everything more is under it.
+
+/// Every band open to every value Randomize can change: on, on its own, no group, no sync, no note.
+ud::Patch OpenPatch() {
+    ud::Patch patch = ud::kPedalPatches.patch[PlaceOfName("611")];
+    for (int number = 0; number < 8; ++number) {
+        ud::BandParams& band = patch.band[number];
+        band = ud::BandOff(number + 1);
+        band.on = true;
+        band.time_ms = 60.0f + 45.0f * static_cast<float>(number);
+        band.low_cut = 4.0f;
+        band.high_cut = 5.0f;
+        band.feedback = 3.0f;
+        band.tap = 50.0f;
+        band.speed = 4.0f;
+        band.depth = 4.0f;
+        band.pan = number % 2 ? 2.0f : -2.0f;
+        band.level = 6.0f;
+    }
+    return patch;
+}
+
+/// The nine values of Randomize's rows in a patch's band.
+std::array<float, 9> RowsOf(const ud::BandParams& band) {
+    return {band.time_ms, band.tap, band.level, band.pan, band.feedback, band.low_cut, band.high_cut, band.speed, band.depth};
+}
+
+void CheckTabs(Module& module, HostContext& host, const Paths& paths) {
+    const char* names[5] = {"compact", "wide", "matrix", "modern", "vintage"};
+    const char* pages[6] = {"macros", "patterns", "randomize", "morph", "demos", "routing"};
+    const ud::Patch open_patch = OpenPatch();
+    ud::Patch other_patch = open_patch;
+    for (ud::BandParams& band : other_patch.band) {
+        band.time_ms *= 0.5f;
+        band.pan = -band.pan;
+    }
+    const auto controls_of = [](float position) {
+        std::vector<ControlBytes> controls(8);
+        controls[0] = {position, ud::ControlTarget::Feedback, 6, 2.0f, 7.5f};
+        controls[1] = {0.5f, ud::ControlTarget::HighCut, 8, 0.0f, 10.0f};
+        controls[2] = {0.25f, ud::ControlTarget::Pan, 8, -10.0f, 10.0f};
+        controls[3] = {1.0f, ud::ControlTarget::Time, 7, 0.0f, 100.0f};
+        controls[4] = {0.5f, ud::ControlTarget::EffectLevel, 1, 0.0f, 10.0f};
+        return controls;
+    };
+    // The project of most of it: the open patch, another sound on side B.
+    std::vector<unsigned char> project = StateBytes(611, false, 0, std::vector<ControlBytes>(8), {{611, open_patch}});
+    {
+        project.resize(project.size() - 8);
+        std::vector<unsigned char> settings;
+        PushNumber(settings, 0);
+        PushCompareRecord(settings, 611, &other_patch);
+        PushNumber(project, static_cast<std::uint32_t>(settings.size()));
+        project.insert(project.end(), settings.begin(), settings.end());
+    }
+    const auto controlled = StateBytes(611, false, 0, controls_of(0.4f), {{611, open_patch}});
+
+    for (const float zoom : {1.0f, 1.5f}) {
+        const int percent = static_cast<int>(100.0f * zoom);
+        for (unsigned mode = 0; mode < 5; ++mode) {
+            const auto px = [zoom](int n) { return static_cast<int>(static_cast<float>(n) * zoom + 0.5f); };
+            const auto scaled = [&](const Area& area) { return Area{px(area.left), px(area.top), px(area.right), px(area.bottom)}; };
+            const auto spot = [&](const Place& place) { return Place{px(place.x), px(place.y)}; };
+            const auto part = [&](const Picture& picture, const Area& at_100) {
+                const Area area = scaled(at_100);
+                Picture cut;
+                if (picture.rgb.empty() || area.left < 0 || area.top < 0 || area.right > picture.width || area.bottom > picture.height) return cut;
+                cut.width = area.width();
+                cut.height = area.height();
+                cut.rgb.resize(static_cast<std::size_t>(cut.width) * cut.height * 3);
+                for (int y = 0; y < cut.height; ++y) {
+                    std::memcpy(cut.rgb.data() + static_cast<std::size_t>(y) * cut.width * 3,
+                                picture.rgb.data() + (static_cast<std::size_t>(area.top + y) * picture.width + area.left) * 3,
+                                static_cast<std::size_t>(cut.width) * 3);
+                }
+                return cut;
+            };
+            const StripPlaces at{mode};
+            const auto shown = [](HWND child) {
+                SendMessageW(child, WM_MOUSELEAVE, 0, 0);
+                return PictureOf(child, false);
+            };
+            const auto height_is = [&](HWND child, int height) {
+                RECT client = {};
+                GetClientRect(child, &client);
+                return client.right == px(at.width()) && std::abs(client.bottom - px(height)) <= 1;
+            };
+            const auto told_is = [](MorphWindow& window) {      // ... and what the host is told of it
+                RECT client = {};
+                GetClientRect(window.child, &client);
+                Steinberg_ViewRect told = {};
+                window.view->lpVtbl->getSize(window.view, &told);
+                return told.right - told.left == client.right && told.bottom - told.top == client.bottom;
+            };
+            const auto press = [&](HWND child, const Area& area) { ClickAt(child, spot(area.middle())); };
+            // A key is lit: the line along its lower edge.
+            const auto lit = [&](const Picture& picture, const Area& at_100) {
+                const Area area = scaled(at_100);
+                const int x = area.middle().x;
+                return ColourAt(picture, x, area.bottom - 1) != ColourAt(picture, x, area.top + 1);
+            };
+            // The table of all values is open: it lies over most of what was there.
+            const auto table_open = [&](const Picture& without, const Picture& now) { return ShareApart(part(without, at.panel()), part(now, at.panel())) > 0.3; };
+
+            // 1. Each tab: the window's height and the layout as with Macros, and in the strip nothing beside the parts it should
+            // have, no text up to the edge of its box - with a plain preset, and with a demo of long names, Morph moved by
+            // Expression and controls assigned.
+            struct Label {
+                Area area;
+                int side;                           // the text stands at its left (0), in its middle (1), at its right (2)
+            };
+            const auto places_of = [&](int page, std::vector<Area>& keys, std::vector<Area>& frames, std::vector<Label>& labels) {
+                keys = {at.expression_strip()};
+                for (int tab = 0; tab < StripPlaces::kTabs; ++tab) keys.push_back(at.tab(tab));
+                frames = {at.close()};
+                labels.clear();
+                const int first = at.first();
+                switch (page) {
+                    case 0:
+                        keys.push_back(at.auto_map());
+                        keys.push_back(at.center());
+                        for (int card = 0; card < 8; ++card) keys.push_back(at.card_box(card));
+                        break;
+                    case 1:
+                        for (int key = 0; key < 13; ++key) keys.push_back(at.pattern(key));
+                        frames.push_back(at.preview());
+                        if (at.wide()) labels.push_back({at.at(16, 104, 557, 22), 0});
+                        break;
+                    case 2:
+                        for (int key = 0; key < 3; ++key) keys.push_back(at.intensity(key));
+                        keys.insert(keys.end(), {at.lock_all(), at.unlock_all(), at.values(), at.randomize()});
+                        for (int row = 0; row < 9; ++row) keys.push_back(at.lock_value(row));
+                        for (int tap = 0; tap < 8; ++tap) keys.push_back(at.lock_tap(tap));
+                        if (at.wide()) labels.insert(labels.end(), {{at.at(16, 73, 92, 25), 0}, {at.at(16, 103, 92, 25), 0}});
+                        break;
+                    case 3:
+                        for (int key = 0; key < 18; ++key) {
+                            if (key != 10) keys.push_back(at.morph(key));
+                        }
+                        frames.push_back(at.at(at.morph(10).left - 5, first, at.morph(10).width() + 10, at.wide() ? 32 : 26));
+                        if (at.wide()) {
+                            labels.insert(labels.end(), {{at.at(16, 74, 266, 20), 0}, {at.at(286, 74, 180, 20), 1}, {at.at(470, 74, 265, 20), 2},
+                                                         {at.at(157, 100, 141, 27), 0}, {at.at(750, 42, 354, 15), 0}});
+                        } else {
+                            labels.insert(labels.end(), {{at.at(12, 95, 206, 15), 0}, {at.at(222, 95, 184, 15), 1}, {at.at(410, 95, 206, 15), 2},
+                                                         {at.at(12, 135, 50, 22), 0}});
+                        }
+                        break;
+                    case 4:
+                        for (int index = 0; index < 12; ++index) keys.push_back(at.demo(index));
+                        break;
+                    default:
+                        for (int card = 0; card < 8; ++card) keys.push_back(at.card_box(card));
+                        break;
+                }
+            };
+            const auto faults_of = [&](const Picture& picture, int page) {
+                std::vector<Area> keys, frames;
+                std::vector<Label> labels;
+                places_of(page, keys, frames, labels);
+                std::string faults;
+                std::vector<bool> inside(static_cast<std::size_t>(picture.width) * picture.height, false);
+                const auto cover = [&](const Area& at_100) {
+                    const Area area = scaled(at_100);
+                    for (int y = std::max(0, area.top - 1); y < std::min(picture.height, area.bottom + 1); ++y) {
+                        for (int x = std::max(0, area.left - 1); x < std::min(picture.width, area.right + 1); ++x) {
+                            inside[static_cast<std::size_t>(y) * picture.width + x] = true;
+                        }
+                    }
+                };
+                for (const auto* some : {&keys, &frames}) {
+                    for (const Area& area : *some) cover(area);
+                }
+                for (const Label& label : labels) cover(label.area);
+                cover({at.width() - at.margin(), at.top() + at.height() - at.margin(), at.width(), at.top() + at.height()});    // the grip
+                const COLORREF paper = ColourAt(picture, px(3), px(at.top() + 5));
+                int stray = 0, stray_x = 0, stray_y = 0;
+                for (int y = px(at.top()) + 3; y < picture.height; ++y) {
+                    for (int x = 0; x < picture.width; ++x) {
+                        if (inside[static_cast<std::size_t>(y) * picture.width + x] || ColourAt(picture, x, y) == paper) continue;
+                        ++stray;
+                        stray_x = x;
+                        stray_y = y;
+                    }
+                }
+                if (stray > 0) faults += " stray " + std::to_string(stray) + " at " + std::to_string(stray_x) + "," + std::to_string(stray_y);
+                // The column inside a box's edge is of one colour: its text ends before it.
+                const auto edge_clear = [&](const Area& at_100, int inset, int trim, bool left, bool right) {
+                    const Area area = scaled(at_100);
+                    for (const int x : {area.left + inset, area.right - 1 - inset}) {
+                        if (x < area.middle().x ? !left : !right) continue;
+                        const COLORREF one = ColourAt(picture, x, area.top + trim);
+                        for (int y = area.top + trim; y < area.bottom - trim; ++y) {
+                            if (ColourAt(picture, x, y) != one) return false;
+                        }
+                    }
+                    return true;
+                };
+                for (std::size_t key = 0; key < keys.size(); ++key) {
+                    // A card of 88 has names from edge to edge in Compact; cut off they would reach its last column.
+                    if (!edge_clear(keys[key], keys[key].height() == 88 ? 0 : 1, 6, true, true)) faults += " key " + std::to_string(key) + " to its edge";
+                }
+                for (std::size_t label = 0; label < labels.size(); ++label) {
+                    if (!edge_clear(labels[label].area, 0, 1, labels[label].side != 0, labels[label].side != 2)) faults += " label " + std::to_string(label) + " to its edge";
+                }
+                return faults;
+            };
+            for (const bool busy : {false, true}) {
+                MorphWindow window;
+                bool opened = window.Open(module, host, busy ? controlled : StateBytes(712, false, 0), static_cast<int>(mode), 0, zoom);
+                std::string faults;
+                int same = 0, steady = 0, lit_right = 0;
+                if (opened) {
+                    const HWND child = window.child;
+                    press(child, at.arrow());
+                    Pump(50);
+                    if (busy) {
+                        press(child, at.tab(4));
+                        press(child, at.demo(8));       // 09 Rain on Mercury, Raindrops and Downpour
+                        press(child, at.tab(3));
+                        const Place bar = spot(at.bar(0.5));
+                        RightClickAt(child, bar);
+                        ClickAt(child, Place{bar.x + px(40), bar.y + px(at.wide() ? 15 : 13)});     // Expression moves Morph
+                        press(child, at.tab(0));
+                    }
+                    const Picture macros = shown(child);
+                    const int asked = window.frame.asked;
+                    // The layout with its top row, but for Vintage's lamp, which beats: the pages change nothing of it.
+                    const auto layout = [&](const Picture& picture) {
+                        Picture cut = part(picture, {0, 0, at.width(), at.top()});
+                        if (mode == 4 && !cut.rgb.empty()) {
+                            for (int y = px(540); y < px(585); ++y) {
+                                std::fill_n(cut.rgb.begin() + (static_cast<std::ptrdiff_t>(y) * cut.width + px(850)) * 3, px(60) * 3, static_cast<unsigned char>(0));
+                            }
+                        }
+                        return cut;
+                    };
+                    for (int page : {1, 2, 3, 4, 5, 0}) {
+                        press(child, at.tab(page));
+                        const Picture picture = shown(child);
+                        png::WriteRgb(paths.folder + "\\tabs" + std::to_string(percent) + "_" + names[mode] + "_" + pages[page] + (busy ? "_busy" : "") + ".png",
+                                      picture.rgb.data(), picture.width, picture.height);
+                        same += ShareApart(layout(macros), layout(picture)) == 0.0 ? 1 : 0;
+                        steady += height_is(child, at.top() + at.height()) && told_is(window) && window.frame.asked == asked ? 1 : 0;
+                        int lit_tabs = 0;
+                        for (int tab = 0; tab < StripPlaces::kTabs; ++tab) lit_tabs |= lit(picture, at.tab(tab)) ? 1 << tab : 0;
+                        lit_right += lit_tabs == 1 << page ? 1 : 0;
+                        const std::string found = faults_of(picture, page);
+                        if (!found.empty()) faults += std::string(" [") + pages[page] + found + "]";
+                    }
+                    // A second click on the tab that is open: nothing.
+                    press(child, at.tab(3));
+                    const Picture once = shown(child);
+                    press(child, at.tab(3));
+                    opened = ShareApart(once, shown(child)) == 0.0;
+                }
+                window.Close();
+                Report(opened && same == 6 && steady == 6 && lit_right == 6 && faults.empty(),
+                       "UI-04 %s %d %%, %s: each tab leaves the layout as with Macros, to the pixel (%d/6), and the window as high, the host asked nothing "
+                       "(%d/6), its own tab lit (%d/6), a second click on it nothing (%d); nothing drawn beside its parts, no text to the edge of its box%s",
+                       names[mode], percent, busy ? "a demo, Expression moves Morph" : "712", same, steady, lit_right, opened, faults.c_str());
+            }
+
+            // 2. Every key of every tab, clicked where it is drawn, does what it did on its page before.
+            MorphWindow window;
+            if (!window.Open(module, host, project, static_cast<int>(mode), 0, zoom)) {
+                Report(false, "UI-04 %s %d %%: a window", names[mode], percent);
+                window.Close();
+                continue;
+            }
+            const HWND child = window.child;
+            const auto state = [&]() { return window.plugin.State(); };
+            const auto design = [&]() {
+                std::vector<std::pair<int, ud::Patch>> edits;
+                EditedIn(state(), &edits);
+                for (const auto& edit : edits) {
+                    if (edit.first == 611) return edit.second;
+                }
+                return ud::kPedalPatches.patch[PlaceOfName("611")];
+            };
+            const auto value = [&](Steinberg_Vst_ParamID id) { return window.plugin.controller->lpVtbl->getParamNormalized(window.plugin.controller, id); };
+            press(child, at.arrow());
+            Pump(50);
+            {
+                press(child, at.tab(1));
+                const auto before = state();
+                const auto applied = [&](std::initializer_list<int> keys) {
+                    for (const int key : keys) press(child, at.pattern(key));
+                    const bool only_preview = state() == before;
+                    press(child, at.pattern(12));
+                    const auto after = state();
+                    const bool undone = after != before && window.Undo() && state() == before;
+                    return only_preview && undone ? after : std::vector<unsigned char>{};
+                };
+                std::vector<std::vector<unsigned char>> shapes, sizes, widths;
+                for (int key = 0; key < 6; ++key) shapes.push_back(applied({key, 7, 11}));
+                for (int key = 6; key < 9; ++key) sizes.push_back(applied({0, key, 11}));
+                for (int key = 9; key < 12; ++key) widths.push_back(applied({0, 7, key}));
+                const auto distinct = [](std::vector<std::vector<unsigned char>> some) {
+                    if (std::any_of(some.begin(), some.end(), [](const auto& one) { return one.empty(); })) return 0;
+                    std::sort(some.begin(), some.end());
+                    return static_cast<int>(std::unique(some.begin(), some.end()) - some.begin());
+                };
+                press(child, at.pattern(0));
+                press(child, at.pattern(7));
+                press(child, at.pattern(11));
+                press(child, at.pattern(12));
+                const ud::Patch ping_pong = design();
+                const bool panned = ping_pong.band[0].pan == -10.0f && ping_pong.band[1].pan == 10.0f;
+                window.Undo();
+                const int six = distinct(shapes), three = distinct(sizes), wide = distinct(widths);
+                Report(six == 6 && three == 3 && wide == 3 && panned,
+                       "UI-04 %s %d %%, Patterns: a shape, a size, a width only show; Apply writes them, one step of Undo each - %d/6 shapes, %d/3 sizes, "
+                       "%d/3 widths, Ping Pong panned hard (%d)", names[mode], percent, six, three, wide, panned);
+            }
+            {
+                press(child, at.tab(2));
+                const auto before = state();
+                const auto rows_changed = [&]() {
+                    const ud::Patch now = design();
+                    unsigned changed = 0;
+                    for (int band = 0; band < 8; ++band) {
+                        const auto one = RowsOf(open_patch.band[band]), other = RowsOf(now.band[band]);
+                        for (int row = 0; row < 9; ++row) changed |= one[row] != other[row] ? 1u << row : 0u;
+                    }
+                    return changed;
+                };
+                const auto taps_changed = [&]() {
+                    const ud::Patch now = design();
+                    unsigned changed = 0;
+                    for (int band = 0; band < 8; ++band) changed |= RowsOf(open_patch.band[band]) != RowsOf(now.band[band]) ? 1u << band : 0u;
+                    return changed;
+                };
+                press(child, at.lock_all());
+                press(child, at.randomize());
+                const bool all_held = state() == before;
+                int rows = 0, taps = 0;
+                for (int row = 0; row < 9; ++row) {
+                    press(child, at.lock_all());
+                    press(child, at.lock_value(row));       // this one let go
+                    press(child, at.randomize());
+                    rows += rows_changed() == 1u << row ? 1 : 0;
+                    window.Undo();
+                }
+                for (int tap = 0; tap < 8; ++tap) {
+                    press(child, at.unlock_all());
+                    press(child, at.lock_tap(tap));
+                    press(child, at.randomize());
+                    taps += taps_changed() == (0xffu & ~(1u << tap)) ? 1 : 0;
+                    window.Undo();
+                }
+                // How far: the times move by less than a sixth of an octave with Subtle, more with Bold (of many draws).
+                double reach[3] = {};
+                press(child, at.unlock_all());
+                for (int key = 0; key < 3; ++key) {
+                    press(child, at.intensity(key));
+                    for (int draw = 0; draw < 12; ++draw) {
+                        press(child, at.randomize());
+                        const ud::Patch now = design();
+                        for (int band = 0; band < 8; ++band) {
+                            reach[key] = std::fmax(reach[key], std::fabs(std::log2(static_cast<double>(now.band[band].time_ms / open_patch.band[band].time_ms))));
+                        }
+                        window.Undo();
+                    }
+                }
+                press(child, at.intensity(1));
+                const bool levels = reach[0] > 0.0 && reach[0] < 0.1 && reach[1] < 0.27 && reach[2] > reach[1] && reach[1] > reach[0];
+                Report(all_held && rows == 9 && taps == 8 && levels && state() == before,
+                       "UI-04 %s %d %%, Randomize: all locked, nothing moves (%d); one value let go, only it moves (%d/9); a tap locked, only it stays "
+                       "(%d/8); Subtle %.3f, Musical %.3f, Bold %.3f octaves of time at most (%d)",
+                       names[mode], percent, all_held, rows, taps, reach[0], reach[1], reach[2], levels);
+
+                // The table behind Values...: the same locks, both ways; its ways of closing.
+                const Picture without = shown(child);
+                press(child, at.lock_value(0));
+                press(child, at.values());
+                const Picture with = shown(child);
+                if (zoom == 1.0f) png::WriteRgb(paths.folder + "\\tabs100_" + names[mode] + "_values.png", with.rgb.data(), with.width, with.height);
+                const bool opens = table_open(without, with) && lit(with, at.cell(1, 0)) && !lit(with, at.cell(2, 0)) && lit(with, at.lock_value(0));
+                press(child, at.cell(1, 0));            // Time let go in the table
+                press(child, at.cell(0, 2));            // tap 2 locked there
+                press(child, at.cell(4, 5));            // and the pan of tap 5
+                const Picture edited = shown(child);
+                const bool follows = !lit(edited, at.lock_value(0)) && lit(edited, at.lock_tap(1)) && !lit(edited, at.lock_tap(4)) && lit(edited, at.cell(0, 2));
+                press(child, at.randomize());
+                const ud::Patch now = design();
+                const bool heeded = RowsOf(now.band[1]) == RowsOf(open_patch.band[1]) && now.band[4].pan == open_patch.band[4].pan
+                    && now.band[0].time_ms != open_patch.band[0].time_ms;
+                window.Undo();
+                press(child, at.lock_tap(1));           // and let go by the strip: gone from the table
+                const bool returns = !lit(shown(child), at.cell(0, 2));
+                press(child, at.unlock_all());
+                const auto closed = [&]() { return !table_open(without, shown(child)); };
+                press(child, at.values());
+                const bool by_key = closed();
+                press(child, at.values());
+                press(child, at.panel_close());
+                const bool by_cross = closed();
+                press(child, at.values());
+                const bool by_escape = window.view->lpVtbl->onKeyDown(window.view, 0, kKeyEscape, 0) == Steinberg_kResultTrue && closed()
+                    && height_is(child, at.top() + at.height()) && window.view->lpVtbl->onKeyDown(window.view, 0, kKeyEscape, 0) != Steinberg_kResultTrue
+                    && height_is(child, at.top() + at.height());
+                press(child, at.values());
+                press(child, at.tab(5));
+                press(child, at.tab(2));
+                const bool by_tab = closed();
+                press(child, at.values());
+                press(child, at.close());
+                press(child, at.arrow());
+                const bool by_strip = closed() && height_is(child, at.top() + at.height()) && TabShown(child, mode, false, zoom) == 2;
+                Report(opens && follows && heeded && returns && by_key && by_cross && by_escape && by_tab && by_strip && state() == before,
+                       "UI-04 %s %d %%, Values...: the table opens with the strip's locks (%d); locks set in it are the strip's (%d) and heeded (%d), let go "
+                       "in the strip they are gone there (%d); it closes by its key (%d), its cross (%d), Escape - which leaves the strip open (%d) -, "
+                       "another tab (%d) and with the strip (%d)",
+                       names[mode], percent, opens, follows, heeded, returns, by_key, by_cross, by_escape, by_tab, by_strip);
+            }
+            {
+                press(child, at.tab(3));
+                const auto drag_bar = [&](double from, double to) {
+                    window.handler.Forget();
+                    DragFrom(child, spot(at.bar(from)), spot(at.bar(to)));
+                    return window.handler.begun == 1 && window.handler.ended == 1 && window.handler.in_order && window.handler.last_id == kExpressionParameter + 1;
+                };
+                const bool rests = !drag_bar(0.1, 0.5);     // no ends yet
+                press(child, at.morph(0));              // Capture A
+                press(child, at.tab(1));
+                press(child, at.pattern(12));
+                press(child, at.tab(3));
+                press(child, at.morph(1));              // Capture B
+                const bool at_b = window.Morph() == 1.0;
+                const bool dragged = drag_bar(0.9, 0.5) && std::fabs(window.Morph() - 0.5) < 0.005;
+                const ud::Patch half = design();
+                const bool blended = half.band[0].time_ms != open_patch.band[0].time_ms;
+                std::vector<std::vector<unsigned char>> switches, times;
+                for (const int key : {4, 5, 6}) {
+                    press(child, at.morph(key));
+                    switches.push_back(state());
+                }
+                for (const int key : {8, 9, 14, 15, 16, 17, 7}) {
+                    press(child, at.morph(key));
+                    times.push_back(state());
+                }
+                const auto distinct = [](std::vector<std::vector<unsigned char>> some) {
+                    std::sort(some.begin(), some.end());
+                    return static_cast<int>(std::unique(some.begin(), some.end()) - some.begin());
+                };
+                const int three = distinct(switches), seven = distinct(times);
+                window.handler.Forget();
+                press(child, at.morph(11));             // To A, in 0.5 s
+                Pump(700);
+                const bool to_a = window.Morph() == 0.0 && window.handler.begun == 1 && window.handler.ended == 1;
+                press(child, at.morph(8));              // 2 s
+                press(child, at.morph(12));             // To B ...
+                Pump(500);
+                press(child, at.morph(13));             // ... stopped
+                const double stopped = window.Morph();
+                Pump(300);
+                const bool stops = stopped > 0.0 && stopped < 1.0 && window.Morph() == stopped && window.handler.ended == window.handler.begun;
+                press(child, at.morph(3));              // Clear
+                const bool cleared = !drag_bar(0.1, 0.5);
+                const auto before_use = state();
+                press(child, at.morph(2));              // Use A/B
+                const bool used = state() != before_use && drag_bar(0.1, 0.98) && std::fabs(design().band[0].time_ms / other_patch.band[0].time_ms - 1.0f) < 0.05f;
+                Report(rests && at_b && dragged && blended && three == 3 && seven == 7 && to_a && stops && cleared && used,
+                       "UI-04 %s %d %%, Morph: no ends, the bar rests (%d); Capture A, a pattern, Capture B: at B (%d); the bar dragged to the middle is one "
+                       "gesture (%d) and blends (%d); %d/3 switches, %d/7 sweep times; To A (%d), Stop at %.2f (%d), Clear (%d), Use A/B (%d)",
+                       names[mode], percent, rests, at_b, dragged, blended, three, seven, to_a, stopped, stops, cleared, used);
+
+                // A tap's value and Morph's bar in turn, the strip open all the while.
+                const Place cells[5] = {{253, 359}, {463, 390}, {500, 245}, {840, 384}, {293, 476}};
+                int turns = 0;
+                for (int turn = 0; turn < 3; ++turn) {
+                    const Place cell = spot(cells[mode]);
+                    const auto one = state();
+                    TurnWheelAt(child, cell.x, cell.y, turn % 2 ? -2 : 2);
+                    const auto two = state();
+                    const bool moved = drag_bar(turn % 2 ? 0.7 : 0.3, 0.5 + 0.1 * turn);
+                    turns += two != one && moved && state() != two ? 1 : 0;
+                }
+                const bool stays = height_is(child, at.top() + at.height()) && TabShown(child, mode, false, zoom) == 3;
+                Report(turns == 3 && stays, "UI-04 %s %d %%: a tap's value in the layout and Morph's bar edited in turn, %d/3 times, the strip open on Morph (%d)",
+                       names[mode], percent, turns, stays);
+            }
+            {
+                press(child, at.tab(4));
+                int loaded = 0;
+                for (int index = 0; index < 12; ++index) {
+                    press(child, at.demo(index));
+                    const auto selected = state();
+                    const int tag = static_cast<int>(selected.size()) - 8;
+                    loaded += tag >= 0 && std::memcmp(selected.data() + tag, "SC01", 4) == 0 && selected[tag + 4] == index + 1 && selected[tag + 6] == index + 1
+                        && selected[tag + 7] == index + 1 ? 1 : 0;
+                }
+                // Expression on every tab: three notches of the wheel.
+                int turned = 0;
+                for (int page = 0; page < StripPlaces::kTabs; ++page) {
+                    press(child, at.tab(page));
+                    const double from = value(kExpressionParameter);
+                    const Place bar = spot(at.expression(0.4));
+                    TurnWheelAt(child, bar.x, bar.y, page % 2 ? -3 : 3);
+                    turned += std::fabs(std::fabs(value(kExpressionParameter) - from) - 0.03) < 1e-6 ? 1 : 0;
+                }
+                Report(loaded == 12 && turned == 6, "UI-04 %s %d %%, Demos: %d/12 cards load their sound and both ends; EXPRESSION works on %d/6 tabs",
+                       names[mode], percent, loaded, turned);
+            }
+            window.Close();
+
+            // Routing: a control's bar, its number, its two ends, its menu.
+            {
+                MorphWindow routed;
+                bool bar = false, typed = false, least = false, most = false, whole = false, blank = false, let_go = false;
+                if (routed.Open(module, host, controlled, static_cast<int>(mode), 6, zoom)) {
+                    const HWND inside = routed.child;
+                    const auto control = [&]() { return ControlIn(routed.plugin.State(), 0); };
+                    const auto stands = [&]() { return routed.plugin.controller->lpVtbl->getParamNormalized(routed.plugin.controller, kFirstControlParameter); };
+                    const Area whole_bar = scaled(at.control(0, 4));
+                    routed.handler.Forget();
+                    ClickAt(inside, Place{whole_bar.left + whole_bar.width() / 8, whole_bar.middle().y});
+                    bar = std::fabs(stands() - 0.125) < 0.02 && routed.handler.begun == 1 && routed.handler.ended == 1
+                        && routed.handler.last_id == kFirstControlParameter;
+                    press(inside, at.control(0, 4));
+                    TypeKeys(routed.view, "4.75");
+                    routed.view->lpVtbl->onKeyDown(routed.view, 0, kKeyReturn, 0);
+                    typed = std::fabs(stands() - 0.5) < 0.001;
+                    const Place low = spot(at.control(0, 2).middle()), high = spot(at.control(0, 3).middle());
+                    DragFrom(inside, low, Place{low.x + px(20), low.y});
+                    least = control().minimum > 2.0f && control().maximum == 7.5f;
+                    press(inside, at.control(0, 3));
+                    TypeKeys(routed.view, "8.1");
+                    routed.view->lpVtbl->onKeyDown(routed.view, 0, kKeyReturn, 0);
+                    most = std::fabs(control().maximum - 8.1f) < 0.001f;
+                    DoubleClickAt(inside, high.x, high.y);
+                    whole = control().minimum == 0.0f && control().maximum == 10.0f;
+                    const auto before = routed.plugin.State();
+                    press(inside, at.control(7, 1));    // a free one: nothing to change by its name
+                    blank = routed.plugin.State() == before;
+                    const Place name = spot(at.control(0, 1).middle());
+                    RightClickAt(inside, name);
+                    ClickAt(inside, Place{name.x + px(40), name.y + px(at.wide() ? 15 : 13)});
+                    let_go = control().target == ud::ControlTarget::Off;
+                }
+                routed.Close();
+                Report(bar && typed && least && most && whole && blank && let_go,
+                       "UI-04 %s %d %%, Routing: a click in Control 1's bar puts it there in one gesture (%d), a number typed (%d), its lower end dragged (%d), "
+                       "its upper typed (%d), a double click gives the whole range (%d), a free control stays (%d), the menu lets go of it (%d)",
+                       names[mode], percent, bar, typed, least, most, whole, blank, let_go);
+            }
+
+            // 3. The arrow, the Macros button, Escape, the grip beside the arrow - and what the view keeps.
+            {
+                MorphWindow steps;
+                std::string wrong;
+                if (steps.Open(module, host, StateBytes(712, false, 0), static_cast<int>(mode), 0, zoom)) {
+                    const HWND inside = steps.child;
+                    const auto view_closed = ViewOf(steps.plugin.controller);
+                    const auto sound = steps.plugin.State();
+                    const Picture first = shown(inside);
+                    const auto is_open = [&](int page) {
+                        return height_is(inside, at.top() + at.height()) && TabShown(inside, mode, false, zoom) == page
+                            && ViewOf(steps.plugin.controller) == ViewWithStrip(view_closed, static_cast<std::uint32_t>(page + 1));
+                    };
+                    const auto is_closed = [&]() { return height_is(inside, at.top()) && ViewOf(steps.plugin.controller) == view_closed; };
+                    const auto expect = [&](bool right, const char* what) { wrong += right ? "" : std::string(" ") + what + ";"; };
+                    expect(is_closed(), "closed at first");
+                    press(inside, at.arrow());
+                    expect(is_open(0), "the arrow opens Macros at first");
+                    press(inside, at.tab(4));
+                    expect(is_open(4), "Demos");
+                    press(inside, at.close());
+                    expect(is_closed(), "the arrow in the head closes");
+                    const Picture again = shown(inside);
+                    std::size_t apart = 0;
+                    for (std::size_t byte = 0; mode != 4 && byte < again.rgb.size() && again.rgb.size() == first.rgb.size(); ++byte) {
+                        apart += std::abs(again.rgb[byte] - first.rgb[byte]) > 8 ? 1 : 0;
+                    }
+                    expect(apart == 0 && again.rgb.size() == first.rgb.size(), "the window as it was");
+                    press(inside, at.arrow());
+                    expect(is_open(4), "the arrow opens the last tab, Demos");
+                    ClickAt(inside, spot(at.button()));
+                    expect(is_open(0), "the button goes to Macros");
+                    ClickAt(inside, spot(at.button()));
+                    expect(is_closed(), "the button on Macros closes");
+                    press(inside, at.arrow());
+                    press(inside, at.tab(5));
+                    press(inside, at.close());
+                    ClickAt(inside, spot(at.button()));
+                    expect(is_open(0), "the button opens Macros, whatever the last tab");
+                    const bool taken = steps.view->lpVtbl->onKeyDown(steps.view, 0, kKeyEscape, 0) == Steinberg_kResultTrue;
+                    expect(!taken && is_open(0), "Escape is the host's and leaves the strip");
+                    press(inside, at.tab(3));
+                    RightClickAt(inside, spot(at.bar(0.5)));
+                    const bool menu_closed = steps.view->lpVtbl->onKeyDown(steps.view, 0, kKeyEscape, 0) == Steinberg_kResultTrue;
+                    expect(menu_closed && is_open(3), "Escape closes the menu, not the strip");
+                    press(inside, at.close());
+                    expect(is_closed() && steps.plugin.State() == sound, "closed again, the sound untouched");
+                    if (zoom == 1.0f) {
+                        // The grip is right of the arrow and still takes the window's corner; the arrow is where the larger layout has it.
+                        DragFrom(inside, at.width() - 5, at.top() - 5, at.width() - 5 + at.width() / 4, at.top() - 5);
+                        RECT client = {};
+                        GetClientRect(inside, &client);
+                        expect(std::abs(client.right * 4 - 5 * at.width()) <= 4 && std::abs(client.bottom * 4 - 5 * at.top()) <= 8, "the grip beside the arrow");
+                        const Place arrow = at.arrow().middle();
+                        ClickAt(inside, arrow.x * 5 / 4, arrow.y * 5 / 4);
+                        GetClientRect(inside, &client);
+                        expect(std::abs(client.bottom * 4 - 5 * (at.top() + at.height())) <= 8, "the arrow at 125 %");
+                    }
+                } else {
+                    wrong = " no window;";
+                }
+                steps.Close();
+                Report(wrong.empty(), "UI-04 %s %d %%: the arrow opens the strip on the window's last tab and closes it, the Macros button opens or shows Macros and "
+                                      "closes from there, Escape leaves the strip, the grip works beside the arrow, the view keeps the tab only while open%s",
+                       names[mode], percent, wrong.empty() ? "" : (" - wrong:" + wrong).c_str());
+            }
+
+            // 5. A host that gives no room: the same strip over the layout's lower part, all six tabs.
+            {
+                MorphWindow tight;
+                const StripPlaces over{mode, true};
+                int tabs = 0;
+                bool works = false, closes = false, steady = false;
+                if (tight.Open(module, host, project, static_cast<int>(mode), 0, zoom)) {
+                    const HWND inside = tight.child;
+                    const auto view_closed = ViewOf(tight.plugin.controller);
+                    const Picture first = shown(inside);
+                    tight.frame.refuse = true;
+                    press(inside, at.arrow());
+                    for (int page : {0, 1, 2, 3, 4, 5}) {
+                        press(inside, over.tab(page));
+                        if (zoom == 1.0f && page == 3) {
+                            const Picture picture = shown(inside);
+                            png::WriteRgb(paths.folder + "\\tabs_refused_" + names[mode] + ".png", picture.rgb.data(), picture.width, picture.height);
+                        }
+                        tabs += height_is(inside, at.top()) && told_is(tight) && TabShown(inside, mode, true, zoom) == page
+                            && ViewOf(tight.plugin.controller) == ViewWithStrip(view_closed, static_cast<std::uint32_t>(page + 1)) ? 1 : 0;
+                    }
+                    steady = tight.frame.asked == 1;
+                    press(inside, over.tab(3));
+                    press(inside, over.morph(0));
+                    press(inside, over.tab(1));
+                    press(inside, over.pattern(12));
+                    press(inside, over.tab(3));
+                    press(inside, over.morph(1));
+                    DragFrom(inside, spot(over.bar(0.9)), spot(over.bar(0.5)));
+                    works = std::fabs(tight.Morph() - 0.5) < 0.005;
+                    press(inside, over.close());
+                    closes = tight.frame.asked == 1 && ViewOf(tight.plugin.controller) == view_closed && height_is(inside, at.top());
+                    for (int undo = 0; undo < 3; ++undo) tight.Undo();
+                    Pump(60);
+                    if (mode != 4) closes = closes && ShareApart(first, shown(inside)) < 0.02;
+                }
+                tight.Close();
+                Report(tabs == 6 && steady && works && closes,
+                       "UI-04 %s %d %%, a host that refuses: the strip over the layout's lower part, %d/6 tabs, the host asked once (%d); Morph and Patterns work in "
+                       "it (%d); closed, the layout is back (%d)", names[mode], percent, tabs, steady, works, closes);
+            }
+        }
+    }
+
+    // 4. A project keeps the tab: each number of SP01 opens its own; a number not known leaves the strip closed.
+    for (unsigned mode = 0; mode < 5; ++mode) {
+        int right = 0, unknown = 0;
+        for (std::uint32_t tab = 1; tab <= 6; ++tab) {
+            MorphWindow window;
+            if (window.Open(module, host, StateBytes(712, false, 0), static_cast<int>(mode), tab)) {
+                right += StripIsOpen(window.child, mode) && TabShown(window.child, mode) == static_cast<int>(tab) - 1
+                    && ViewOf(window.plugin.controller) == ViewWithStrip(ViewStateBytes(mode), tab) ? 1 : 0;
+            }
+            window.Close();
+        }
+        for (const std::uint32_t tab : {7u, 256u, 0xffffffffu}) {
+            MorphWindow window;
+            if (window.Open(module, host, StateBytes(712, false, 0), static_cast<int>(mode), tab)) {
+                unknown += !StripIsOpen(window.child, mode) && ViewOf(window.plugin.controller) == ViewStateBytes(mode) ? 1 : 0;
+            }
+            window.Close();
+        }
+        Report(right == 6 && unknown == 3, "UI-04 %s: a project opens the strip on the tab it was saved with (%d/6; 1 is Macros); a number not known leaves it "
+                                           "closed (%d/3)", names[mode], right, unknown);
+    }
+}
+#endif
+
+#if defined(_WIN32)
+/// QA pictures (no checks), in each of the five layouts: the strip closed with its arrow, the six tabs, the table behind
+/// Values..., the menu of Morph's bar as at first and with Expression moving Morph, and Macros then.
+void SaveStripViews(Module& module, HostContext& host, const Paths& paths) {
     const ud::Patch a = ud::kPedalPatches.patch[PlaceOfName("611")];
     ud::Patch b = a;
     for (ud::BandParams& band : b.band) {
         band.time_ms *= 0.5f;
         band.pan = -band.pan;
     }
-    const char* names[5] = {"compact", "wide", "matrix", "modern", "vintage"};
+    std::vector<ControlBytes> controls(8);
+    controls[1] = {0.33f, ud::ControlTarget::Feedback, 4, 2.0f, 7.5f};
+    controls[2] = {0.75f, ud::ControlTarget::Time, 7, 0.0f, 100.0f};
+    controls[4] = {0.25f, ud::ControlTarget::Pan, 8, -10.0f, 10.0f};
+    const char* names[5] = {"5-compact", "2-wide", "3-matrix", "1-modern", "4-vintage"};
+    const char* pages[6] = {"1-macros", "2-patterns", "3-randomize", "4-morph", "5-demos", "6-routing"};
     for (unsigned mode = 0; mode < 5; ++mode) {
-        for (const bool to_morph : {true, false}) {
-            Instance plugin;
-            if (!plugin.Make(module, host, nullptr)) continue;
-            Stream view_state;
-            view_state.bytes = ViewStateBytes(mode);
-            plugin.controller->lpVtbl->setState(plugin.controller, view_state.AsStream());
-            plugin.RecallState(MorphStateBytes(611, a, b, to_morph ? 0.3f : 0.5f, 4, {0, 0, 0, 0}, 0.5f, to_morph ? 1u << 8 : 0u));
-            Steinberg_IPlugView* view = plugin.controller->lpVtbl->createView(plugin.controller, "editor");
-            Steinberg_ViewRect size = {};
-            if (view == nullptr || view->lpVtbl->getSize(view, &size) != Steinberg_kResultOk) {
-                plugin.Free();
-                continue;
-            }
-            Frame frame;
-            frame.window = MakeHostWindow(size.right - size.left, size.bottom - size.top);
-            void* scale_face = nullptr;
-            if (view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid, &scale_face) == Steinberg_kResultOk) {
-                auto* dpi = static_cast<Steinberg_IPlugViewContentScaleSupport*>(scale_face);
-                dpi->lpVtbl->setContentScaleFactor(dpi, 1.0f);
-                dpi->lpVtbl->release(dpi);
-            }
-            view->lpVtbl->setFrame(view, frame.AsFrame());
-            view->lpVtbl->attached(view, frame.window, "HWND");
-            HWND child = GetWindow(frame.window, GW_CHILD);
-            Pump(150);
-            const auto save = [&](const std::string& name) {
-                const Picture pic = PictureOf(child, false);
-                png::WriteRgb(paths.folder + "\\" + name, pic.rgb.data(), pic.width, pic.height);
+        const StripPlaces at{mode};
+        MorphWindow window;
+        const auto save = [&](const std::string& name) {
+            SendMessageW(window.child, WM_MOUSELEAVE, 0, 0);
+            const Picture picture = PictureOf(window.child, false);
+            png::WriteRgb(paths.folder + "\\" + names[mode] + "-" + name + ".png", picture.rgb.data(), picture.width, picture.height);
+        };
+        if (window.Open(module, host, MorphStateBytes(611, a, b, 0.5f, 4), static_cast<int>(mode))) {
+            save("0-closed");
+            const auto tip = [&](Place place, const char* name) {
+                SendMessageW(window.child, WM_MOUSEMOVE, 0, MAKELPARAM(place.x, place.y));
+                Sleep(400);                         // no message in between: the pointer is not really there
+                SendMessageW(window.child, WM_TIMER, 1, 0);
+                const Picture picture = PictureOf(window.child, false);
+                png::WriteRgb(paths.folder + "\\" + names[mode] + "-" + name + ".png", picture.rgb.data(), picture.width, picture.height);
             };
-            OpenPage(child, 0, mode);
-            Pump(100);
-            if (to_morph) {
-                save(std::string("views-") + names[mode] + "-expression.png");
+            tip(at.arrow().middle(), "0-closed-tip");
+            for (int page = 0; page < 5; ++page) {
+                OpenPage(window.child, page, mode);
+                if (page == 3) tip(at.bar(0.5), "4-morph-tip");
+                if (page == 4) tip(at.demo(4).middle(), "5-demos-tip");
+                if (page == 2) {
+                    ClickAt(window.child, at.lock_value(0));
+                    ClickAt(window.child, at.lock_tap(0));
+                }
+                save(pages[page]);
+                if (page == 2) {
+                    ClickAt(window.child, at.values());
+                    save("3-randomize-values");
+                }
             }
-            OpenPage(child, 3, mode);
-            Pump(100);
-            save(std::string("views-") + names[mode] + (to_morph ? "-morph-by-expression.png" : "-morph.png"));
-            view->lpVtbl->removed(view);
-            view->lpVtbl->setFrame(view, nullptr);
-            view->lpVtbl->release(view);
-            DestroyWindow(frame.window);
-            plugin.Free();
+            OpenPage(window.child, 3, mode);
+            RightClickAt(window.child, at.bar(0.5));
+            save("4-morph-menu");
+            ClickAt(window.child, MorphMenuItem(at, 0));
+            RightClickAt(window.child, at.bar(0.5));
+            save("4-morph-menu-expression");
+            window.view->lpVtbl->onKeyDown(window.view, 0, kKeyEscape, 0);
+            OpenPage(window.child, 0, mode);
+            save("1-macros-expression-moves-morph");
+            CloseStrip(window.child, mode);
+            window.frame.refuse = true;
+            ClickAt(window.child, at.button());
+            ClickAt(window.child, StripPlaces{mode, true}.tab(3));
+            save("7-no-room-from-the-host");
         }
+        window.Close();
+        MorphWindow routed;
+        if (routed.Open(module, host, StateBytes(611, false, 0, controls), static_cast<int>(mode))) {
+            OpenPage(routed.child, 0, mode);
+            ClickAt(routed.child, at.card(0));      // C1: Space
+            OpenPage(routed.child, 5, mode);
+            SendMessageW(routed.child, WM_MOUSELEAVE, 0, 0);
+            const Picture picture = PictureOf(routed.child, false);
+            png::WriteRgb(paths.folder + "\\" + names[mode] + "-" + pages[5] + ".png", picture.rgb.data(), picture.width, picture.height);
+        }
+        routed.Close();
     }
 }
 #endif
@@ -12597,7 +13500,7 @@ int main(int count, char** arguments) {
     }
 #endif
     if (count < 3) {
-        std::printf("vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe> | --check-recall | --check-morph | --check-shared-window | --check-sync-menu | --check-value-notes | --check-tempo-shown | --check-midi | --check-midi-steps | --check-tempo-factor | --check-expression-switch]\n"
+        std::printf("vst3_check <plug-in file> <folder for what it writes> [--ud-host <ud_host.exe> | --check-recall | --check-morph | --check-shared-window | --check-sync-menu | --check-value-notes | --check-tempo-shown | --check-midi | --check-midi-steps | --check-tempo-factor | --check-expression-switch | --check-strip | --check-tabs | --strip-views]\n"
                     "vst3_check unseen <file for what it prints> <program> [its arguments ...]\n");
         return 2;
     }
@@ -12670,8 +13573,8 @@ int main(int count, char** arguments) {
             Report(ok && FileBytes(paths.bank) == before, "B03 migrated v2: recall U1, U7 and U15, verify patches and U7 title, no writes");
             return module.Unload() && !checks_failed ? 0 : 1;
         }
-        if (count == 4 && std::string(arguments[3]) == "--morph-views") {
-            SaveMorphViews(module, host, paths);
+        if (count == 4 && std::string(arguments[3]) == "--strip-views") {
+            SaveStripViews(module, host, paths);
             return module.Unload() ? 0 : 1;
         }
         if (count == 4 && std::string(arguments[3]) == "--check-morph") {
@@ -12703,6 +13606,10 @@ int main(int count, char** arguments) {
         }
         if (count == 4 && std::string(arguments[3]) == "--check-strip") {
             CheckStrip(module, host, paths);
+            return module.Unload() && !checks_failed ? 0 : 1;
+        }
+        if (count == 4 && std::string(arguments[3]) == "--check-tabs") {
+            CheckTabs(module, host, paths);
             return module.Unload() && !checks_failed ? 0 : 1;
         }
         if (count == 4 && std::string(arguments[3]) == "--check-sync-menu") {
@@ -12774,6 +13681,7 @@ int main(int count, char** arguments) {
         CheckExpressionSwitch(module, host, paths);
         CheckExpressionNotes(module, host);
         CheckStrip(module, host, paths);
+        CheckTabs(module, host, paths);
 #else
         // Linux and macOS: everything that does not drive the Win32 window
         CheckFactory(module);

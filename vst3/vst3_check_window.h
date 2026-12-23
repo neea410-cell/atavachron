@@ -672,42 +672,51 @@ void CheckBankNotices(Module& module, HostContext& host, const Paths& paths, Win
            driver.System(), refused, cases, saved_again, cases, cleared, stale, cancelled, dialogs == 0, wrong.c_str());
 }
 
-/// UI-03 (0.8), on every system: the Macros button opens the macros' strip under the layout, in each of the five at 100 and 150 %
-/// - the view higher by it (138, in Compact 163) at once, as asked of the host's frame, the layout as it was, the strip drawn;
-/// a click on the first card, where it is drawn at this size, maps Space; the button again gives the room back.
+/// UI-03 and UI-04 (0.8), on every system, in each of the five layouts at 100 and 150 %: the arrow left of the grip opens the
+/// strip under the layout - the view higher by it (138, in Compact 163) at once, as asked of the host's frame, the layout as
+/// it was, the strip drawn. Each of the six tabs, clicked where it is drawn: the view as high, the layout the same to the
+/// pixel, its own tab lit, and a key of its page does its work - Space mapped, a pattern applied, the sound varied, an end
+/// captured, a demo loaded, a control moved. The Macros button then goes to Macros and from there gives the room back.
 void CheckStripWindow(Module& module, HostContext& host, const Paths& paths, WindowDriver& driver) {
-    struct Place {
-        int x, y;
-    };
-    const Place button[5] = {{516, 22}, {936, 30}, {932, 31}, {938, 31}, {892, 44}};
     int right = 0, cases = 0;
     std::string wrong;
+    std::vector<ControlBytes> controls(8);
+    controls[7] = {0.0f, ud::ControlTarget::Feedback, 6, 0.0f, 10.0f};
     for (const float zoom : {1.0f, 1.5f}) {
         for (unsigned mode = 0; mode < 5; ++mode) {
             ++cases;
             Instance plugin;
+            const StripPlaces places{mode};
             const auto at = [&](int n) { return static_cast<int>(std::lround(n * zoom)); };
-            const int base = LayoutHeight(mode), strip = mode == 0 ? 163 : 138, cards = base + (mode == 0 ? 69 : 41);
+            const auto click = [&](Place place) { driver.Click(at(place.x), at(place.y)); };
+            const auto press = [&](const Area& area) { click(area.middle()); };
+            // The mouse on nothing: under the page's keys, in the strip's lower margin, or in the layout's top one.
+            const auto rest = [&]() { driver.Click(at(3), at(places.top() + places.height() - 3)); };
             Steinberg_IPlugView* view = nullptr;
-            if (plugin.Make(module, host, nullptr) && plugin.Recall(PlaceOfName("712")) && plugin.Start(48000.0)) view = OpenIn(driver, plugin, mode, zoom);
-            bool grown = false, kept = false, drawn = false, mapped = false, back = false;
-            int width = 0, height = 0;
+            if (plugin.Make(module, host, nullptr) && plugin.RecallState(StateBytes(712, false, 0, controls)) && plugin.Start(48000.0)) {
+                view = OpenIn(driver, plugin, mode, zoom);
+            }
+            bool grown = false, kept = false, drawn = false, back = false;
+            int steady = 0, same = 0, lit = 0, width = 0, height = 0;
+            unsigned worked = 0;
             if (view != nullptr) {
                 driver.Pump(150);
                 const Shot before = driver.Picture();
-                driver.Click(at(button[mode].x), at(button[mode].y));
+                press(places.arrow());
                 driver.Pump(150);
                 Steinberg_ViewRect told = {};
                 view->lpVtbl->getSize(view, &told);
-                grown = driver.ViewSize(width, height) && width == at(LayoutWidth(mode)) && std::abs(height - at(base + strip)) <= 1
-                    && told.right - told.left == width && told.bottom - told.top == height;
+                const auto as_high = [&]() {
+                    return driver.ViewSize(width, height) && width == at(places.width()) && std::abs(height - at(places.top() + places.height())) <= 1;
+                };
+                grown = as_high() && told.right - told.left == width && told.bottom - told.top == height;
                 const Shot open = driver.Picture();
-                if (zoom == 1.0f) SaveShot(paths, std::string("ui03-") + kLayoutNames[mode] + ".png", open);
-                // The layout under its top row, line by line: the same, but for a level or so of its fine lines and the lamp.
+                // The layout under its top row, line by line: the same, but for a level or so of its fine lines and the lamp; the
+                // arrow that opened the strip is gone.
+                const auto pixel = [&](int n) { return static_cast<int>(at(n) * driver.density); };
                 std::size_t apart = 0, all = 0;
-                const int from = static_cast<int>(at(80) * driver.density), to = static_cast<int>(at(base - 20) * driver.density);
-                for (int y = from; y < to && open.width == before.width && y < open.height && y < before.height; ++y) {
-                    for (int x = 0; x < before.width - static_cast<int>(at(20) * driver.density); ++x) {
+                for (int y = pixel(80); y < pixel(places.top() - 20) && open.width == before.width && y < open.height && y < before.height; ++y) {
+                    for (int x = 0; x < before.width - pixel(20); ++x) {
                         const unsigned one = before.At(x, y), other = open.At(x, y);
                         const auto step = [&](int shift) { return std::abs(static_cast<int>(one >> shift & 0xff) - static_cast<int>(other >> shift & 0xff)); };
                         apart += step(16) > 12 || step(8) > 12 || step(0) > 12 ? 1 : 0;
@@ -717,35 +726,69 @@ void CheckStripWindow(Module& module, HostContext& host, const Paths& paths, Win
                 kept = all > 0 && apart * 1000 < all;
                 Shot under;
                 under.width = open.width;
-                under.height = open.height - static_cast<int>(at(base) * driver.density);
+                under.height = open.height - pixel(places.top());
                 if (under.height > 0) {
                     under.rgb.assign(open.rgb.end() - static_cast<std::ptrdiff_t>(under.height) * under.width * 3, open.rgb.end());
                     drawn = ShotDrawn(under);
                 }
-                driver.Click(at(mode == 0 ? 48 : 80), at(cards + 51));
-                Steinberg_Vst_ParameterInfo info = {};
-                plugin.controller->lpVtbl->getParameterInfo(plugin.controller, static_cast<Steinberg_int32>(kFirstControlParameter), &info);
-                mapped = Narrow(info.title) == "Control 1: Space";
-                driver.Click(at(button[mode].x), at(button[mode].y));
+                rest();
+                const Shot macros = driver.Picture();
+                const auto title = [&](int control) {
+                    Steinberg_Vst_ParameterInfo info = {};
+                    plugin.controller->lpVtbl->getParameterInfo(plugin.controller, static_cast<Steinberg_int32>(kFirstControlParameter) + control, &info);
+                    return Narrow(info.title);
+                };
+                // The key each page is tried by.
+                const Area keys[StripPlaces::kTabs] = {places.at(places.card_left(0), places.first() + 40, places.card_width(), 24), places.pattern(12),
+                                                       places.randomize(), places.morph(0), places.demo(0),
+                                                       places.at(places.card_left(7) + 8, places.first() + 66, 10, 14)};     // the bar beside its number
+                for (const int page : {1, 2, 3, 4, 5, 0}) {
+                    press(places.tab(page));
+                    rest();
+                    const Shot shot = driver.Picture();
+                    if (zoom == 1.0f) SaveShot(paths, std::string("ui04-") + kLayoutNames[mode] + "-" + std::to_string(page + 1) + ".png", shot);
+                    steady += as_high() ? 1 : 0;
+                    // Vintage: without the lamp, which beats, and the scope above it.
+                    const int left = mode == 4 ? pixel(910) : 0;
+                    same += ShotsDiffer(macros, shot, left, pixel(70), pixel(places.width() - 20), pixel(places.top() - 20)) == 0.0 ? 1 : 0;
+                    int lit_tabs = 0;
+                    for (int tab = 0; tab < StripPlaces::kTabs && shot.width > 0; ++tab) {
+                        const Area area = places.tab(tab);
+                        const int x = pixel(area.middle().x), y = pixel(area.top + 5), line = pixel(area.bottom) - 1;
+                        if (line < shot.height && x < shot.width && shot.At(x, line) != shot.At(pixel(area.left + 5), y)) lit_tabs |= 1 << tab;
+                    }
+                    lit += lit_tabs == 1 << page ? 1 : 0;
+                }
+                for (int page = 0; page < StripPlaces::kTabs; ++page) {
+                    press(places.tab(page));
+                    const auto state = plugin.State();
+                    press(keys[page]);
+                    const bool did = page == 0 ? title(0) == "Control 1: Space" : plugin.State() != state;
+                    worked |= did && as_high() ? 1u << page : 0u;
+                }
+                click(places.button());
                 driver.Pump(150);
-                back = driver.ViewSize(width, height) && width == at(LayoutWidth(mode)) && height == at(base);
+                const bool at_macros = as_high();
+                click(places.button());
+                driver.Pump(150);
+                back = at_macros && driver.ViewSize(width, height) && width == at(places.width()) && height == at(places.top());
                 CloseView(driver, view);
             }
             plugin.Stop();
             plugin.Free();
-            const bool good = grown && kept && drawn && mapped && back;
+            const bool good = grown && kept && drawn && steady == 6 && same == 6 && lit == 6 && worked == 63u && back;
             right += good ? 1 : 0;
             if (!good) {
-                char line[160];
-                std::snprintf(line, sizeof(line), " [%s %d %%: higher %d, layout %d, drawn %d, clicked %d, back %d]", kLayoutNames[mode],
-                              static_cast<int>(std::lround(zoom * 100)), grown, kept, drawn, mapped, back);
+                char line[200];
+                std::snprintf(line, sizeof(line), " [%s %d %%: higher %d, layout %d, drawn %d; tabs: as high %d, layout %d, lit %d, work %#x; back %d]",
+                              kLayoutNames[mode], static_cast<int>(std::lround(zoom * 100)), grown, kept, drawn, steady, same, lit, worked, back);
                 wrong += line;
             }
         }
     }
-    Report(right == cases, "UI-03 %s window: the Macros button opens the strip under the layout in the five at 100 and 150 %% - the view higher "
-           "by it, the layout as it was, the strip drawn and its first card clicked where it is -, and gives the room back: %d/%d%s",
-           driver.System(), right, cases, wrong.c_str());
+    Report(right == cases, "UI-03/UI-04 %s window: the arrow opens the strip under the layout in the five at 100 and 150 %% - the view higher by it, the "
+           "layout as it was, the strip drawn -, each of the six tabs leaves both as they are, is lit and does its work where it is drawn, and the "
+           "Macros button gives the room back: %d/%d%s", driver.System(), right, cases, wrong.c_str());
 }
 
 /// The checks above, in one host window of this system's.

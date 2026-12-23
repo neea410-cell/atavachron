@@ -517,24 +517,31 @@ int main(int count, char** arguments) {
                "written without it (%d); opened by the older builds as the view without it, at the same size (%d/%d:%s)",
                wheel_kept, opened, asked, by.c_str());
     }
-    // UI-03 (the author's decision of 23.12.2026): a view kept with the macros' strip open - the record "SP01", the last. The
-    // candidate keeps it and opens its window higher by the strip, at 125 %; the older builds open the view without it.
+    // UI-03 and UI-04 (the author's decisions of 23.12.2026): a view kept with the strip open - the record "SP01", the last,
+    // and its tab, 1..6. The candidate keeps each and opens its window higher by the strip, at 125 %; a tab not known is no
+    // strip; the older builds open the view without it.
     {
         auto view = ViewStateAt(3, 1.25f);
         view[56] = 1;
-        const auto strip = ViewWithStrip(view), all = ViewWithStrip(ViewWithRecords(view, true, true));
-        const bool strip_kept = ResavedView(candidate, host, strip) == strip && ResavedView(candidate, host, all) == all;
-        const auto plain_size = view_size(candidate, view), strip_size = view_size(candidate, strip);
-        const bool higher = strip_size != plain_size;
-        int opened = 0, asked = 0;
-        for (Build* old : old_builds) {
-            ++asked;
-            opened += ResavedView(*old, host, strip) == view && ResavedView(*old, host, all) == view && view_size(*old, all) == plain_size ? 1 : 0;
+        const auto plain_size = view_size(candidate, view);
+        int kept = 0, higher = 0, opened = 0, asked = 0;
+        for (std::uint32_t tab = 1; tab <= 6; ++tab) {
+            const auto strip = ViewWithStrip(view, tab), all = ViewWithStrip(ViewWithRecords(view, true, true), tab);
+            kept += ResavedView(candidate, host, strip) == strip && ResavedView(candidate, host, all) == all ? 1 : 0;
+            const auto size = view_size(candidate, strip);
+            higher += size != plain_size && size == view_size(candidate, ViewWithStrip(view)) ? 1 : 0;
+            for (Build* old : old_builds) {
+                ++asked;
+                opened += ResavedView(*old, host, strip) == view && ResavedView(*old, host, all) == view && view_size(*old, all) == plain_size ? 1 : 0;
+            }
         }
-        Report(strip_kept && higher && opened == asked,
-               "S05/UI-03 a view with the macros' strip open, alone and with the grid's step and the wheel: kept by the candidate as it is "
-               "(%d), its window higher (%d); opened by the older builds as the view without it, at the layout's size (%d/%d)",
-               strip_kept, higher, opened, asked);
+        const auto unknown = ViewWithStrip(view, 7);
+        const bool none = ResavedView(candidate, host, unknown) == view && view_size(candidate, unknown) == plain_size;
+        Report(kept == 6 && higher == 6 && none && opened == asked,
+               "S05/UI-04 a view with the strip open on each of its six tabs, alone and with the grid's step and the wheel: kept by the candidate "
+               "as it is (%d/6), its window higher by the same (%d/6), a tab not known no strip (%d); opened by the older builds as the view "
+               "without it, at the layout's size (%d/%d)",
+               kept, higher, none, opened, asked);
     }
     Report(views_kept == view_count && views_back == view_count && views_sized == view_count,
            "S05/U02 view states saved by 0.6.0 - the five layouts at 75, 125, 150, 175 and 200 %%, tips and the flow's animation off in "
