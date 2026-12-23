@@ -15,9 +15,10 @@ WHAT'S NEW IN 0.8.0 (since 0.6.0; 0.7 was not released)
   a 1/4 ... 1/64 grid, straight or triplet). A note too long for the delay memory at a slow
   tempo is halved until it fits, so the repeats stay in time. Right-click Time, Tap or
   Speed for the note list or Milliseconds.
-- The macros in a strip under the window, in every layout: Macros opens it, the window grows
-  and nothing is covered. Its keys open patterns, randomize, morph, demos and routing; drag
-  such a page by its head out of the way.
+- One strip under the window, in every layout, for everything beyond the taps and the mix:
+  Expression and the tabs Macros, Patterns, Randomize, Morph, Demos and Routing. A small arrow
+  by the resize corner opens it, Macros goes straight to the macros. The window grows and
+  nothing is covered; the project keeps the strip and its tab.
 - One Expression for every preset. It moves the macros marked EXP in the strip; click a
   mark to set it or take it back. 25 presets start with one set, each preset has its own and
   the project keeps them. Delay Time takes loops on notes from note to note - 1/8, 1/8 dotted,
@@ -38,8 +39,8 @@ WHAT'S NEW IN 0.8.0 (since 0.6.0; 0.7 was not released)
   ready for it: pick a card, draw the lane.
 - Sweeps in bars: To A / To B in 1, 2, 4 or 8 bars of the host's tempo (with Host sync), as
   well as in 0.5, 2 or 8 seconds.
-- Expression -> Morph: a switch in the Expression strip lets the pedal move Morph (heel A,
-  toe B) instead of macros.
+- Expression can move Morph (heel A, toe B) instead of macros: right-click Morph's bar and
+  choose Expression moves Morph. Nothing jumps; the EXP marks rest meanwhile.
 - A project keeps the names of the user presets it carries: opened on another computer, it
   shows and saves its own names, not those of that computer's bank.
 - Different from 0.6: an unedited rhythmic factory preset follows the host's tempo when Host
@@ -128,13 +129,13 @@ WHAT'S INSIDE
 - A/B compare, undo / redo, Mix Lock (keeps your Effect / Direct balance when you change
   presets).
 - Eight macro controls with musical names that follow the preset, automatable in the host.
-- Expression: one host parameter that plays like an expression pedal. The 25 Legacy presets
-  the original marked with an assignable controller have their own (Tape Speed, Reverb Time,
-  Tempo ...); in any other preset you tag the macros it moves. At 50 % a preset sounds as saved.
+- Expression: one host parameter that plays like an expression pedal. It moves the macros you
+  mark EXP; in the 25 Legacy presets the original gave a pedal one is marked from the start.
+  At 50 % a preset sounds as saved.
 - MIDI input (VST3): a pedal on CC11 or CC4 plays Expression, CC1 Morph, CC20 - 27 the
   macros; CC70 / CC71 and Program Change call presets from a foot controller.
 - Patterns (Ping Pong, Stereo Spread, Rhythmic, Golden Ratio, Cluster, Reverse Spread),
-  Randomize with per-parameter locks, and Morph between two sounds - a host parameter, with
+  Randomize with locks by value and by tap, and Morph between two sounds - a host parameter, with
   sweeps in seconds or bars.
 - Solo for single lines, input / output meters, tooltips (can be switched off), values
   typed right where they stand, a resizable window (75 - 200 %).

@@ -34,7 +34,7 @@
     <li><a href="#layouts"><span class="num">8</span>The other layouts</a><span class="sub">Expert Wide, Expert Compact, Matrix, Vintage</span></li>
     <li><a href="#presets"><span class="num">9</span>Presets</a></li>
     <li><a href="#compare"><span class="num">10</span>Compare, history and Mix Lock</a></li>
-    <li><a href="#panel"><span class="num">11</span>The Macros strip</a><span class="sub">macros, Expression, routing, patterns, randomize, demos</span></li>
+    <li><a href="#panel"><span class="num">11</span>The strip under the window</a><span class="sub">macros, Expression, patterns, randomize, demos, routing</span></li>
     <li><a href="#tempo"><span class="num">12</span>Tempo and notes</a><span class="sub">Host sync, In time, Snap to grid, rhythmic presets</span></li>
     <li><a href="#midi"><span class="num">13</span>MIDI pedal</a><span class="sub">the CC table, presets by CC, Cubase, REAPER, Logic</span></li>
     <li><a href="#host"><span class="num">14</span>Automation in the host</a></li>
@@ -282,13 +282,14 @@ layout. Here is Modern with the sunset palette:</p>
   <p><span class="badge">4</span> <b>Undo / Redo</b> – one step back or forward. Right-click for the history.</p>
   <p><span class="badge">5</span> <b>Mix Lock</b> – keep the mix, tempo or sync when you change presets; Send mode for FX channels.</p>
   <p><span class="badge">6</span> <b>Output</b> – the plug-in's output across all presets, −20 to +6 dB. Drag or turn the wheel; double-click for 0 dB.</p>
-  <p><span class="badge">7</span> <b>Macros</b> – opens the strip under the window: Expression, the eight macros and the keys of patterns, randomize, morph, demos and routing.</p>
+  <p><span class="badge">7</span> <b>Macros</b> – the eight macros, in the strip under the window (chapter 11).</p>
   <p><span class="badge">8</span> <b>View</b> – layouts, tooltips, Modern's palette and animation, About. Double-click the button to return to the layout used before.</p>
   <p><span class="badge">9</span> <b>Arrival map</b> – every tap at its pan and arrival time (chapter 7).</p>
   <p><span class="badge">10</span> <b>Tap inspector</b> – the selected tap: number buttons 1–8, Solo, On, Time, Tap, Feedback, Level, Pan and the Filters, Modulation and Routing pages.</p>
   <p><span class="badge">11</span> <b>Mix strip</b> – Effect, Direct, Direct Pan, Patch Level and Tempo of the preset; double-click Tempo for the preset's own.</p>
   <p><span class="badge">12</span> <b>Host sync</b> – follow the host's tempo and transport. Right-click for In time, Snap to grid and the grid (chapter 12).</p>
   <p><span class="badge">13</span> <b>Meters</b> – input and output, left and right, in dBFS.</p>
+  <p><span class="badge">14</span> <b>Arrow</b> – opens the strip: macros, patterns, randomize, Morph, demos and routing (chapter 11).</p>
 </div>
 <p>The small grip in the bottom right corner resizes the window.</p>
 
@@ -506,15 +507,20 @@ Mix Lock, Host sync, In time, Snap to grid, patterns, randomize and morph are al
 </table>
 <p>Held values are not written into presets. The button lights while anything is held.</p>
 
-<h2 id="panel"><span class="num">11</span>The Macros strip</h2>
-<p><span class="ui">Macros</span> opens a strip under the window, in every layout: Expression, the eight macros and the keys
-<span class="ui">Patterns</span>, <span class="ui">Randomize</span>, <span class="ui">Morph</span>, <span class="ui">Demos</span>
-and <span class="ui">Routing</span>. The window grows by it and nothing is covered, so you edit a tap and move a macro side by
-side. A key opens its page over the layout: drag the page by its head out of the way, double-click the head to put it back,
-click the key again or press <kbd>Esc</kbd> to close it. The project remembers the strip. In a host that does not let the
-window grow, the macros open over the layout. Morph has a chapter of its own, 15.</p>
+<h2 id="panel"><span class="num">11</span>The strip under the window</h2>
+<p>Everything beyond the taps and the mix lives in a strip under the window, in every layout: Expression, and the tabs
+<span class="ui">Macros</span>, <span class="ui">Patterns</span>, <span class="ui">Randomize</span>,
+<span class="ui">Morph</span>, <span class="ui">Demos</span> and <span class="ui">Routing</span>. The window grows by it and
+nothing is covered, so you edit a tap and move a macro side by side.</p>
+<ul>
+  <li>The small arrow in the lower margin, left of the resize corner, opens the strip on the tab you used last. The arrow
+      at the right of the strip closes it.</li>
+  <li><span class="ui">Macros</span> in the top row goes straight to the macros; with the macros in front it closes the strip.</li>
+  <li>The project remembers the strip and its tab. In a host that does not let the window grow, the strip lies over the
+      lower part of the layout.</li>
+</ul>
 <h3>Macros</h3>
-<figure><img src="images/panel-macros.png" alt="The Macros strip"><figcaption>Eight macros with musical names; C2 is moved by Expression (EXP).</figcaption></figure>
+<figure><img src="images/panel-macros.png" alt="The strip on Macros"><figcaption>Eight macros with musical names; C2 is moved by Expression (EXP).</figcaption></figure>
 <p>Eight musical controls, <b>C1-C8</b>: Space, Delay Time (Reverb Time or Offbeats in some presets), Modulation,
 Spread, Feedback, Brightness, Rate and Balance. What each one moves follows the preset. At 50 % the preset sounds exactly
 as saved.</p>
@@ -527,38 +533,44 @@ as saved.</p>
   <li>The macros are the host parameters Control 1–8, named after what they do.</li>
 </ul>
 <h3>Expression</h3>
-<p><b>EXPRESSION</b> at the left of the strip is the host's <b>Expression</b> parameter – a pedal you can play or automate.
+<p><b>EXPRESSION</b> at the left of the strip, on every tab, is the host's <b>Expression</b> parameter – a pedal you can play or automate.
 It moves the macros marked <span class="ui">EXP</span>, in every preset alike: click a card's mark to set it or to take it
 back. 25 presets start with one set – Delay Time in the rhythm delays and tape echoes, Rate in Rotary Chorus –, the others
 with none; each preset has its own marks, kept in the project. At 50 % – double-click its bar – every preset sounds as
 saved. A MIDI pedal plays Expression directly: chapter 13.</p>
-<p>With <span class="ui">→ Morph</span> beside it on, Expression moves Morph and nothing else: heel at A, toe at B. Nothing
-jumps – Expression goes to where Morph stands. The EXP marks rest meanwhile, dimmed, and light up again when you switch it
-off; Morph's own lane and the mod wheel are not heard. Without both Morph ends the switch changes nothing. The project
-keeps it.</p>
+<p>Expression can move Morph instead: right-click Morph's bar on the <span class="ui">Morph</span> tab and choose
+<span class="ui">Expression moves Morph</span>. Then it moves Morph and nothing else: heel at A, toe at B. Nothing jumps –
+Expression goes to where Morph stands. The EXP marks rest meanwhile, dimmed, and light up again when you switch it off;
+Morph's own lane and the mod wheel are not heard. Without both Morph ends the switch changes nothing yet. The project keeps
+it.</p>
 <figure><img src="images/panel-expression.png" alt="Expression marks"><figcaption>Feedback (C5) marked for Expression; the other controls are free.</figcaption></figure>
-<h3>Routing</h3>
-<p><span class="ui">Routing</span> shows the eight host controls the way the original hardware assigns them: each can move any one
-parameter of a tap or of the mix, between a lower and an upper limit. Right-click a parameter anywhere in the editor and
-choose <span class="ui">Control 1–8</span> to assign it; drag the limits of a row, double-click a limit for the full
-range, and right-click a row for its options.</p>
 <h3>Patterns</h3>
-<figure class="panel"><img src="images/panel-patterns.png" alt="The Patterns page"><figcaption>Rhythmic, Mid, 100 %: the preview shows pan, time and note values.</figcaption></figure>
+<figure><img src="images/panel-patterns.png" alt="The strip on Patterns"><figcaption>Rhythmic, Mid, 100 %: the preview shows each tap's pan, time and note.</figcaption></figure>
 <p>Generates the placement of all eight taps: <b>Ping Pong</b>, <b>Stereo Spread</b>, <b>Rhythmic</b>, <b>Golden Ratio</b>,
 <b>Cluster</b> or <b>Reverse Spread</b>, in a <b>Short</b>, <b>Mid</b> or <b>Long</b> size and a stereo width of 50, 75 or
-100 %. The preview shows each tap's pan and time at the current tempo. <span class="ui">Apply</span> replaces all eight
-paths with parallel taps fed from the input; the mix and the controls stay as they are, and undo restores the old sound.</p>
+100 %. The preview shows each tap's pan – above the line left, below it right –, its time at the current tempo and its note,
+T for a triplet and D for a dotted one. <span class="ui">Apply</span> replaces all eight paths with parallel taps fed from the
+input; the mix and the controls stay as they are, and undo restores the old sound.</p>
 <h3>Randomize</h3>
-<figure class="panel"><img src="images/panel-randomize.png" alt="The Randomize page"><figcaption>Musical intensity; the values of tap 1 are locked.</figcaption></figure>
-<p>Random changes within musical ranges. Choose <b>Subtle</b>, <b>Musical</b> or <b>Bold</b>, lock what must stay and press
-<span class="ui">Randomize</span>. Click a value to lock it, a row's name to lock the row, a tap's number to lock the
-column; <span class="ui">Lock all</span> and <span class="ui">Unlock all</span> do everything at once. Dim values stay
-fixed by design. The mix and the routing never change.</p>
+<figure><img src="images/panel-randomize.png" alt="The strip on Randomize"><figcaption>Musical intensity; Time is locked in all taps, and tap 1 with all its values.</figcaption></figure>
+<p>Random changes within musical ranges. Choose <b>Subtle</b>, <b>Musical</b> or <b>Bold</b>, lock what must stay – a value
+in all taps or a tap with all its values – and press <span class="ui">Randomize</span>. <span class="ui">Lock all</span> and
+<span class="ui">Unlock all</span> do everything at once. The mix and the routing never change.</p>
+<figure class="half"><img src="images/panel-values.png" alt="The table of values"><figcaption>Values…: every tap's values, each with its lock.</figcaption></figure>
+<p><span class="ui">Values…</span> opens a table of all values. Click one to lock it alone; the names of the rows and the
+numbers of the taps are the same locks as in the strip. Dim values stay fixed by design. Drag the table by its head out of
+the way, double-click the head to put it back; <span class="ui">Values…</span> again, the cross or <kbd>Esc</kbd> closes it.</p>
 <h3>Demos</h3>
-<figure class="panel"><img src="images/panel-demos.png" alt="The Demos page"><figcaption>Afterhours: twelve performances with two morph scenes each.</figcaption></figure>
+<figure><img src="images/panel-demos.png" alt="The strip on Demos"><figcaption>Afterhours: twelve performances with two morph scenes each.</figcaption></figure>
 <p><b>Afterhours</b> is a set of 12 performances with 24 morph scenes. Click a card to load the sound with both Morph
-ends ready, read the playing hint below the cards, then press <span class="ui">Open Morph</span> and sweep to B while you
-play. Undo returns to the previous sound; your saved presets are never overwritten.</p>
+ends ready; the tip over the card says how to play it. Then open the <span class="ui">Morph</span> tab and sweep to B while
+you play. Undo returns to the previous sound; your saved presets are never overwritten.</p>
+<h3>Routing</h3>
+<figure><img src="images/panel-routing.png" alt="The strip on Routing"><figcaption>Three controls on parameters of taps 3, 4 and 6, one macro, four free.</figcaption></figure>
+<p><span class="ui">Routing</span> shows the eight host controls the way the original hardware assigns them: each can move any one
+parameter of a tap or of the mix, between a lower and an upper limit. Right-click a parameter anywhere in the editor and
+choose <span class="ui">Control 1–8</span> to assign it. On its card drag the limits or click them to type, double-click a
+limit for the full range, drag the bar to move the control, and right-click the card for its options.</p>
 
 <h2 id="tempo"><span class="num">12</span>Tempo and notes</h2>
 <p>Every preset keeps a <b>Tempo</b>, 30–300 BPM. Time, Tap and Speed are either numbers or <b>note values</b>; a note is
@@ -661,8 +673,9 @@ channels:</p>
 Atavachron's Level. A controller works as automation does: no undo steps, no edited mark, nothing written to the bank. A
 pedal recorded on a MIDI track plays back with the project.</p>
 <h3>The modulation wheel and Morph (VST3 only)</h3>
-<p>Right-click Morph's bar on the <span class="ui">Morph</span> page: <span class="ui">MIDI mod wheel (CC1) moves Morph</span>
-is marked at first. Choose it to let go of a controller's wheel, and again to have it back; the project keeps the setting.
+<p>Right-click Morph's bar on the <span class="ui">Morph</span> tab: <span class="ui">MIDI mod wheel (CC1) moves Morph</span>
+is ticked at first. Choose it to let go of a controller's wheel, and again to have it back; the project keeps the setting.
+While Expression moves Morph the item is dim: the wheel rests.
 Cubase's <span class="ui">MIDI → Reset</span> sends the wheel to 0 and Morph almost to A.</p>
 <h3>Presets from a foot controller</h3>
 <p>Most MIDI foot controllers can send a fixed CC value from a button. Set a button to <b>CC70</b> with value <i>n</i> to
@@ -724,8 +737,8 @@ the host instead:</p>
 Program Change and its bank cannot be automated – automate <b>Patch</b> to change presets.</p>
 
 <h2 id="morph"><span class="num">15</span>Morph</h2>
-<figure class="panel"><img src="images/panel-morph.png" alt="The Morph page"><figcaption>Morph halfway between two captured sounds, sweeps set to 2 bars.</figcaption></figure>
-<p>A smooth move between two sounds, on the <span class="ui">Morph</span> page of the Macros strip.
+<figure><img src="images/panel-morph.png" alt="The strip on Morph"><figcaption>Morph halfway between the two scenes of a demo, sweeps set to 2 bars.</figcaption></figure>
+<p>A smooth move between two sounds, on the <span class="ui">Morph</span> tab of the strip (chapter 11).
 <span class="ui">Capture A</span> and <span class="ui">Capture B</span> take the sound you
 hear for each end, or <span class="ui">Use A/B</span> takes both compare snapshots. Drag the bar to blend, or press
 <span class="ui">‹ To A</span> / <span class="ui">To B ›</span> to sweep in 0.5, 2 or 8 seconds or in 1, 2, 4 or 8 bars – of
@@ -733,6 +746,12 @@ the host's tempo with Host sync, else of the preset's; <span class="ui">Stop</sp
 blend, so they change <b>at start</b>, at the <b>midpoint</b> or <b>at end</b> - you choose. Morph edits the current preset
 only. Moving it – the bar, a sweep or the lane – is no step of undo, as with a knob in the host: undo and redo bring back
 edits, the ends and the switches, and leave Morph where it is. <span class="ui">Clear</span> forgets both ends.</p>
+<div class="pair">
+<figure><img src="images/morph-menu.png" alt="The menu of Morph's bar"><figcaption>Right-click the bar: what moves Morph.</figcaption></figure>
+<p>Right-click the bar to choose what moves Morph besides the mouse and its lane: <span class="ui">Expression moves Morph</span>
+gives it to the pedal (chapter 11), <span class="ui">MIDI mod wheel (CC1) moves Morph</span> to a controller's wheel
+(chapter 13).</p>
+</div>
 <h3>Morph in the host</h3>
 <p>The bar is the host's <b>Morph</b> parameter; a modulation wheel on CC1 moves it as well (chapter 13). Draw a line on its automation lane and the blend follows it exactly – the
 same in playback and in an offline export, with the window open or closed, at any buffer size. That holds for the VST3; an
@@ -751,7 +770,7 @@ out the blend every 5 ms and needs more processor time: plan for up to about twi
 once we measured about a third more. Standing still, Morph costs nothing: without both ends, at rest or on a flat stretch of the
 lane the plug-in works exactly as without Morph. Several instances morphing at the same moment add up.</p>
 
-<h2 id="reference" class="keep"><span class="num">16</span>Parameter reference</h2>
+<h2 id="reference" class="keep" style="break-before: page"><span class="num">16</span>Parameter reference</h2>
 <h3>Each tap</h3>
 <table>
   <thead><tr><th>Parameter</th><th>Range</th><th>Notes</th></tr></thead>
@@ -812,7 +831,7 @@ Mac, read <kbd>Cmd</kbd> for <kbd>Ctrl</kbd>; <kbd>Ctrl</kbd>+click is a right-c
     <tr><td><kbd>Home</kbd> <kbd>End</kbd></td><td>first or last preset</td></tr>
     <tr><td><kbd>Enter</kbd></td><td>apply a typed value; close the preset list</td></tr>
     <tr><td><kbd>Tab</kbd></td><td>apply and type the next value</td></tr>
-    <tr><td><kbd>Esc</kbd></td><td>cancel typing, close a menu, the panel or About, then clear Solo; stop a morph sweep</td></tr>
+    <tr><td><kbd>Esc</kbd></td><td>cancel typing, close a menu, the table of values or About, then clear Solo; stop a morph sweep</td></tr>
     <tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd></td><td>select all while typing</td></tr>
     <tr><td>Drag</td><td>change a value; right or up increases; <kbd>Shift</kbd> for fine steps</td></tr>
     <tr><td>Wheel</td><td>step a value; <kbd>Shift</kbd> for fine steps; scroll the preset list</td></tr>
