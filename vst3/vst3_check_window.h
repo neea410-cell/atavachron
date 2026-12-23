@@ -672,6 +672,82 @@ void CheckBankNotices(Module& module, HostContext& host, const Paths& paths, Win
            driver.System(), refused, cases, saved_again, cases, cleared, stale, cancelled, dialogs == 0, wrong.c_str());
 }
 
+/// UI-03 (0.8), on every system: the Macros button opens the macros' strip under the layout, in each of the five at 100 and 150 %
+/// - the view higher by it (138, in Compact 163) at once, as asked of the host's frame, the layout as it was, the strip drawn;
+/// a click on the first card, where it is drawn at this size, maps Space; the button again gives the room back.
+void CheckStripWindow(Module& module, HostContext& host, const Paths& paths, WindowDriver& driver) {
+    struct Place {
+        int x, y;
+    };
+    const Place button[5] = {{516, 22}, {936, 30}, {932, 31}, {938, 31}, {892, 44}};
+    int right = 0, cases = 0;
+    std::string wrong;
+    for (const float zoom : {1.0f, 1.5f}) {
+        for (unsigned mode = 0; mode < 5; ++mode) {
+            ++cases;
+            Instance plugin;
+            const auto at = [&](int n) { return static_cast<int>(std::lround(n * zoom)); };
+            const int base = LayoutHeight(mode), strip = mode == 0 ? 163 : 138, cards = base + (mode == 0 ? 69 : 41);
+            Steinberg_IPlugView* view = nullptr;
+            if (plugin.Make(module, host, nullptr) && plugin.Recall(PlaceOfName("712")) && plugin.Start(48000.0)) view = OpenIn(driver, plugin, mode, zoom);
+            bool grown = false, kept = false, drawn = false, mapped = false, back = false;
+            int width = 0, height = 0;
+            if (view != nullptr) {
+                driver.Pump(150);
+                const Shot before = driver.Picture();
+                driver.Click(at(button[mode].x), at(button[mode].y));
+                driver.Pump(150);
+                Steinberg_ViewRect told = {};
+                view->lpVtbl->getSize(view, &told);
+                grown = driver.ViewSize(width, height) && width == at(LayoutWidth(mode)) && std::abs(height - at(base + strip)) <= 1
+                    && told.right - told.left == width && told.bottom - told.top == height;
+                const Shot open = driver.Picture();
+                if (zoom == 1.0f) SaveShot(paths, std::string("ui03-") + kLayoutNames[mode] + ".png", open);
+                // The layout under its top row, line by line: the same, but for a level or so of its fine lines and the lamp.
+                std::size_t apart = 0, all = 0;
+                const int from = static_cast<int>(at(80) * driver.density), to = static_cast<int>(at(base - 20) * driver.density);
+                for (int y = from; y < to && open.width == before.width && y < open.height && y < before.height; ++y) {
+                    for (int x = 0; x < before.width - static_cast<int>(at(20) * driver.density); ++x) {
+                        const unsigned one = before.At(x, y), other = open.At(x, y);
+                        const auto step = [&](int shift) { return std::abs(static_cast<int>(one >> shift & 0xff) - static_cast<int>(other >> shift & 0xff)); };
+                        apart += step(16) > 12 || step(8) > 12 || step(0) > 12 ? 1 : 0;
+                        ++all;
+                    }
+                }
+                kept = all > 0 && apart * 1000 < all;
+                Shot under;
+                under.width = open.width;
+                under.height = open.height - static_cast<int>(at(base) * driver.density);
+                if (under.height > 0) {
+                    under.rgb.assign(open.rgb.end() - static_cast<std::ptrdiff_t>(under.height) * under.width * 3, open.rgb.end());
+                    drawn = ShotDrawn(under);
+                }
+                driver.Click(at(mode == 0 ? 48 : 80), at(cards + 51));
+                Steinberg_Vst_ParameterInfo info = {};
+                plugin.controller->lpVtbl->getParameterInfo(plugin.controller, static_cast<Steinberg_int32>(kFirstControlParameter), &info);
+                mapped = Narrow(info.title) == "Control 1: Space";
+                driver.Click(at(button[mode].x), at(button[mode].y));
+                driver.Pump(150);
+                back = driver.ViewSize(width, height) && width == at(LayoutWidth(mode)) && height == at(base);
+                CloseView(driver, view);
+            }
+            plugin.Stop();
+            plugin.Free();
+            const bool good = grown && kept && drawn && mapped && back;
+            right += good ? 1 : 0;
+            if (!good) {
+                char line[160];
+                std::snprintf(line, sizeof(line), " [%s %d %%: higher %d, layout %d, drawn %d, clicked %d, back %d]", kLayoutNames[mode],
+                              static_cast<int>(std::lround(zoom * 100)), grown, kept, drawn, mapped, back);
+                wrong += line;
+            }
+        }
+    }
+    Report(right == cases, "UI-03 %s window: the Macros button opens the strip under the layout in the five at 100 and 150 %% - the view higher "
+           "by it, the layout as it was, the strip drawn and its first card clicked where it is -, and gives the room back: %d/%d%s",
+           driver.System(), right, cases, wrong.c_str());
+}
+
 /// The checks above, in one host window of this system's.
 void CheckSharedWindow(Module& module, HostContext& host, const Paths& paths) {
     std::unique_ptr<WindowDriver> driver = MakeWindowDriver();
@@ -681,5 +757,6 @@ void CheckSharedWindow(Module& module, HostContext& host, const Paths& paths) {
     }
     CheckSoloOffline(module, host, *driver);
     CheckViewSizes(module, host, paths, *driver);
+    CheckStripWindow(module, host, paths, *driver);
     CheckBankNotices(module, host, paths, *driver);
 }
