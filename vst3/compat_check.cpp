@@ -517,6 +517,25 @@ int main(int count, char** arguments) {
                "written without it (%d); opened by the older builds as the view without it, at the same size (%d/%d:%s)",
                wheel_kept, opened, asked, by.c_str());
     }
+    // UI-03 (the author's decision of 23.12.2026): a view kept with the macros' strip open - the record "SP01", the last. The
+    // candidate keeps it and opens its window higher by the strip, at 125 %; the older builds open the view without it.
+    {
+        auto view = ViewStateAt(3, 1.25f);
+        view[56] = 1;
+        const auto strip = ViewWithStrip(view), all = ViewWithStrip(ViewWithRecords(view, true, true));
+        const bool strip_kept = ResavedView(candidate, host, strip) == strip && ResavedView(candidate, host, all) == all;
+        const auto plain_size = view_size(candidate, view), strip_size = view_size(candidate, strip);
+        const bool higher = strip_size != plain_size;
+        int opened = 0, asked = 0;
+        for (Build* old : old_builds) {
+            ++asked;
+            opened += ResavedView(*old, host, strip) == view && ResavedView(*old, host, all) == view && view_size(*old, all) == plain_size ? 1 : 0;
+        }
+        Report(strip_kept && higher && opened == asked,
+               "S05/UI-03 a view with the macros' strip open, alone and with the grid's step and the wheel: kept by the candidate as it is "
+               "(%d), its window higher (%d); opened by the older builds as the view without it, at the layout's size (%d/%d)",
+               strip_kept, higher, opened, asked);
+    }
     Report(views_kept == view_count && views_back == view_count && views_sized == view_count,
            "S05/U02 view states saved by 0.6.0 - the five layouts at 75, 125, 150, 175 and 200 %%, tips and the flow's animation off in "
            "some, motion moved; Modern in its three palettes with the animation off: kept by the candidate %d/%d, back to 0.6.0 unchanged "
