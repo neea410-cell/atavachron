@@ -12928,6 +12928,35 @@ void CheckTabs(Module& module, HostContext& host, const Paths& paths) {
                     const bool undone = after != before && window.Undo() && state() == before;
                     return only_preview && undone ? after : std::vector<unsigned char>{};
                 };
+                // What each would lay out, in all shapes and sizes: a tap's time and note stand clear of its neighbours' and of the box.
+                int clear = 0;
+                std::string crowded;
+                for (int shape = 0; shape < 6; ++shape) {
+                    for (int size = 6; size < 9; ++size) {
+                        press(child, at.pattern(shape));
+                        press(child, at.pattern(size));
+                        const Picture picture = shown(child);
+                        if (zoom == 1.0f && size == 8) {
+                            png::WriteRgb(paths.folder + "\\tabs100_" + names[mode] + "_pattern" + std::to_string(shape) + ".png", picture.rgb.data(), picture.width, picture.height);
+                        }
+                        const Area text = at.wide() ? at.at(594, 93, 400, 33) : at.at(12, 121, 604, 36);
+                        bool apart = true;
+                        for (int border = 0; border <= 8; ++border) {
+                            const int middle = px(text.left + text.width() * border / 8);
+                            for (int x = middle - 1; x <= middle; ++x) {
+                                for (int y = px(text.top); y < px(text.bottom); ++y) {
+                                    if (border == 0 || border == 8) continue;
+                                    apart = apart && ColourAt(picture, x, y) == ColourAt(picture, x, px(text.top));
+                                }
+                            }
+                        }
+                        clear += apart ? 1 : 0;
+                        if (!apart) crowded += " " + std::to_string(shape) + "/" + std::to_string(size - 6);
+                    }
+                }
+                Report(clear == 18, "UI-04 %s %d %%, Patterns: in the preview every tap's time, note and pan stand apart from the next, %d/18 shapes and sizes%s%s",
+                       names[mode], percent, clear, crowded.empty() ? "" : " - crowded:", crowded.c_str());
+                press(child, at.pattern(7));
                 std::vector<std::vector<unsigned char>> shapes, sizes, widths;
                 for (int key = 0; key < 6; ++key) shapes.push_back(applied({key, 7, 11}));
                 for (int key = 6; key < 9; ++key) sizes.push_back(applied({0, key, 11}));

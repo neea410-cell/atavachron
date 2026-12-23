@@ -16745,20 +16745,25 @@ class TapView final : public EditorSurface {
             WideFormat(number, 8, L"%d", i + 1);
             ValueText(Field::Time, b.time_ms, time, 32);
             ValueText(Field::Pan, b.pan, pan, 32);
-            const wchar_t* note = tempo.time[i] ? kNotes[tempo.time[i] - 1].name : nullptr;
+            // The note, its Dot or Trip by the first letter: eight side by side.
+            wchar_t note[16] = L"";
+            if (tempo.time[i]) {
+                WideFormat(note, 16, L"%ls", kNotes[tempo.time[i] - 1].name);
+                if (wchar_t* kind = std::wcschr(note, L' ')) kind[2] = L'\0';
+            }
             if (Wide) {
                 const int x = 594 + 50 * i, y = 69 + Whole(b.pan * 1.6f);       // C on the line, left above it, right below
                 VFill(InStrip(x + 25, 46, 1, 46), EdgeColour());
                 face_ = V::UiSmall;
                 DeckKey(InStrip(x + 15, y - 8, 21, 16), number, true, false);
                 VWrite(time, InStrip(x, 93, 50, 17), InkColour(), kCentred);
-                VWrite(note ? note : pan, InStrip(x, 109, 50, 17), FaintInkColour(), kCentred);
+                VWrite(note[0] ? note : pan, InStrip(x, 109, 50, 17), FaintInkColour(), kCentred);
             } else {
                 const int x = 12 + 604 * i / 8, w = 604 * (i + 1) / 8 - 604 * i / 8;
                 face_ = V::UiSmall;
                 WideFormat(line, 80, L"%ls   %ls", number, time);
                 VWrite(line, InStrip(x, 121, w, 18), InkColour(), kCentred);
-                if (note) WideFormat(line, 80, L"%ls  %ls", note, pan);
+                if (note[0]) WideFormat(line, 80, L"%ls  %ls", note, pan);
                 else WideFormat(line, 80, L"%ls", pan);
                 VWrite(line, InStrip(x, 139, w, 18), FaintInkColour(), kCentred);
             }
