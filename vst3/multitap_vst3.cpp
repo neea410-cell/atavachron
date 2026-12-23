@@ -2384,6 +2384,8 @@ constexpr unsigned MorphSecondsKept(unsigned duration) {
 constexpr int MorphBars(unsigned duration) { return duration >= kMorphFirstBars && duration < kMorphDurations ? 1 << (duration - kMorphFirstBars) : 0; }
 // What Morph costs, in the window: under its bar and in the tips of what moves it (the author's words, 0.7).
 constexpr const wchar_t* kMorphCpuNote = L"While Morph moves, this instance uses about twice the CPU. Standing still, it costs nothing.";
+// While Expression moves it: what is not heard, and where to switch that.
+constexpr const wchar_t* kMorphByExpressionNote = L"Expression moves Morph: the mod wheel and Morph's lane rest. \u2192 Morph on the Macros page switches it off.";
 
 struct MorphMemory {
     SoundSlot pin[2];
@@ -2406,6 +2408,7 @@ struct EditPoint {
     bool bypass = false;
     bool expression_morph = false;                  // Expression moves Morph (0.7)
     bool mod_wheel = true;                          // CC1 moves Morph (0.8, decision 23)
+    float expression = 0.5f;                        // where Expression stood: for the switch's own step (EX-01)
     std::wstring name;                              // the current user patch's name when not the bank's (3.10)
 };
 struct EditStep {
@@ -4214,13 +4217,32 @@ class Plugin {
     /// Expression -> Morph (0.7), as the window has it: the switch, and whether it moves Morph now (both ends).
     bool expression_morph() const { return expression_morph_; }
     bool ExpressionMorphShown() const { return expression_morph_ && compare_.morph.Ready(); }
-    /// The switch: a step of Undo, the project changed. Switched on with both ends, Morph goes to where the pedal stands.
+    /// The switch: a step of Undo, the project changed. It moves no sound (EX-01, the author's report of 23.12.2026): switched
+    /// on with both ends, Expression goes to where Morph stands; switched off, to its middle, where it shapes nothing - Morph
+    /// stays in both. The pedal, or its lane, takes over from there.
     void ToggleExpressionMorph() {
         BeginStep(L"Expression to Morph");
+        const bool led = ExpressionMorphShown();
         expression_morph_ = !expression_morph_;
-        if (ExpressionMorphShown()) MirrorMorph(shown_expression(), true);
-        Post(-1, false);
+        HandMorphOver(led, 0.5f, [this] { Post(-1, false); });
         ParamValuesChanged();                       // the texts of Expression and Morph say who moves Morph
+    }
+    /// Who moves Morph has changed (`led`: Expression did until now): Expression is put where nothing jumps - on Morph's
+    /// place when it moves Morph from now on, on `resting` when it no longer does. `post` hands the switch to the audio
+    /// thread. The processor has the switch and the value that goes with it before any block can play one with the other's
+    /// meaning: the value first when the switch goes off (while it is on, only a point of a lane moves Morph), last when it
+    /// goes on. The host hears the value after both, as one gesture.
+    template <typename Posting>
+    void HandMorphOver(bool led, float resting, Posting post) {
+        const bool leads = ExpressionMorphShown();
+        const float to = leads ? morph_position() : resting;
+        if (leads != led) morph_led_anew_ = true;   // the window leads until the processor has heard a lane (SyncAppliedMorph)
+        if (led && !leads) wanted_expression_.store(to, std::memory_order_relaxed);
+        post();
+        if (leads && !led) wanted_expression_.store(to, std::memory_order_relaxed);
+        if (leads == led || shown_expression() == to) return;
+        shown_expression_.store(to, std::memory_order_relaxed);
+        if (handler_ != nullptr) Gesture(kExpressionParameter, to, true, true);
     }
     /// The mod wheel, CC1, moves Morph (0.8, the author's decision 23) - or is let go of it: a setting of this instance, on at
     /// first; the project keeps it with the window's view, no preset, bank or side of Compare has it.
@@ -4729,7 +4751,8 @@ class Plugin {
         return sound;
     }
     EditPoint CapturePoint() const {
-        return {CaptureSound(shown_place()), compare_, shown_level(), shown_bypass(), expression_morph_, mod_wheel(), NameDraft(shown_place())};
+        return {CaptureSound(shown_place()), compare_, shown_level(), shown_bypass(), expression_morph_, mod_wheel(), shown_expression(),
+                NameDraft(shown_place())};
     }
     // History lives on the UI thread only. Start at the first actual write, not the mouse down:
     // selecting a tap, moving over the editor and incoming DAW automation are not edits.
@@ -4789,6 +4812,7 @@ class Plugin {
         const auto& prior = from.current;
         const bool program = target.place != prior.place;
         const bool comparing = to.compare.side_b != from.compare.side_b;
+        const bool switched = to.expression_morph != from.expression_morph, led = ExpressionMorphShown();
         const auto& stepped_to = to.compare.morph;
         const auto& stepped_from = from.compare.morph;
         const bool ends_stepped = stepped_to.switches != stepped_from.switches || !SameSound(stepped_to.pin[0], stepped_from.pin[0])
@@ -4840,8 +4864,11 @@ class Plugin {
             wanted_bypass_.store(to.bypass, std::memory_order_relaxed);
             BypassInWindow(to.bypass);
         }
-        // Publish the snapshot before notifying the host of a program change, never a fresh load.
-        Post(write_patch || write_name ? target.place : -1, titles || comparing, false, blend, !history);
+        // Publish the snapshot before notifying the host of a program change, never a fresh load. Undo or Redo of the switch
+        // Expression -> Morph hands Morph over as the switch does: no jump, and Undo of it gives the pedal its place back.
+        const auto publish = [&] { Post(write_patch || write_name ? target.place : -1, titles || comparing, false, blend, !history); };
+        if (switched) HandMorphOver(led, to.expression, publish);
+        else publish();
         if (!background && write_patch && target.place != shown_place()) SwitchProgram(target.place);
         Dirty();
         if (titles || write_name) TitlesChanged();
@@ -5936,8 +5963,9 @@ class Plugin {
         }
         PostExpressionPlan();
         mail_.edits = ++edits_;
-        if ((place >= 0 && place == shown_place()) || morph_changed) {
-            morph_lead_edits_ = edits_;             // Morph put somewhere, or its blend let go: the window leads
+        if ((place >= 0 && place == shown_place()) || morph_changed || morph_led_anew_) {
+            morph_lead_edits_ = edits_;             // Morph put somewhere, its blend let go, or another lane moves it: the window leads
+            morph_led_anew_ = false;
         }
         latch_.Give();
         if (morph_changed && tell) ParamValuesChanged();
@@ -7086,6 +7114,7 @@ class Plugin {
     std::atomic<bool> mod_wheel_{true};             // CC1 moves Morph (0.8): the window's, a host may ask from elsewhere
     std::uint32_t edits_ = 0;                       // counts what the window has handed the audio thread
     bool morph_jump_ = false;                       // the window put Morph somewhere by a command: to the processor
+    bool morph_led_anew_ = false;                   // the switch Expression -> Morph, not posted yet (HandMorphOver)
     // The lanes that move Morph (0: Morph's, 1: Expression's): a gesture of the window's open for the host ...
     bool told_open_[2] = {};
     // ... and the last of the window's changes that put Morph somewhere or let go of its blend: a gesture's value, a
@@ -15395,8 +15424,8 @@ class TapView final : public EditorSurface {
                         plugin_.expression_morph()
                             ? (plugin_.Morph().Ready() ? L"Expression moves Morph: heel A, toe B. Click to give Expression its macros back."
                                                        : L"On, but Morph has no two ends yet: Expression moves its macros meanwhile.")
-                            : L"Let Expression move Morph instead of macros: heel A, toe B. While Morph moves, this instance uses about "
-                              L"twice the CPU."};
+                            : L"Let Expression move Morph instead of macros: heel A, toe B. Nothing jumps: Expression starts where Morph "
+                              L"is. While Morph moves, this instance uses about twice the CPU."};
             case Spot::ExpressionTag:
                 return {ExpressionTag(hit.control), plugin_.expression_plan(plugin_.shown_place()).macro[hit.control] != 0.f
                                                         ? L"Expression moves this macro. Click to release it."
@@ -16279,7 +16308,8 @@ class TapView final : public EditorSurface {
         face_ = V::UiSmall;
         VWrite(L"SWITCHES & ROUTING", Deck(15, 174, 238, 25), FaintInkColour(), kLeft);
         VWrite(L"SWEEP TIME", Deck(kDeckWidth - 246, 174, 231, 25), FaintInkColour(), kLeft);
-        DeckNote(m.Ready() ? kMorphCpuNote : L"Capture a sound on each side, or use both snapshots from Compare A/B.");
+        DeckNote(plugin_.ExpressionMorphShown() ? kMorphByExpressionNote
+                 : m.Ready() ? kMorphCpuNote : L"Capture a sound on each side, or use both snapshots from Compare A/B.");
     }
 
     RECT VariationKey(int key) const {
