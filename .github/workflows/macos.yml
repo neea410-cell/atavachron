@@ -242,7 +242,7 @@ jobs:
   linux-bank-qa:
     if: github.ref == 'refs/heads/ci/0.6.1-bank-qa'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
@@ -251,14 +251,33 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y xvfb xauth libx11-6 libcairo2 libxtst6 fonts-noto-core fonts-dejavu-core
 
+      - name: Zig 0.17.1, kept between runs
+        id: zig
+        uses: actions/cache/restore@v4
+        with:
+          path: zig-cached
+          key: zig-0.17.1-ubuntu-24.04
+
       - name: Zig 0.17.1
         run: |
           set -euo pipefail
-          archive="$RUNNER_TEMP/zig-linux.tar.xz"
-          curl -fsSL --retry 4 -o "$archive" https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
-          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $archive" | sha256sum -c -
-          tar -xJf "$archive" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+          if [ ! -x zig-cached/zig ]; then
+            archive="$RUNNER_TEMP/zig-linux.tar.xz"
+            curl -fsSL --retry 4 -o "$archive" https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+            echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $archive" | sha256sum -c -
+            tar -xJf "$archive" -C "$RUNNER_TEMP"
+            rm -rf zig-cached
+            mv "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" zig-cached
+          fi
+          echo "$PWD/zig-cached" >> "$GITHUB_PATH"
+
+      # Kept at once, not at the end of the job: a run that fails or is cut short later on has it for the next one.
+      - name: Keep Zig for the next run
+        if: steps.zig.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: zig-cached
+          key: zig-0.17.1-ubuntu-24.04
 
       - name: Build and test Linux VST3 and bank on native filesystem
         shell: bash
