@@ -645,7 +645,7 @@ channels:</p>
   <thead><tr><th>MIDI</th><th>Moves</th></tr></thead>
   <tbody>
     <tr><td>CC11 (Expression), CC4 (Foot controller)</td><td>Expression</td></tr>
-    <tr><td>CC1 (Modulation wheel)</td><td>Morph; can be switched off, see below. Not heard while Expression moves Morph (chapter 11)</td></tr>
+    <tr><td>CC1 (Modulation wheel)</td><td>Morph, unless switched off (below) or while Expression moves it (chapter 11)</td></tr>
     <tr><td>CC20–CC27</td><td>Control 1–8</td></tr>
     <tr><td>CC70, value 0–89</td><td>factory preset 1–90</td></tr>
     <tr><td>CC71, value 0–89</td><td>user preset U1–U90</td></tr>
@@ -653,14 +653,14 @@ channels:</p>
     <tr><td>CC0 (Bank Select)</td><td>the bank of the next Program Change: 0 factory, 1 user</td></tr>
   </tbody>
 </table>
-<p>Notes and all other messages are ignored, also the volume (CC7) and pan (CC10) a host sends from a MIDI track, so they
-never move Atavachron's Level. A controller moves its parameter as automation does: it makes no undo steps, does not mark
-the preset as edited and writes nothing to the bank. A pedal recorded on a MIDI track plays back with the project.</p>
+<p>Notes and all other messages are ignored, also volume (CC7) and pan (CC10) from a MIDI track, so they never move
+Atavachron's Level. A controller works as automation does: no undo steps, no edited mark, nothing written to the bank. A
+pedal recorded on a MIDI track plays back with the project.</p>
 <h3>The modulation wheel and Morph (VST3 only)</h3>
 <p>Right-click Morph's bar on the <span class="ui">Morph</span> page: <span class="ui">Mod wheel (CC1) moves Morph</span>
-is marked, as it is at first. Choose it to let go of the wheel; choose it again to give Morph back to it. The setting is
-kept in the project, not in presets, and is one undo step. Cubase's <span class="ui">MIDI → Reset</span> sends the wheel
-to 0, and Morph then goes almost to A: if you do not use the wheel, switch it off here.</p>
+is marked at first. Choose it to let go of the wheel, and again to have it back; the project keeps the setting, presets do
+not. Cubase's <span class="ui">MIDI → Reset</span> sends the wheel to 0, and Morph then goes almost to A: if you do not use
+the wheel, switch it off here.</p>
 <h3>Presets from a foot controller</h3>
 <p>Most MIDI foot controllers can send a fixed CC value from a button. Set a button to <b>CC70</b> with value <i>n</i> to
 call factory preset <i>n</i>+1 – value 0 is preset 1, value 64 is <i>65 Rhythm Delay 2</i> – or to <b>CC71</b> with value
@@ -668,15 +668,14 @@ call factory preset <i>n</i>+1 – value 0 is preset 1, value 64 is <i>65 Rhythm
 reload it. The host is told of the change as a change of <b>Patch</b>, so the window and Patch's lane show the new
 preset.</p>
 <h3>Program Change</h3>
-<p>Atavachron answers <b>Program Change</b> as well. Programs 0–89 call factory presets 1–90 (program 0 is preset 1);
-programs 90–127 are empty for now, kept for presets to come, and do nothing. For the user presets send <b>Bank Select CC0</b> with value 1
-before the program – programs 0–89 then call U1–U90 – and CC0 with value 0 to go back to the factory presets. The bank
-holds until the next CC0, so let each button send CC0 with its program; most foot controllers can. CC32 (Bank Select
-LSB) is ignored, and after CC0 = 2 or more a program does nothing. As with CC70,
-the preset already playing is not reloaded, and the host is told of a change of <b>Patch</b>.</p>
+<p>Atavachron answers <b>Program Change</b> as well. Programs 0–89 call factory presets 1–90; programs 90–127
+are empty for now, kept for presets to come, and do nothing. For the user presets send <b>Bank Select CC0</b> with value 1
+before the program – programs 0–89 then call U1–U90 –, and value 0 to go back. The bank holds until the next CC0, so let
+each button send CC0 with its program; most foot controllers can. CC32 (Bank Select LSB) is ignored; after CC0 = 2 or more
+a program does nothing. As with CC70, the preset already playing is not reloaded.</p>
 <p>Cubase 16 passes Program Change from a MIDI track to Atavachron. On stop and when the cursor moves it sends the last
-program, bank and controllers again (chase), which calls that preset back, as Patch automation would. If you pick
-presets in the window meanwhile, switch off <span class="ui">Program Change</span> (and, for CC70 and CC71,
+program, bank and controllers again (chase), which calls that preset back. If you pick presets in the window
+meanwhile, switch off <span class="ui">Program Change</span> (and, for CC70 and CC71,
 <span class="ui">Controller</span>) under <span class="ui">Edit → Preferences → MIDI → Chase Events</span>. Some hosts
 keep Program Change for instruments; use CC70 and CC71 there.</p>
 <p>The MIDI track's Inspector in Cubase shows a <span class="ui">Programs</span> field with the factory presets. Choosing
@@ -719,9 +718,8 @@ the host instead:</p>
 </table>
 <p>The names of Control 1–8 follow their assignments, so the host's automation lanes read "Control 1: Space" or
 "Control 3: B2 Feedback". Values typed into the host's own fields for these controls are understood as well.</p>
-<p>Expression, Morph and Control 1–8 also answer MIDI controllers (chapter 13). Further parameters of the plug-in carry
-CC70, CC71, Program Change and its bank (CC0, CC32); they cannot be automated – automate <b>Patch</b> to change
-presets.</p>
+<p>Expression, Morph and Control 1–8 also answer MIDI controllers (chapter 13). The plug-in's parameters for CC70, CC71,
+Program Change and its bank cannot be automated – automate <b>Patch</b> to change presets.</p>
 
 <h2 id="morph"><span class="num">15</span>Morph</h2>
 <figure class="panel"><img src="images/panel-morph.png" alt="The Morph page"><figcaption>Morph halfway between two captured sounds, sweeps set to 2 bars.</figcaption></figure>
