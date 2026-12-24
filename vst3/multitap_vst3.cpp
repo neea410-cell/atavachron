@@ -135,8 +135,14 @@ constexpr unsigned Rgb(int r, int g, int b) {
     return static_cast<unsigned>(r) << 16 | static_cast<unsigned>(g) << 8 | static_cast<unsigned>(b);
 }
 
-/// Milliseconds on a steady clock: tips, meters' release, animation. Portable, unlike GetTickCount64.
+#ifdef ATAVACHRON_BANK_CHECK
+std::atomic<std::uint64_t> now_for_check{0};        // a check's own clock in NowMs's place; 0: none
+#endif
+/// Milliseconds on a steady clock: tips, meters' release, animation, a host's late words. Portable, unlike GetTickCount64.
 inline std::uint64_t NowMs() {
+#ifdef ATAVACHRON_BANK_CHECK
+    if (const std::uint64_t now = now_for_check.load(); now != 0) return now;
+#endif
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
 }
@@ -737,80 +743,95 @@ struct Choice {
     Choice With(int place) const { return IsNew(place) ? Choice{step, place - kFactoryPlaces + 1} : Choice{StepOfPlace(place), 0}; }
     int& Half(int half) { return half == 0 ? step : program; }
     int Half(int half) const { return half == 0 ? step : program; }
-    int Both() const { return step | program << 8; }
     bool operator==(const Choice& other) const { return step == other.step && program == other.program; }
     bool operator!=(const Choice& other) const { return !(*this == other); }
 };
-/// The pair as one side has it - the processor, or the controller with the window - and when each half was last moved there, by one
-/// clock for both sides (ChoiceClock): 0 Patch's, 1 Patch 91-128's. The later of two is the later word (FollowChoice).
-struct Placed {
-    Choice choice;
-    std::uint32_t at[2] = {0, 0};
-    int& Half(int half) { return choice.Half(half); }
-    int Half(int half) const { return choice.Half(half); }
-};
-constexpr int kStampBits = 25;
-constexpr std::uint32_t kStampMask = (1u << kStampBits) - 1;
-/// Whether `one` is a later time than `other`. The clock only moves where a side is told something new, so it takes days to come
-/// round; were two times to compare ever half a round apart, what plays would be shown a second later (Plugin::Follow).
-constexpr bool Later(std::uint32_t one, std::uint32_t other) {
-    const std::uint32_t ahead = (one - other) & kStampMask;
-    return ahead != 0 && ahead < 1u << (kStampBits - 1);
-}
-class ChoiceClock {
-  public:
-    std::uint32_t Next() { return (now_.fetch_add(1, std::memory_order_relaxed) + 1) & kStampMask; }
-
-  private:
-    std::atomic<std::uint32_t> now_{0};
-};
-/// All of it in one word: no thread sees one half new and the other old, and neither is lost where two threads move them.
+/// The two in one word: no thread sees one of them new and the other old, and neither is lost where two threads move them.
 class ChoiceCell {
   public:
-    Placed Look() const { return Unpack(packed_.load(std::memory_order_relaxed)); }
-    Choice Get() const { return Look().choice; }
-    /// `change` works on the pair as it is, again where another thread was first: its times are taken in it. What it was.
+    Choice Get() const { return Unpack(packed_.load(std::memory_order_acquire)); }
+    void Set(const Choice& choice) { packed_.store(Pack(choice), std::memory_order_release); }
+    /// `change` works on the pair as it is, again where another thread was first. What it was.
     template <typename Change>
-    Placed Move(Change change) {
-        std::uint64_t before = packed_.load(std::memory_order_relaxed);
+    Choice Move(Change change) {
+        std::uint32_t before = packed_.load(std::memory_order_acquire);
         for (;;) {
-            Placed next = Unpack(before);
+            Choice next = Unpack(before);
             change(next);
-            if (Pack(next) == before || packed_.compare_exchange_weak(before, Pack(next), std::memory_order_relaxed)) {
+            if (packed_.compare_exchange_weak(before, Pack(next), std::memory_order_acq_rel, std::memory_order_acquire)) {
                 return Unpack(before);
             }
         }
     }
 
   private:
-    static_assert(kPatchSteps <= 256 && kNewPlaces + 1 <= 64 && 8 + 6 + 2 * kStampBits == 64, "the pair and its times fill one word");
-    static std::uint64_t Pack(const Placed& placed) {
-        return static_cast<std::uint64_t>(placed.choice.step) | static_cast<std::uint64_t>(placed.choice.program) << 8
-            | static_cast<std::uint64_t>(placed.at[0]) << 14 | static_cast<std::uint64_t>(placed.at[1]) << (14 + kStampBits);
-    }
-    static Placed Unpack(std::uint64_t packed) {
-        Placed placed;
-        placed.choice = Choice{static_cast<int>(packed & 0xFFu), static_cast<int>(packed >> 8 & 0x3Fu)};
-        placed.at[0] = static_cast<std::uint32_t>(packed >> 14) & kStampMask;
-        placed.at[1] = static_cast<std::uint32_t>(packed >> (14 + kStampBits)) & kStampMask;
-        return placed;
-    }
-    static_assert(std::atomic<std::uint64_t>::is_always_lock_free, "the audio thread never waits for the pair");
-    std::atomic<std::uint64_t> packed_{0};
+    static std::uint32_t Pack(const Choice& choice) { return static_cast<std::uint32_t>(choice.step) | static_cast<std::uint32_t>(choice.program) << 16; }
+    static Choice Unpack(std::uint32_t packed) { return Choice{static_cast<int>(packed & 0xFFFFu), static_cast<int>(packed >> 16)}; }
+    std::atomic<std::uint32_t> packed_{0};
 };
-/// What was last said of one half between the host and the processor, and how far the processor had played by then (Plugin::run_).
-/// The controller hears the same from the host - before, after or a while later -: said again there, it is no news (SaidLately).
-class HostWord {
+/// What was said of one half of the pair on one side, for the other to hear by way of the host, sooner or later: the last kRoom values in
+/// their order, each with when it was said - by the clock its hearer lives by: the processor hears as sound is played (Plugin::run_), the
+/// controller as time goes by (NowMs). What has not come within the time a host takes (`within`) does not come. Any thread says and
+/// hears; none stands still for it.
+class Words {
   public:
-    void Set(int value, std::uint32_t run) { said_.store(static_cast<std::uint64_t>(run) << 32 | static_cast<std::uint32_t>(value), std::memory_order_relaxed); }
-    /// Whether it was this value, `within` samples of sound ago at the most.
-    bool Is(int value, std::uint32_t run, std::uint32_t within) const {
-        const std::uint64_t said = said_.load(std::memory_order_relaxed);
-        return static_cast<std::uint32_t>(said) == static_cast<std::uint32_t>(value) && run - static_cast<std::uint32_t>(said >> 32) <= within;
+    Words() {
+        for (auto& word : word_) word.store(kNothing, std::memory_order_relaxed);
     }
+    void Say(int value, std::uint64_t now) {
+        const std::uint32_t at = count_.fetch_add(1, std::memory_order_acq_rel);
+        word_[at % kRoom].store(static_cast<std::uint64_t>(value) | LapOf(at) << kLapAt | now << kSaidAt, std::memory_order_release);
+    }
+    /// The one said last, while it is waited for; -1: none.
+    int Last(std::uint64_t now, std::uint64_t within) const {
+        const std::uint32_t at = count_.load(std::memory_order_acquire) - 1;
+        const std::uint64_t word = word_[at % kRoom].load(std::memory_order_acquire);
+        return Open(word, at, now, within) && (word & kPast) == 0 ? ValueOf(word) : -1;
+    }
+    /// The first of them with this value that may still come: its place, for HeardTo - once the hearer has done as it says.
+    std::optional<std::uint32_t> Find(int value, std::uint64_t now, std::uint64_t within) const {
+        const std::uint32_t count = count_.load(std::memory_order_acquire);
+        for (std::uint32_t back = kRoom; back > 0; --back) {
+            const std::uint32_t at = count - back;
+            const std::uint64_t word = word_[at % kRoom].load(std::memory_order_acquire);
+            if (ValueOf(word) == value && Open(word, at, now, within)) return at;
+        }
+        return std::nullopt;
+    }
+    /// It is heard, and all said before it: a host passes them on in their order, or several as the last of them.
+    void HeardTo(std::uint32_t last) { Mark(last, kHeard); }
+    /// Another word plays: none of them is waited for any more. They may come yet, and are known then for what they are.
+    void Outdate() { Mark(count_.load(std::memory_order_acquire) - 1, kPast); }
+    /// None of them comes any more.
+    void Forget() { Mark(count_.load(std::memory_order_acquire) - 1, kHeard); }
 
   private:
-    std::atomic<std::uint64_t> said_{0xFFFFFFFFu};  // nothing yet: no half has this value
+    // A word: the value, what has become of it, the turn of the ring it was said in - so that no other is taken for it - and when.
+    static constexpr std::uint32_t kRoom = 64;
+    static constexpr std::uint64_t kHeard = 1u << 8, kPast = 1u << 9, kLaps = 0x3Fu;
+    static constexpr int kLapAt = 10, kSaidAt = 16;
+    static constexpr std::uint64_t kNothing = 0xFFu | kHeard;
+    static_assert(kPatchSteps < 0xFF && kNewPlaces < 0xFF, "a value fits its eight bits, and none is kNothing's");
+    static int ValueOf(std::uint64_t word) { return static_cast<int>(word & 0xFFu); }
+    static std::uint64_t LapOf(std::uint32_t at) { return at / kRoom & kLaps; }
+    static bool IsOf(std::uint64_t word, std::uint32_t at) { return (word >> kLapAt & kLaps) == LapOf(at); }
+    static bool Open(std::uint64_t word, std::uint32_t at, std::uint64_t now, std::uint64_t within) {
+        return (word & kHeard) == 0 && IsOf(word, at) && static_cast<std::int64_t>(now - (word >> kSaidAt)) <= static_cast<std::int64_t>(within);
+    }
+    void Mark(std::uint32_t last, std::uint64_t what) {
+        const std::uint32_t count = count_.load(std::memory_order_acquire);
+        for (std::uint32_t back = kRoom; back > 0; --back) {
+            const std::uint32_t at = count - back;
+            if (static_cast<std::int32_t>(at - last) > 0) break;
+            std::uint64_t word = word_[at % kRoom].load(std::memory_order_acquire);
+            while (IsOf(word, at) && (word & what) == 0
+                   && !word_[at % kRoom].compare_exchange_weak(word, word | what, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            }
+        }
+    }
+    static_assert(std::atomic<std::uint64_t>::is_always_lock_free, "the audio thread never waits for a word");
+    std::atomic<std::uint64_t> word_[kRoom];
+    std::atomic<std::uint32_t> count_{0};
 };
 
 /// The bypass is a parameter of one step: on from the middle up, by the same rule.
@@ -4074,13 +4095,16 @@ class Plugin {
     int shown_place() const { return shown_.Get().Place(); }
     /// Patch, and Patch 91-128, as the controller has them.
     Choice shown_choice() const { return shown_.Get(); }
-    /// The controller and the window follow the processor, half by half (the spec, section 9, "who moves the pair"; R-38): what the
-    /// processor has heard of Patch or of Patch 91-128 - from the host's lanes, by MIDI, from a project - is shown, unless that half
-    /// was moved here after it: chosen in the window, set by the host, both of which are on their way to the processor. What has not
-    /// come there within a second of sound (PassedOn) does not come: what plays is shown. The values are the processor's of now, never
-    /// those of when something was chosen. Whenever this is asked, and however rarely.
+    /// What the controller and the window show, as of now (the spec, section 9, "who moves the pair"; R-38, R-48): what the processor has
+    /// heard of Patch and of Patch 91-128 - by the host's lanes, by MIDI, from a project -, but where something is on its way to it: what
+    /// the window has chosen, else what the host has told the controller first. It is looked up, never remembered from before: whenever
+    /// this is asked, and however rarely.
     void FollowChoice() {
-        MoveShown([&](Placed& now) { Follow(now); });
+        const Choice before = shown_.Get(), now = Pair(true);
+        shown_.Set(now);
+        if (now.Place() != before.Place()) {
+            ClearSolo();
+        }
     }
     bool shown_bypass() const { return shown_bypass_.load(std::memory_order_relaxed); }
     int shown_level() const { return shown_level_.load(std::memory_order_relaxed); }
@@ -4650,7 +4674,7 @@ class Plugin {
         const int from = shown_place();
         if (!HasPreset(place)) return;              // an empty program
         // Chosen already: shown, and what plays or is about to. Not so where a lane has the other parameter on an empty program.
-        const Choice shown = shown_.Get(), going = ChoiceToKeep();
+        const Choice shown = shown_.Get(), going = Pair(false);
         const bool same = shown == shown.With(place) && going == going.With(place);
         if (place == from && same && !edited_[place] && !OffsetActive()) return;
         BeginStep(place == from ? L"Reload preset" : L"Select preset");
@@ -4683,40 +4707,35 @@ class Plugin {
     // A/B side. Do not leave its unsaved edits in the inactive slot or in a new project.
     // The host is told of the parameters that move: a new preset is its own parameter alone, Patch stands (Choice); any other
     // Patch and, where a new one was on, Follow Patch. Patch first on the way back and last on the way there: told in two blocks,
-    // no third preset sounds between. `step`: Patch's under a new preset, put back by Undo. Without a host to hear it, or in an
-    // Audio Unit, which has no Patch 91-128 (HearPatch), the audio thread is told directly; else it hears by the host, and a project
-    // saved until then has what was chosen here (picked_at_, ChoiceToKeep).
+    // no third preset sounds between. `step`: Patch's under a new preset, put back by Undo. The processor hears of it by the host -
+    // until then it is on its way, and a project saved has it (told_, Pair) -, but at once where there is no host, in an Audio Unit, which
+    // has no Patch 91-128 (HearHostWord), and when Undo, Redo or A/B puts a sound back (RestorePoint).
     void SwitchProgram(int place, int step = -1) {
         FollowChoice();
         const int from = shown_place();
-        const Choice going = ChoiceToKeep();        // what plays or is about to: a value may be shown that the processor never heard
-        Choice next;
-        bool moved[2] = {};
-        MoveShown([&](Placed& now) {
-            const Choice was = now.choice;
-            next = was.With(place);
-            if (IsNew(place) && step >= 0) next.step = step;
-            moved[0] = next.step != was.step || (!IsNew(place) && next.step != going.step);
-            moved[1] = next.program != was.program || next.program != going.program;
-            now.choice = next;
-            for (int half = 0; half < 2; ++half) {
-                if (!moved[half]) continue;
-                now.at[half] = MovedHere(half);
-                picked_at_[half].store(now.at[half], std::memory_order_relaxed);
-            }
-        });
+        const Choice was = shown_.Get(), going = Pair(false);     // what plays or is about to: a value may be shown that the processor never heard
+        Choice next = was.With(place);
+        if (IsNew(place) && step >= 0) next.step = step;
+        const bool audio_unit = audio_unit_.load(std::memory_order_relaxed), at_once = handler_ == nullptr || replaying_ || audio_unit;
+        const bool moved[2] = {next.step != was.step || (!IsNew(place) && next.step != going.step), next.program != was.program || next.program != going.program};
+        for (int half = 0; half < 2; ++half) {
+            const bool told = moved[half] && handler_ != nullptr && !(half == 1 && audio_unit);
+            // In an Audio Unit the value of Patch that waits at the wrapper, if the host's, is from before this choice (HearHostWord).
+            const bool waits = half == 0 && audio_unit && ahead_[0].Last(Run(), PassedOn()) >= 0;
+            if (told || waits) told_[half].Say(next.Half(half), Run());
+            if (told) MayComeBack(half, next.Half(half));
+            if (audio_unit) ahead_[half].Forget();
+            else if (at_once && !told) ahead_[half].Outdate();
+        }
+        if (at_once) wanted_.Set(next);
+        FollowChoice();
         ClearSolo();
-        const bool audio_unit = audio_unit_.load(std::memory_order_relaxed);
-        if (handler_ == nullptr || replaying_ || audio_unit) GiveChoice(next);
         if (handler_ != nullptr) {
             const auto tell_new = [&] {
                 if (moved[1]) TellHost(kNewPatchParameter, NormalizedOfNewStep(next.program));
             };
             if (next.program != 0) tell_new();
-            if (moved[0]) {
-                if (audio_unit) patch_told_.store(next.step, std::memory_order_relaxed);
-                TellHost(kPatchParameter, NormalizedOf(next.step));
-            }
+            if (moved[0]) TellHost(kPatchParameter, NormalizedOf(next.step));
             if (next.program == 0) tell_new();
         }
         if (ResetDraft(from)) Post(from, false, false);
@@ -5687,9 +5706,12 @@ class Plugin {
         if (state == nullptr || !ReadState(state, kept)) {
             return Steinberg_kResultFalse;
         }
-        plugin.GiveChoice(kept.choice);
-        plugin.project_word_.Set(kept.choice.Both(), plugin.run_.load(std::memory_order_relaxed));
-        plugin.patch_told_.store(-1, std::memory_order_relaxed);        // what was on its way was the project's before (R-42)
+        plugin.wanted_.Set(kept.choice);
+        for (int half = 0; half < 2; ++half) {
+            plugin.told_[half].Forget();            // what was on its way was the project's before (R-42)
+            plugin.ahead_[half].Forget();
+            plugin.MayComeBack(half, kept.choice.Half(half));
+        }
         plugin.just_recalled_.store(true, std::memory_order_relaxed);
         plugin.wanted_bypass_.store(kept.bypassed, std::memory_order_relaxed);
         plugin.wanted_level_.store(kept.level_step, std::memory_order_relaxed);
@@ -5710,7 +5732,7 @@ class Plugin {
         plugin.FollowChoice();
         plugin.SyncAppliedMorph();                  // what is saved is what plays, also when the host told only the processor
         Kept kept;
-        kept.choice = plugin.ChoiceToKeep();
+        kept.choice = plugin.Pair(false);           // ... or what the window has chosen and the host is about to pass on (R-43)
         kept.place = kept.choice.Place();
         const int under = PlaceOfStep(kept.choice.step);    // Patch's: under a new preset it is not heard, and comes back with Follow Patch
         kept.scene = plugin.scene_[kept.place];
@@ -6640,17 +6662,7 @@ class Plugin {
     /// A project's patches, controls and their positions, as the window has them (the audio thread: PostAll).
     void TakeKept(const Kept& kept) {
         ClearSolo();
-        // The state the processor has just been given (SetState), or a moment ago, for the controller now (SetComponentState): shown is what
-        // the processor has made of it since. One that it was not given is news.
-        const bool given = project_word_.Is(kept.choice.Both(), run_.load(std::memory_order_relaxed), PassedOn());
-        MoveShown([&](Placed& now) {
-            const Placed heard = wanted_.Look();
-            now.choice = kept.choice;
-            for (int half = 0; half < 2; ++half) {
-                if (given) Take(now, heard, half);
-                else now.at[half] = MovedHere(half);
-            }
-        });
+        FollowChoice();                             // the pair the processor was given (SetState) - or what a lane has made of it since
         shown_bypass_.store(kept.bypassed, std::memory_order_relaxed);
         shown_level_.store(kept.level_step, std::memory_order_relaxed);
         for (int control = 0; control < kControls; ++control) {
@@ -6786,9 +6798,7 @@ class Plugin {
         if (changes == nullptr) {
             return;
         }
-        Steinberg_Vst_IParamValueQueue* program = nullptr;
-        Steinberg_Vst_IParamValueQueue* bank = nullptr;
-        int by_cc = -1;
+        Steinberg_Vst_IParamValueQueue* midi[kMidiChoices] = {};
         const Steinberg_int32 count = changes->lpVtbl->getParameterCount(changes);
         for (Steinberg_int32 index = 0; index < count; ++index) {
             Steinberg_Vst_IParamValueQueue* queue = changes->lpVtbl->getParameterData(changes, index);
@@ -6800,29 +6810,32 @@ class Plugin {
                 morph_queue_ = queue;
                 continue;
             }
-            if (id == kProgramParameter || id == kBankByCc0Parameter) {   // a program change and its bank: both at the end
-                (id == kProgramParameter ? program : bank) = queue;
+            if (id == kBankByCc0Parameter || IsPresetByCc(id) || id == kProgramParameter) {
+                midi[id == kBankByCc0Parameter ? 0 : id == kFactoryByCcParameter ? 1 : id == kUserByCcParameter ? 2 : 3] = queue;   // after the lanes
                 continue;
             }
             if (id == kExpressionParameter) {
                 expression_queue_ = queue;          // and its last value, as ever
             }
             if (id != kPatchParameter && id != kBypassParameter && id != kLevelParameter && !IsControlParameter(id) && id != kExpressionParameter
-                && !IsPresetByCc(id) && id != kNewPatchParameter) {
+                && id != kNewPatchParameter) {
                 continue;
             }
             const Steinberg_int32 points = queue->lpVtbl->getPointCount(queue);
             Steinberg_int32 offset = 0;
             Steinberg_Vst_ParamValue value = 0.0;
+            if (id == kPatchParameter || id == kNewPatchParameter) {
+                int before = -1;                    // the last of them plays; the host may tell the controller of the others, too
+                for (Steinberg_int32 point = 0; point < points; ++point) {
+                    if (queue->lpVtbl->getPoint(queue, point, &offset, &value) != Steinberg_kResultOk) continue;
+                    const int word = id == kPatchParameter ? StepOf(value) : NewStepOf(value);
+                    if (word != before) HearHostWord(id == kPatchParameter ? 0 : 1, word, id == kPatchParameter && just_recalled && !rolling);
+                    before = word;
+                }
+                continue;
+            }
             if (points > 0 && queue->lpVtbl->getPoint(queue, points - 1, &offset, &value) == Steinberg_kResultOk) {
-                if (id == kPatchParameter) {
-                    HearPatch(StepOf(value), just_recalled && !rolling);
-                } else if (id == kNewPatchParameter) {
-                    HearHostWord(1, NewStepOf(value));
-                } else if (IsPresetByCc(id)) {      // CC70, CC71 (0.8)
-                    const int place = PlaceOfPresetCc(id, value);
-                    by_cc = place >= 0 ? place : by_cc;
-                } else if (id == kBypassParameter) {
+                if (id == kBypassParameter) {
                     if (BypassOf(value)) {
                         ClearSolo();
                     }
@@ -6836,178 +6849,169 @@ class Plugin {
                 }
             }
         }
-        MidiChoice midi;
-        ChooseByMidi(by_cc, midi);
-        TakeProgram(program, bank, midi);
-        report_patch_ = midi.moved && midi.now.step != midi.before.step;            // what the block has come to, no step between (R-45)
-        report_new_ = midi.moved && midi.now.program != midi.before.program;
+        ChooseByMidi(midi);
     }
 
-    /// The host's word for one half of the pair, by its queue. Its time is taken where either side has another value - told again what
-    /// both have, nothing has happened. `alone`: Patch in an Audio Unit (HearPatch) - then no new preset plays on over it, unless the
-    /// value is none of the host's own (`back`) and Patch's as it stands.
-    void HearHostWord(int half, int value, bool alone = false, bool back = false) {
-        const int shown = shown_.Look().Half(half);
-        const Placed before = wanted_.Move([&](Placed& now) {
-            if (alone && now.choice.program != 0 && !(back && value == now.choice.step)) {
-                now.choice.program = 0;
-                now.at[1] = choice_clock_.Next();
-            }
-            if (now.Half(half) != value || shown != value) now.at[half] = choice_clock_.Next();
+    /// The host's word for one half of the pair, by its queue: it is what plays. It is the window's own choice come from the host, or what
+    /// the host told the controller first: then what was said before it is past, what was said after it is on its way still. Or it is
+    /// new - a lane's -: nothing said before it counts any more. The controller may be told the same, sooner or later (echo_).
+    /// Patch in an Audio Unit (AudioUnitHandler), which has no Patch 91-128 - every VST3 host has, whatever it has asked -: there Patch is
+    /// the only way back from a new preset, and what the host says of it plays - a lane, its menu of presets, its present value again,
+    /// too: a lane of Patch then sounds the same from wherever it is started. Two things are not the host's: a value from before the
+    /// window's choice of a new preset - the window's own or the host's, still at the wrapper then (SwitchProgram) -, and `given_again`: the
+    /// value a project brought, given again with the first block after it while the song stands.
+    void HearHostWord(int half, int value, bool given_again = false) {
+        const std::uint64_t run = Run();
+        const bool alone = half == 0 && audio_unit_.load(std::memory_order_relaxed);
+        const auto chosen = told_[half].Find(value, run, PassedOn());
+        const auto shown = chosen ? std::nullopt : ahead_[half].Find(value, run, PassedOn());
+        const Choice before = wanted_.Move([&](Choice& now) {
+            if (alone && !((chosen || given_again) && value == now.step)) now.program = 0;
             now.Half(half) = value;
         });
-        host_word_[half].Set(value, run_.load(std::memory_order_relaxed));
-        if (before.choice.Place() != wanted_.Get().Place()) {
+        if (!alone || (!chosen && !shown)) MayComeBack(half, value);
+        // What the window chose before a lane's word, and what the host said before the window's choice, is past; so is what plays now. It may
+        // come yet - but not from an Audio Unit's wrapper, which has the last value alone.
+        const auto past = [&](Words& said) {
+            if (alone) said.Forget();
+            else said.Outdate();
+        };
+        if (chosen) told_[half].HeardTo(*chosen);
+        if (shown) ahead_[half].HeardTo(*shown);
+        if (!chosen && !shown) past(told_[half]);
+        if (!shown || ahead_[half].Last(run, PassedOn()) == value) past(ahead_[half]);
+        if (alone) past(ahead_[1]);
+        if (before.Place() != wanted_.Get().Place()) {
             ClearSolo();                            // no tap stays soloed in another preset
         }
     }
-    /// Patch's value from the host. Where there is a Patch 91-128 - in every VST3 host, whatever it has asked - the two say what plays
-    /// (Choice). An Audio Unit has none (AudioUnitHandler): there Patch is the only way back from a new preset, and what the host
-    /// says of it plays - a lane, its menu of presets, its present value again, too: a lane of Patch then sounds the same from
-    /// wherever it is started. Two things are not the host's: the window's own value coming back (patch_told_) - a new preset may
-    /// have been chosen since -, and, while the song stands, the value a project brought, given again with the first block after it.
-    void HearPatch(int step, bool given_again) {
-        const bool alone = audio_unit_.load(std::memory_order_relaxed);
-        const bool told = alone && patch_told_.exchange(-1, std::memory_order_relaxed) == step;
-        HearHostWord(0, step, alone, told || given_again);
-    }
 
-    /// A preset chosen by MIDI - CC70, CC71, a program change - is chosen as in the window: a new one by its own parameter, any
-    /// other by Patch, and Follow Patch; the one playing again reloads nothing. The host is told the new values with the block
-    /// (ReportPatch); the window follows (FollowChoice). -1: nothing.
-    struct MidiChoice {
-        Choice before, now;                         // the pair after the block's lanes, and after its MIDI
-        bool moved = false;
-    };
-    void ChooseByMidi(int place, MidiChoice& midi) {
-        if (place < 0 || place == wanted_.Get().Place()) {
+    /// The parameters of MIDI that choose a preset, in the order their values count in at one sample (R-47): CC0, the bank of the
+    /// program changes from there on; CC70; CC71; the program change.
+    static constexpr int kMidiChoices = 4;
+    /// What MIDI chooses in a block: its commands one after the other, by their samples, in whatever order the host lists the parameters
+    /// - as they would come in blocks of one sample each. A command that names no preset changes nothing, nor does it undo the one before
+    /// it. What they come to is the last preset of Patch's and the last new one after it: chosen as in the window, a new one by its
+    /// own parameter, any other by Patch, and Follow Patch; the one playing again reloads nothing. After the block's lanes, whatever their
+    /// samples: the player's foot wins there. The host is told what has moved with the block (ReportPatch); the window follows. The
+    /// bank holds until the next CC0, as MIDI has it.
+    void ChooseByMidi(Steinberg_Vst_IParamValueQueue* const (&midi)[kMidiChoices]) {
+        struct Line {
+            Steinberg_Vst_IParamValueQueue* queue = nullptr;
+            Steinberg_int32 points = 0, next = 0, offset = 0;
+            Steinberg_Vst_ParamValue value = 0.0;
+            bool there = false;                     // a command waits, at `offset`
+            void Step() {
+                there = false;
+                while (next < points && !there) {
+                    Steinberg_int32 at = 0;
+                    there = queue->lpVtbl->getPoint(queue, next++, &at, &value) == Steinberg_kResultOk;
+                    if (there) offset = at > offset ? at : offset;      // a queue is in order
+                }
+            }
+        } line[kMidiChoices];
+        for (int rank = 0; rank < kMidiChoices; ++rank) {
+            line[rank].queue = midi[rank];
+            line[rank].points = midi[rank] != nullptr ? midi[rank]->lpVtbl->getPointCount(midi[rank]) : 0;
+            line[rank].Step();
+        }
+        int patch = -1, program = -1;               // the places: the last of Patch's, the last new one after it
+        for (;;) {
+            int first = -1;
+            for (int rank = 0; rank < kMidiChoices; ++rank) {
+                if (line[rank].there && (first < 0 || line[rank].offset < line[first].offset)) first = rank;
+            }
+            if (first < 0) break;
+            const double value = line[first].value;
+            line[first].Step();
+            if (first == 0) {
+                midi_bank_ = CcOf(value);
+                continue;
+            }
+            const int place = first == 3 ? PlaceOfProgramChange(midi_bank_, ProgramOf(value)) : PlaceOfPresetCc(first == 1 ? kFactoryByCcParameter : kUserByCcParameter, value);
+            if (place < 0) continue;
+            if (IsNew(place)) {
+                program = place;
+            } else {
+                patch = place;
+                program = -1;
+            }
+        }
+        report_patch_ = report_new_ = false;
+        if (patch < 0 && program < 0) {
             return;
         }
-        ClearSolo();
-        const Choice before = wanted_.Move([&](Placed& now) {
-            const Choice was = now.choice;
-            now.choice = was.With(place);
-            for (int half = 0; half < 2; ++half) {
-                if (now.Half(half) != was.Half(half)) now.at[half] = choice_clock_.Next();
-            }
-        }).choice;
-        const Choice now = before.With(place);
-        for (int half = 0; half < 2; ++half) {
-            if (now.Half(half) != before.Half(half)) midi_word_[half].Set(now.Half(half), run_.load(std::memory_order_relaxed));
+        const auto choose = [&](Choice& now) {
+            if (patch >= 0) now = now.With(patch);
+            if (program >= 0) now = now.With(program);
+        };
+        const Choice before = wanted_.Move(choose);
+        Choice now = before;
+        choose(now);
+        for (int half = patch >= 0 ? 0 : 1; half < 2; ++half) {     // the later word, for what the window or the host said before it
+            told_[half].Outdate();
+            ahead_[half].Outdate();
+            if (now.Half(half) != before.Half(half)) MayComeBack(half, now.Half(half));
         }
-        if (!midi.moved) midi.before = before;
-        midi.now = now;
-        midi.moved = true;
-    }
-    /// The pair given to the processor as it is - by the window where no host passes it on, by a project -, later than all before it.
-    void GiveChoice(const Choice& choice) {
-        wanted_.Move([&](Placed& now) {
-            now.choice = choice;
-            now.at[0] = choice_clock_.Next();
-            now.at[1] = choice_clock_.Next();
-        });
-    }
-    /// How long, in samples, what one side has may take to the other by way of the host: a second of sound. The processor hears a
-    /// window with its next block, the controller a block at the pace of the host's windows.
-    std::uint32_t PassedOn() const { return static_cast<std::uint32_t>(sample_rate()); }
-    /// Whether the processor has had this value lately, from the host or by MIDI, which the host is told of: then the controller, told
-    /// it too, hears nothing new.
-    bool SaidLately(int half, int value) const {
-        const std::uint32_t run = run_.load(std::memory_order_relaxed);
-        return host_word_[half].Is(value, run, PassedOn()) || midi_word_[half].Is(value, run, PassedOn());
-    }
-    /// A half moved on the controller's side, for the processor to hear of: when.
-    std::uint32_t MovedHere(int half) {
-        shown_run_[half].store(run_.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        return choice_clock_.Next();
-    }
-    /// The half as the processor has it.
-    static void Take(Placed& now, const Placed& heard, int half) {
-        now.Half(half) = heard.Half(half);
-        now.at[half] = heard.at[half];
-    }
-    /// ... where the processor has heard of it later than the controller's side, or has not heard of that side's within PassedOn.
-    void Follow(Placed& now) const {
-        const std::uint32_t run = run_.load(std::memory_order_relaxed);
-        const Placed heard = wanted_.Look();
-        for (int half = 0; half < 2; ++half) {
-            const bool lost = run - shown_run_[half].load(std::memory_order_relaxed) > PassedOn();
-            if (now.at[half] != heard.at[half] && (lost || Later(heard.at[half], now.at[half]))) Take(now, heard, half);
-        }
-    }
-    template <typename Change>
-    void MoveShown(Change change) {
-        const Placed was = shown_.Move(change);
-        if (was.choice.Place() != shown_place()) {
+        report_patch_ = now.step != before.step;    // what the block has come to, no step between (R-45)
+        report_new_ = now.program != before.program;
+        if (now.Place() != before.Place()) {
             ClearSolo();
         }
     }
-    /// The half as the window chose it, on its way to the processor by the host: nothing has been heard of it there since.
-    bool OnItsWay(const Placed& shown, const Placed& heard, int half) const {
-        return shown.at[half] == picked_at_[half].load(std::memory_order_relaxed) && Later(shown.at[half], heard.at[half]);
-    }
-    /// The host's word for one half, told to the controller: news, unless the processor has had it already (SaidLately) - then the
-    /// controller has what the processor has, where MIDI or a project may have been heard since, or what was chosen in the window
-    /// since. In an Audio Unit another Patch is another preset at once (HearPatch).
-    void ShowHostWord(int half, int value) {
-        MoveShown([&](Placed& now) {
-            Follow(now);
-            if (now.Half(half) == value) {
-                return;                             // shown already - by the window, whose choice comes back
-            }
-            if (SaidLately(half, value)) {
-                const Placed heard = wanted_.Look();
-                if (!OnItsWay(now, heard, half)) Take(now, heard, half);
-                return;
-            }
-            now.Half(half) = value;
-            now.at[half] = MovedHere(half);
-            if (half == 0 && now.choice.program != 0 && audio_unit_.load(std::memory_order_relaxed)) {
-                now.choice.program = 0;
-                now.at[1] = MovedHere(1);
-            }
-        });
-    }
-    /// The pair a project keeps: the processor's; a half chosen in the window that the host has not passed on yet - it stands still -
-    /// as it was chosen (R-43).
-    Choice ChoiceToKeep() const {
-        const Placed heard = wanted_.Look(), shown = shown_.Look();
-        Choice kept = heard.choice;
-        for (int half = 0; half < 2; ++half) {
-            if (OnItsWay(shown, heard, half)) kept.Half(half) = shown.Half(half);
-        }
-        return kept;
-    }
 
-    /// A program change (3.1): the block's last program, in the bank CC0 named last at its sample or before it; a CC0 later
-    /// in the block names the bank of the next program. The bank holds until the next CC0, as MIDI has it.
-    void TakeProgram(Steinberg_Vst_IParamValueQueue* program, Steinberg_Vst_IParamValueQueue* bank, MidiChoice& midi) {
-        Steinberg_int32 program_at = -1;
-        Steinberg_Vst_ParamValue program_value = 0.0;
-        if (program != nullptr) {
-            const Steinberg_int32 points = program->lpVtbl->getPointCount(program);
-            if (points <= 0 || program->lpVtbl->getPoint(program, points - 1, &program_at, &program_value) != Steinberg_kResultOk) {
-                program_at = -1;
+    /// How far the processor has played, in samples.
+    std::uint64_t Run() const { return run_.load(std::memory_order_relaxed); }
+    /// How long, in samples, what is said here may take to the processor by way of the host: a second of sound. It hears with its next
+    /// block, as a rule.
+    std::uint64_t PassedOn() const { return static_cast<std::uint64_t>(sample_rate()); }
+    /// The pair as the processor has it, but for a half on its way to it: the window's choice - a project saved now has it, too - and,
+    /// `shown`, what the host has told the controller first. Looked up in this order: what is not waited for any more is there.
+    Choice Pair(bool shown) const {
+        const std::uint64_t run = Run();
+        int coming[2] = {};
+        for (int half = 0; half < 2; ++half) {
+            coming[half] = told_[half].Last(run, PassedOn());
+            if (coming[half] < 0 && shown) coming[half] = ahead_[half].Last(run, PassedOn());
+        }
+        Choice pair = wanted_.Get();
+        for (int half = 0; half < 2; ++half) {
+            if (coming[half] >= 0) pair.Half(half) = coming[half];
+        }
+        return pair;
+    }
+    /// What plays or is chosen here the host may tell the controller of for a second yet, more than once (ShowHostWord). Noted twice a second
+    /// at the most, however often a host says it.
+    static constexpr std::uint64_t kLateMs = 1000;
+    void MayComeBack(int half, int value) {
+        const std::uint64_t now = NowMs();
+        if (!echo_[half].Find(value, now, kLateMs / 2)) echo_[half].Say(value, now);
+    }
+    /// The host's word for one half, told to the controller. What plays is no news, nor what played or was chosen a moment ago: a host
+    /// tells the controller late, again and again, and what MIDI chose before what a lane said (R-38). And while the window's choice of
+    /// the half is on its way no word here undoes it: only the processor can say otherwise (R-48). Else the host is ahead of the
+    /// processor, or no sound runs: it is shown until the processor hears of it - once, for a second of sound -, and not kept.
+    /// An Audio Unit's wrapper says a thing once, and the one value of Patch it has to pass on is now the host's: another preset at once.
+    void ShowHostWord(int half, int value) {
+        constexpr std::uint64_t kEver = ~std::uint64_t{0} >> 1;
+        const std::uint64_t run = Run();
+        const auto late = echo_[half].Find(value, NowMs(), kLateMs);
+        const bool plays = value == wanted_.Get().Half(half), on_its_way = told_[half].Last(run, PassedOn()) >= 0;
+        if (half == 0 && audio_unit_.load(std::memory_order_relaxed)) {
+            if (late) {
+                echo_[0].HeardTo(*late);
+            } else {
+                told_[0].Forget();
+                ahead_[0].Say(value, run);
+                ahead_[1].Say(0, run);
             }
+        } else if (late || plays) {
+            MayComeBack(half, value);               // and may be said again
+            if (plays && !on_its_way) ahead_[half].Outdate();
+        } else if (!on_its_way && ahead_[half].Last(run, kEver) != value) {
+            ahead_[half].Say(value, run);
         }
-        int bank_of_program = midi_bank_;
-        if (bank != nullptr) {
-            const Steinberg_int32 points = bank->lpVtbl->getPointCount(bank);
-            for (Steinberg_int32 point = 0; point < points; ++point) {
-                Steinberg_int32 offset = 0;
-                Steinberg_Vst_ParamValue value = 0.0;
-                if (bank->lpVtbl->getPoint(bank, point, &offset, &value) != Steinberg_kResultOk) {
-                    continue;
-                }
-                midi_bank_ = CcOf(value);
-                if (program_at >= 0 && offset <= program_at) {
-                    bank_of_program = midi_bank_;
-                }
-            }
-        }
-        if (program_at >= 0) {
-            ChooseByMidi(PlaceOfProgramChange(bank_of_program, ProgramOf(program_value)), midi);
-        }
+        FollowChoice();
     }
 
     /// A preset chosen by MIDI is told to the host as the value of Patch, of Patch 91-128 or of both - of what has moved -, at the
@@ -7716,7 +7720,7 @@ class Plugin {
         TakeChanges(data->inputParameterChanges, rolling);     // also when the host only passes values on and no sound
         ReportPatch(data->outputParameterChanges);
         const Steinberg_int32 frames = data->numSamples;
-        run_.fetch_add(frames > 0 ? static_cast<std::uint32_t>(frames) : 0u, std::memory_order_relaxed);
+        run_.fetch_add(frames > 0 ? static_cast<std::uint64_t>(frames) : 0u, std::memory_order_relaxed);
         ReadTransport(data->processContext, frames > 0 ? frames : 0);
         if (frames <= 0 || data->symbolicSampleSize != Steinberg_Vst_SymbolicSampleSizes_kSample32) {
             TakeWithoutSound();
@@ -7926,14 +7930,12 @@ class Plugin {
     int midi_bank_ = 0;                             // the audio thread's: the bank CC0 named last (3.1), 0 the factory's
     bool report_patch_ = false, report_new_ = false;    // the audio thread's: MIDI moved Patch, Patch 91-128: for the host this block
     ChoiceCell wanted_;                             // ... and as the processor has them: what the pedal is to do
-    ChoiceClock choice_clock_;                      // when each half was last moved, on either side (Placed)
-    HostWord host_word_[2], midi_word_[2];          // what the host last told the processor of each; what MIDI last chose, told the host ...
-    HostWord project_word_;                         // ... and the last project's pair (Choice::Both)
-    std::atomic<std::uint32_t> run_{0};             // how far the processor has played, in samples; it wraps
-    std::atomic<std::uint32_t> shown_run_[2] = {{0}, {0}};  // ... when each half was last moved on the controller's side (MovedHere) ...
-    std::atomic<std::uint32_t> picked_at_[2] = {{0}, {0}};  // ... and when the window last chose it itself (ChoiceToKeep)
-    std::atomic<bool> audio_unit_{false};           // made by the Audio Unit's wrapper: a host without Patch 91-128 (HearPatch)
-    std::atomic<int> patch_told_{-1};               // there: Patch's step the window told it last, on its way back; -1: none
+    std::atomic<std::uint64_t> run_{0};             // how far the processor has played, in samples
+    // What is said of each half on one side and not yet heard on the other: 0 Patch's, 1 Patch 91-128's.
+    Words told_[2];                                 // the window's choices, told the host: for the processor
+    Words ahead_[2];                                // the host's words for the controller that the processor has not heard yet
+    Words echo_[2];                                 // what plays or was chosen a moment ago: the host may tell the controller of it yet
+    std::atomic<bool> audio_unit_{false};           // made by the Audio Unit's wrapper: a host without Patch 91-128 (HearHostWord)
     std::atomic<bool> just_recalled_{false};        // a project was given and no block has played since
     std::atomic<bool> wanted_bypass_{false};
     std::atomic<int> wanted_level_{kLevelZeroStep};
