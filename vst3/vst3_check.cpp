@@ -14820,7 +14820,7 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
         const bool taken = other.RecallState(state) && other.Start(48000.0, 512);
         if (plays != nullptr) *plays = SidesOf(other).playing;
         if (same_bytes != nullptr) *same_bytes = taken && other.State() == state;
-        const Stereo music = TestSound(48000.0, 0.5);
+        const Stereo music = TestSound(48000.0, 3.0);       // longer than any preset's first repeat: two of them are alike before it
         Stereo out;
         out.Resize(music.size());
         for (std::size_t at = 0; at < music.size(); at += 512) {
@@ -14976,7 +14976,7 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
             steps += told.size() == 1 && told.front().first == kNewPatchParameter && told.front().second == NewPatchOf(a) && shows(window, a) && kept_program(window) == a ? "1" : "0";
             play(window, passes_on ? told : std::vector<std::pair<Steinberg_Vst_ParamID, double>>{});
             for (int block = 0; block < 60; ++block) play(window, {});
-            sound = window.Play(TestSound(48000.0, 1.3));
+            sound = window.Play(TestSound(48000.0, 3.0));
             Pump(120);
             const int plays = compare || passes_on ? a : b;
             steps += shows(window, plays) && kept_program(window) == plays ? "1" : "0";
