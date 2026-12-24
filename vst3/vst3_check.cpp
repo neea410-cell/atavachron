@@ -122,13 +122,23 @@ constexpr int kMidiParameters = 6;                   // 0.8: CC70's and CC71's, 
 constexpr Steinberg_Vst_ParamID kFactoryByCc = 14, kUserByCc = 15;    // ... their IDs (CheckMidi) ...
 constexpr Steinberg_Vst_ParamID kProgramParameter = 13, kBankByCc0 = 16, kBankLowByCc32 = 17;  // ... (CheckProgramChange, M11)
 constexpr int kPrograms = 128;                       // a program change's 0..127: the factory's 90, then the presets of 91 .. 128 (0.8)
-constexpr double kNoCcYet = 126.5 / 127.0;           // CC70's parameter at first: no CC's value
+constexpr double kNoCcYet = 0.5;                     // CC70's parameter at first: between 63 and 64, no CC's value
 constexpr int kFactoryPlaces = ud::kPedalPatchCount;   // 1 .. 90, the factory's ...
 constexpr int kUserPlaces = 90;                          // ... and U1 .. U90, the user's (0.5.0)
 constexpr int kPlaces = kFactoryPlaces + kUserPlaces;    // Patch's steps: the new presets are none of them (CheckNewPrograms)
 constexpr Steinberg_Vst_ParamID kNewPatchParameter = 18;    // "Patch 91-128": Follow Patch, then programs 91 .. 128
 constexpr int kNewPrograms = kPrograms - kFactoryPlaces;
 double NewPatchOf(int program) { return static_cast<double>(program == 0 ? 0 : program - kFactoryPlaces) / static_cast<double>(kNewPrograms); }
+/// The programs of 91 .. 128 that have a preset, in order; `listed`: those the browser and its arrows have. Which go before 0.8 is
+/// out is the author's to say: no check may need one of them in particular (R-44).
+std::vector<int> PresentPrograms(bool listed = false) {
+    std::vector<int> present;
+    for (int program = kFactoryPlaces + 1; program <= kPrograms; ++program) {
+        const programs::Preset* preset = programs::Find(program);
+        if (preset != nullptr && (!listed || preset->browser == programs::Listed)) present.push_back(program);
+    }
+    return present;
+}
 /// A program's name, 91 .. 128, as its table has it.
 std::string NewLabelOf(int program) {
     const programs::Preset* preset = programs::Find(program);
@@ -2571,7 +2581,8 @@ struct Presets {
     int main_edits = 0;
     std::vector<unsigned char> stand_in_record;     // the patch and tempo of the main list's record of the first number
     std::vector<std::pair<int, std::vector<unsigned char>>> own;    // the edits kept in NP01
-    int Playing() const { return playing != 0 ? playing : head; }
+    /// The one that is heard: of 91 .. 128 where the one that stands in for it is at the head - else Patch 91-128 is on an empty program.
+    int Playing() const { return playing != 0 && head == stand_in ? playing : head; }
     int Patch() const { return playing != 0 ? patch : head; }
 };
 Presets PresetsIn(const std::vector<unsigned char>& state) {
@@ -2934,7 +2945,7 @@ constexpr int kActionsTop = 40, kActionsHeight = 26;
 constexpr int kLevelLeft = 298, kLevelTop = 12, kLevelWidth = 168, kLevelHeight = 26;
 constexpr int kLevelMiddle = kLevelTop + kLevelHeight / 2;
 constexpr COLORREF kLevelBlue = RGB(60, 150, 255), kHeldGrey = RGB(120, 120, 134), kBypassedGrey = RGB(84, 84, 96);
-constexpr int kKeyReturn = 4, kKeyEscape = 6, kKeySpace = 7, kKeyEnd = 9, kKeyHome = 10, kKeyDown = 14, kKeyPageDown = 16;     // VST3's numbers for keys
+constexpr int kKeyReturn = 4, kKeyEscape = 6, kKeySpace = 7, kKeyEnd = 9, kKeyHome = 10, kKeyUp = 12, kKeyDown = 14, kKeyPageDown = 16;     // VST3's numbers for keys
 
 constexpr int kMenuItemHeight = 20;                  // a menu's items, from 3 below its top
 
@@ -5523,11 +5534,12 @@ void CheckUserPatches(Module& module, HostContext& host, const Paths& paths) {
     };
     ClickAt(child, kPreviousX, kTopMiddle);
     Pump(160);
-    // The preset before U1 is 128 (0.8): Patch stays on U1 under it, and the draft goes as with any other.
+    // The preset before U1 is the last of 91 .. 128 (0.8): Patch stays on U1 under it, and the draft goes as with any other.
+    const int before_u1 = PresentPrograms(true).back();
     const auto new_shown = [&]() { return controller->lpVtbl->getParamNormalized(controller, kNewPatchParameter); };
-    const bool user_away = shown_place() == u1 && new_shown() == NewPatchOf(kPrograms) && PresetsIn(plugin.State()).playing == 2000 + kPrograms;
+    const bool user_away = shown_place() == u1 && new_shown() == NewPatchOf(before_u1) && PresetsIn(plugin.State()).playing == 2000 + before_u1;
     const bool user_undo = undo_user(false) && shown_place() == u1 && new_shown() == 0.0 && plugin.State() == unsaved_user;
-    const bool user_redo = undo_user(true) && new_shown() == NewPatchOf(kPrograms);
+    const bool user_redo = undo_user(true) && new_shown() == NewPatchOf(before_u1);
     ClickAt(child, kNextX, kTopMiddle);
     Pump(160);
     const bool user_stored = shown_place() == u1 && new_shown() == 0.0 && plugin.State() == project && unsaved_user != project;
@@ -10090,7 +10102,8 @@ void CheckMidi(Module& module, HostContext& host, const Paths& paths) {
         && controller->lpVtbl->normalizedParamToPlain(controller, kFactoryByCc, 44.0 / 127.0) == 44.0
         && controller->lpVtbl->plainParamToNormalized(controller, kUserByCc, 6.0) == 6.0 / 127.0
         && text_of(kFactoryByCc, 44.0 / 127.0) == LabelOf(44) && text_of(kUserByCc, 6.0 / 127.0) == LabelOf(kFactoryPlaces + 6)
-        && text_of(kFactoryByCc, kNoCcYet) == "None" && text_of(kFactoryByCc, 1.0) == NewLabelOf(128) && text_of(kUserByCc, 90.0 / 127.0) == "None"
+        && text_of(kFactoryByCc, kNoCcYet) == "None" && text_of(kFactoryByCc, 1.0) == (programs::Find(128) != nullptr ? NewLabelOf(128) : "None")
+        && text_of(kUserByCc, 90.0 / 127.0) == "None"
         && controller->lpVtbl->setParamNormalized(controller, kFactoryByCc, 44.0 / 127.0) == Steinberg_kResultOk
         && controller->lpVtbl->getParamNormalized(controller, kFactoryByCc) == 44.0 / 127.0
         && controller->lpVtbl->getParamNormalized(controller, kPatchParameter) == patch_before
@@ -10536,7 +10549,7 @@ void CheckProgramChange(Module& module, HostContext& host, const Paths& paths) {
 // plays, Patch's, the other side's of Compare, Morph's ends' - 0 where that is none of the new -, then the edits that
 // are the new presets' own, and the stand-in's.
 
-/// A host asks what a parameter is before it moves it: from then on the plug-in knows that this host has "Patch 91-128".
+/// A host asks what every parameter is. That it does, or does not, may change nothing (R-39, CheckChoiceSides).
 void KnowParameters(Instance& plugin) {
     const int count = plugin.controller->lpVtbl->getParameterCount(plugin.controller);
     for (int index = 0; index < count; ++index) {
@@ -10615,7 +10628,10 @@ void CheckNewPrograms(Module& module, HostContext& host, const Paths& paths) {
         plugin.Stop();
         plugin.Free();
     }
-    if (filled == 0) return;
+    const auto present = PresentPrograms();
+    Report(filled == static_cast<int>(present.size()) && filled >= 2, "NP the plug-in has the presets of the table, %d of %zu, the ones the checks choose from", filled, present.size());
+    if (filled != static_cast<int>(present.size()) || filled < 2) return;
+    const int first = present.front(), middle = present[present.size() / 2], last = present.back();
     const auto is_preset = [&](int program) { return names[static_cast<std::size_t>(program)].find("(empty)") == std::string::npos; };
     const auto playing_of = [&](int patch_place, int program) {
         return program != 0 && is_preset(program) ? 2000 + program : NumberOf(patch_place);
@@ -10638,13 +10654,13 @@ void CheckNewPrograms(Module& module, HostContext& host, const Paths& paths) {
         constexpr int kMoves = 3000;
         for (int move = 0; move < kMoves; ++move) {
             const int which = draw(3);              // Patch, the other, both
-            const bool first = draw(2) == 0;
+            const bool patch_first = draw(2) == 0;
             if (which != 1) place = draw(kPlaces);
             if (which != 0) program = draw(3) == 0 ? 0 : kFactoryPlaces + 1 + draw(kNewPrograms);
             Changes changes;
-            if (which != 1 && first) changes.Set(place);
+            if (which != 1 && patch_first) changes.Set(place);
             if (which != 0) changes.Add(kNewPatchParameter, NewPatchOf(program));
-            if (which != 1 && !first) changes.Set(place);
+            if (which != 1 && !patch_first) changes.Set(place);
             Reported reported;
             plugin.Play(silence, silence, left, right, 64, &changes, nullptr, nullptr, false, nullptr, &reported);
             if (which != 1) plugin.controller->lpVtbl->setParamNormalized(plugin.controller, kPatchParameter, NormalizedOf(place));
@@ -10653,7 +10669,7 @@ void CheckNewPrograms(Module& module, HostContext& host, const Paths& paths) {
             const int expected = playing_of(place, program);
             right_after += kept.Playing() == expected && reported.count == 0 ? 1 : 0;
             remembered += kept.Patch() == NumberOf(place) ? 1 : 0;
-            untagged += (kept.tagged == (expected >= 2000 && expected < 3000)) ? 1 : 0;
+            untagged += kept.tagged == (program != 0) ? 1 : 0;
             shown += plugin.controller->lpVtbl->getParamNormalized(plugin.controller, kPatchParameter) == NormalizedOf(place)
                 && plugin.controller->lpVtbl->getParamNormalized(plugin.controller, kNewPatchParameter) == NewPatchOf(program) ? 1 : 0;
         }
@@ -10661,7 +10677,7 @@ void CheckNewPrograms(Module& module, HostContext& host, const Paths& paths) {
         plugin.Free();
         Report(right_after == kMoves && remembered == kMoves && shown == kMoves && untagged == kMoves,
                "NP the rule, 3000 moves of Patch and Patch 91-128 by the host, in any order: what plays is the program, or with Follow Patch the preset of Patch "
-               "(%d); Patch remembered meanwhile (%d), both values as the host set them (%d), NP01 only with a new preset (%d)", right_after, remembered, shown, untagged);
+               "(%d); Patch remembered meanwhile (%d), both values as the host set them (%d), NP01 only with a program chosen (%d)", right_after, remembered, shown, untagged);
     }
 
     // Lanes: a song of eight bars. From every bar, looped, offline, in blocks of three sizes, either lane first: the same preset
@@ -10677,9 +10693,9 @@ void CheckNewPrograms(Module& module, HostContext& host, const Paths& paths) {
             std::vector<std::pair<int, int>> patch, program;     // (bar, place) and (bar, program): 0 - Follow Patch
         };
         const Song songs[] = {
-            {{{1, 0}, {5, seven}}, {{1, 91}, {5, 0}}},                                              // the author's
-            {{{1, 44}, {2, 30}, {5, 12}, {7, seven}}, {{1, 0}, {2, 91}, {3, 0}, {4, 106}, {6, 0}, {7, 113}, {8, 0}}},
-            {{{1, seven}}, {{3, 91}, {6, 0}}}, {{{2, 44}, {8, seven}}, {}},
+            {{{1, 0}, {5, seven}}, {{1, first}, {5, 0}}},                                           // the author's
+            {{{1, 44}, {2, 30}, {5, 12}, {7, seven}}, {{1, 0}, {2, first}, {3, 0}, {4, middle}, {6, 0}, {7, last}, {8, 0}}},
+            {{{1, seven}}, {{3, first}, {6, 0}}}, {{{2, 44}, {8, seven}}, {}},
         };
         const auto at_bar = [](const std::vector<std::pair<int, int>>& lane, int bar, int before) {
             for (const auto& point : lane) before = point.first <= bar ? point.second : before;
@@ -10752,8 +10768,8 @@ void CheckNewPrograms(Module& module, HostContext& host, const Paths& paths) {
             }
         }
         Report(same_presets == runs && same_sound == runs,
-               "NP lanes: four songs of eight bars, the author's first - 91 in bar 1, U7 and Follow Patch in bar 5 -, started from each bar, looped, offline, in blocks of 64, "
-               "480 and 4096, either lane first: every bar its preset (%d/%d), the last bar's sound the song's (%d/%d)", same_presets, runs, same_sound, runs);
+               "NP lanes: four songs of eight bars, the author's first - %d in bar 1, U7 and Follow Patch in bar 5 -, started from each bar, looped, offline, in blocks of 64, "
+               "480 and 4096, either lane first: every bar its preset (%d/%d), the last bar's sound the song's (%d/%d)", first, same_presets, runs, same_sound, runs);
     }
 
     // MIDI: a program chooses its preset in bank 0, by CC70 too, and tells the host its own parameter; any other preset Patch, and
@@ -10797,17 +10813,17 @@ void CheckNewPrograms(Module& module, HostContext& host, const Paths& paths) {
             nothing += quiet.head == NumberOf(3) && still.head == NumberOf(3) && none.count == 0 && by_user.count == 0 ? 1 : 0;
         }
         for (const int slot : {0, 45, 89}) {
-            Reported first, second;
-            send({{kNewPatchParameter, NewPatchOf(91)}}, first);
-            const Presets one = send({{kUserByCc, slot / 127.0}}, second);
-            user += one.head == 1001 + slot && !one.tagged && second.Last(kNewPatchParameter) == 0.0 ? 1 : 0;
+            Reported by_lane, by_foot;
+            send({{kNewPatchParameter, NewPatchOf(first)}}, by_lane);
+            const Presets one = send({{kUserByCc, slot / 127.0}}, by_foot);
+            user += one.head == 1001 + slot && !one.tagged && by_foot.Last(kNewPatchParameter) == 0.0 ? 1 : 0;
         }
         // A lane and a program change in one block: the player's foot wins, as with Patch before.
         Reported both;
-        const Presets foot = send({{kPatchParameter, NormalizedOf(20)}, {kProgramParameter, 90 / 127.0}, {kNewPatchParameter, 0.0}}, both);
+        const Presets foot = send({{kPatchParameter, NormalizedOf(20)}, {kProgramParameter, (first - 1) / 127.0}, {kNewPatchParameter, 0.0}}, both);
         Reported by_cc_first;
-        const Presets toe = send({{kFactoryByCc, 91 / 127.0}, {kPatchParameter, NormalizedOf(21)}, {kNewPatchParameter, 0.0}}, by_cc_first);
-        const bool foot_wins = foot.playing == 2091 && foot.patch == NumberOf(20) && toe.playing == 2092 && toe.patch == NumberOf(21);
+        const Presets toe = send({{kFactoryByCc, (middle - 1) / 127.0}, {kPatchParameter, NormalizedOf(21)}, {kNewPatchParameter, 0.0}}, by_cc_first);
+        const bool foot_wins = foot.playing == 2000 + first && foot.patch == NumberOf(20) && toe.playing == 2000 + middle && toe.patch == NumberOf(21);
         plugin.Stop();
         plugin.Free();
         Report(by_program == kNewPrograms && by_cc == kNewPrograms && back == 2 * kNewPrograms && nothing == kNewPrograms && user == 3 && foot_wins && handler.dirty == 0
@@ -10894,39 +10910,298 @@ void CheckNewPrograms(Module& module, HostContext& host, const Paths& paths) {
         Report(same == presets && synced == presets, "NP each sounds as the same patch in U1, to the bit: %d/%d without Host sync, %d/%d with it at the host's 97%s%s", same, presets,
                synced, presets, wrong.empty() ? "" : " - not:", wrong.c_str());
     }
+}
 
-    // A host that has never asked what the parameter is does not have it - an Audio Unit's shows it none: there Patch, moved by the
-    // host, is the only way back, and plays.
+// ---- checks: the two sides of the choice (the review of def1169..1e712f4, 24.12.2026: R-38 .. R-41, R-43, R-45) -----------------
+// The processor has Patch and Patch 91-128, the controller - the window's side - has them too, and nobody says when a host tells
+// the one and when the other. What plays, what is kept and what is shown have to come to the same pair, and only the two values
+// decide it: not what the host has asked before, nor in which order it speaks to the two sides.
+
+/// The pair as the processor keeps it and as the controller shows it.
+struct Sides {
+    int kept_patch = 0, kept_program = 0, shown_patch = 0, shown_program = 0, playing = 0;
+    bool Agree() const { return kept_patch == shown_patch && kept_program == shown_program; }
+};
+Sides SidesOf(Instance& plugin) {
+    const auto shown = [&](Steinberg_Vst_ParamID id, int steps) {
+        return static_cast<int>(std::lround(plugin.controller->lpVtbl->getParamNormalized(plugin.controller, id) * steps));
+    };
+    const Presets kept = PresetsIn(plugin.State());
+    Sides sides;
+    sides.playing = kept.Playing();
+    sides.kept_patch = kept.Patch();
+    sides.kept_program = kept.playing != 0 ? kept.playing - 2000 : 0;
+    sides.shown_patch = NumberOf(shown(kPatchParameter, kPlaces - 1));
+    const int step = shown(kNewPatchParameter, kNewPrograms);
+    sides.shown_program = step == 0 ? 0 : kFactoryPlaces + step;
+    return sides;
+}
+
+void CheckChoiceSides(Module& module, HostContext& host) {
+    const auto present = PresentPrograms();
+    const int first = present.front(), second = present[present.size() / 2], last = present.back();
+    float silence[4096] = {}, left[4096], right[4096];
+    const auto project = [&](int step, int program) {
+        Instance plugin;
+        plugin.Make(module, host, nullptr);
+        plugin.Start(48000.0);
+        Changes changes;
+        changes.Set(step);
+        changes.Add(kNewPatchParameter, NewPatchOf(program));
+        plugin.Play(silence, silence, left, right, 64, &changes);
+        const auto state = plugin.State();
+        plugin.Stop();
+        plugin.Free();
+        return state;
+    };
+    const auto tail = [&](Instance& plugin, bool offline) {
+        const Stereo music = TestSound(48000.0, 1.0);
+        Stereo out;
+        out.Resize(music.size());
+        for (std::size_t at = 0; at < music.size(); at += 512) {
+            const int frames = static_cast<int>(std::min<std::size_t>(512, music.size() - at));
+            plugin.Play(music.left.data() + at, music.right.data() + at, out.left.data() + at, out.right.data() + at, frames, nullptr, nullptr, nullptr, offline);
+        }
+        return out;
+    };
+
+    // R-39: what a host has asked the plug-in says nothing about what plays. One project, one lane; a host that asks what every parameter
+    // is, one that asks of Patch alone, one that asks nothing - it knows them from another instance -, one that reads their values.
     {
-        Instance knows;
-        knows.Make(module, host, nullptr);
-        KnowParameters(knows);
-        knows.Start(48000.0);
-        Changes choose;
-        choose.Set(PlaceOfName("511"));
-        choose.Add(kNewPatchParameter, NewPatchOf(91));
-        knows.Play(silence, silence, left, right, 64, &choose);
-        const auto project = knows.State();
-        Changes patch;
-        patch.Set(44);
-        knows.Play(silence, silence, left, right, 64, &patch);
-        const Presets known = PresetsIn(knows.State());
-        knows.Stop();
-        knows.Free();
-        Instance plain;
-        plain.Make(module, host, nullptr);
-        const bool opened = plain.RecallState(project);
-        plain.Start(48000.0);
-        plain.Play(silence, silence, left, right, 64);
-        const Presets before = PresetsIn(plain.State());
-        plain.Play(silence, silence, left, right, 64, &patch);
-        plain.controller->lpVtbl->setParamNormalized(plain.controller, kPatchParameter, NormalizedOf(44));
-        const Presets after = PresetsIn(plain.State());
-        plain.Stop();
-        plain.Free();
-        Report(opened && known.playing == 2091 && known.patch == NumberOf(44) && before.playing == 2091 && after.head == NumberOf(44) && !after.tagged,
-               "NP a host without the parameter (an Audio Unit's): 91 from the project plays (%d); Patch moved by it plays (%d) - where the host has the parameter it is remembered (%d)",
-               before.playing, after.head, known.patch);
+        const auto state = project(0, first);
+        int same = 0, runs = 0;
+        std::string found;
+        for (const bool offline : {false, true}) {
+            Stereo asked;
+            for (int habit = 0; habit < 5; ++habit) {
+                Handler handler;
+                Instance plugin;
+                plugin.Make(module, host, habit == 4 ? &handler : nullptr);
+                Steinberg_Vst_ParameterInfo info = {};
+                if (habit == 0) KnowParameters(plugin);
+                if (habit == 1) plugin.controller->lpVtbl->getParameterInfo(plugin.controller, 0, &info);
+                plugin.RecallState(state);
+                if (habit == 3) plugin.controller->lpVtbl->getParamNormalized(plugin.controller, kNewPatchParameter);
+                plugin.Start(48000.0);
+                Changes lane;
+                lane.Set(44);
+                Steinberg_Vst_ProcessContext rolling = {};
+                rolling.state = Steinberg_Vst_ProcessContext_StatesAndFlags_kPlaying;
+                plugin.Play(silence, silence, left, right, 64, &lane, nullptr, &rolling, offline);
+                plugin.controller->lpVtbl->setParamNormalized(plugin.controller, kPatchParameter, NormalizedOf(44));
+                const Sides sides = SidesOf(plugin);
+                const Stereo sound = tail(plugin, offline);
+                if (habit == 0) asked = sound;
+                ++runs;
+                same += sides.playing == 2000 + first && sides.kept_patch == NumberOf(44) && sides.Agree() && Peak(sound) > 0.001 && Compare(asked, sound).samples == 0 ? 1 : 0;
+                found += " " + std::to_string(sides.playing);
+                plugin.Stop();
+                plugin.Free();
+            }
+        }
+        Report(same == runs, "R-39 %d under a lane of Patch in a host that has asked for every parameter, for Patch alone, for none, that only reads its value, and that has a handler "
+               "for its edits and asks nothing, in real time and offline: the program plays, Patch is remembered, the same bits (%d/%d) -%s", first, same, runs, found.c_str());
+    }
+
+    // R-38: hosts of every habit - the controller told before the block, after it or some blocks late, what the plug-in reports passed on to
+    // it or not -, lanes of both parameters and MIDI in any order, the editor closed. Once all is said, both sides have one pair: the
+    // one these events come to.
+    {
+        std::uint32_t seed = 20261226u;
+        const auto draw = [&](int below) {
+            seed = seed * 1664525u + 1013904223u;
+            return static_cast<int>((seed >> 8) % static_cast<std::uint32_t>(below));
+        };
+        constexpr int kHosts = 600, kBlocks = 24;
+        int agree = 0, right_pair = 0;
+        std::string wrong;
+        for (int one = 0; one < kHosts; ++one) {
+            const bool passes_on = draw(2) == 0, before_the_block = draw(2) == 0;
+            const int late = draw(4);               // blocks a value takes to the controller
+            Instance plugin;
+            plugin.Make(module, host, nullptr);
+            plugin.RecallState(project(0, 0));
+            plugin.Start(48000.0);
+            struct Said {
+                int due;
+                Steinberg_Vst_ParamID id;
+                double value;
+            };
+            std::vector<Said> to_controller;
+            const auto tell = [&](int block, bool all) {
+                for (std::size_t at = 0; at < to_controller.size();) {
+                    if (!all && to_controller[at].due > block) {
+                        ++at;
+                        continue;
+                    }
+                    plugin.controller->lpVtbl->setParamNormalized(plugin.controller, to_controller[at].id, to_controller[at].value);
+                    to_controller.erase(to_controller.begin() + static_cast<std::ptrdiff_t>(at));
+                }
+            };
+            int patch = 0, program = 0;             // what the events come to: the lanes of a block, then its CC70
+            for (int block = 0; block < kBlocks; ++block) {
+                Changes changes;
+                const int what = draw(6);
+                if (what == 1 || what == 3) {
+                    patch = draw(kPlaces);
+                    changes.Set(patch);
+                    to_controller.push_back({block + late, kPatchParameter, NormalizedOf(patch)});
+                }
+                if (what == 2 || what == 3) {
+                    program = draw(3) == 0 ? 0 : present[static_cast<std::size_t>(draw(static_cast<int>(present.size())))];
+                    changes.Add(kNewPatchParameter, NewPatchOf(program));
+                    to_controller.push_back({block + late, kNewPatchParameter, NewPatchOf(program)});
+                }
+                if (what >= 3 && what <= 4) {
+                    const int n = draw(2) == 0 ? draw(kFactoryPlaces) : present[static_cast<std::size_t>(draw(static_cast<int>(present.size())))] - 1;
+                    changes.Add(kFactoryByCc, n / 127.0);
+                    if (n >= kFactoryPlaces) {
+                        program = n + 1;
+                    } else if (program != 0 || patch != n) {
+                        patch = n;
+                        program = 0;
+                    }
+                }
+                if (before_the_block) tell(block, false);
+                Reported reported;
+                plugin.Play(silence, silence, left, right, 64, &changes, nullptr, nullptr, false, nullptr, &reported);
+                for (const Steinberg_Vst_ParamID id : {kPatchParameter, kNewPatchParameter}) {
+                    if (passes_on && reported.Last(id) >= 0.0) to_controller.push_back({block + late, id, reported.Last(id)});
+                }
+                if (!before_the_block) tell(block, false);
+            }
+            tell(kBlocks, true);
+            const Sides sides = SidesOf(plugin);
+            agree += sides.Agree() ? 1 : 0;
+            const bool good = sides.kept_patch == NumberOf(patch) && sides.kept_program == program;
+            right_pair += good ? 1 : 0;
+            if (!sides.Agree() && wrong.size() < 200) {
+                wrong += " [" + std::string(passes_on ? "passes on" : "keeps") + ", " + std::to_string(late) + " late: kept " + std::to_string(sides.kept_patch) + "/"
+                    + std::to_string(sides.kept_program) + ", shown " + std::to_string(sides.shown_patch) + "/" + std::to_string(sides.shown_program) + "]";
+            }
+            plugin.Stop();
+            plugin.Free();
+        }
+        Report(agree == kHosts && right_pair == kHosts, "R-38 %d hosts with lanes and MIDI in any order, the controller told early or late, the editor closed: the project keeps the pair "
+               "these come to (%d), the controller shows it (%d)%s", kHosts, right_pair, agree, wrong.c_str());
+    }
+
+    // R-41: CC70's parameter by plain values: every CC there and back, and the place between that is none.
+    {
+        Instance plugin;
+        plugin.Make(module, host, nullptr);
+        plugin.Start(48000.0);
+        auto* controller = plugin.controller;
+        const auto back = [&](double value) {
+            return controller->lpVtbl->plainParamToNormalized(controller, kFactoryByCc, controller->lpVtbl->normalizedParamToPlain(controller, kFactoryByCc, value));
+        };
+        int there = 0, quiet = 0;
+        for (int n = 0; n <= 127; ++n) {
+            there += controller->lpVtbl->normalizedParamToPlain(controller, kFactoryByCc, n / 127.0) == n && back(n / 127.0) == n / 127.0 ? 1 : 0;
+        }
+        const double none = controller->lpVtbl->getParamNormalized(controller, kFactoryByCc);
+        const std::vector<double> ways = {none, back(none), static_cast<double>(static_cast<float>(none)), std::round(none * 1000.0) / 1000.0, std::round(none * 100.0) / 100.0,
+                                          static_cast<double>(static_cast<float>(static_cast<float>(none) * 127.0f) / 127.0f)};
+        for (const double value : ways) {
+            Changes changes;
+            changes.Add(kFactoryByCc, value);
+            plugin.Play(silence, silence, left, right, 64, &changes);
+            quiet += PresetsIn(plugin.State()).Playing() == NumberOf(0) ? 1 : 0;
+        }
+        plugin.Stop();
+        plugin.Free();
+        Report(there == 128 && back(none) == none && quiet == static_cast<int>(ways.size()),
+               "R-41 CC70's parameter: 0..127 to plain values and back (%d/128); what it stands at first, %.4f, comes back too (%d), and handed over as it is, by its plain value, in "
+               "float or rounded to two or three places chooses nothing (%d/%zu)", there, none, back(none) == none, quiet, ways.size());
+    }
+
+    // R-45: what the host is told is what the block has come to.
+    {
+        Instance plugin;
+        plugin.Make(module, host, nullptr);
+        plugin.RecallState(project(0, first));
+        plugin.Start(48000.0);
+        const auto send = [&](std::initializer_list<std::pair<Steinberg_Vst_ParamID, double>> points, Reported& reported) {
+            Changes changes;
+            for (const auto& point : points) changes.Add(point.first, point.second);
+            plugin.Play(silence, silence, left, right, 64, &changes, nullptr, nullptr, false, nullptr, &reported);
+        };
+        Reported same, both, old;
+        send({{kFactoryByCc, (second - 1) / 127.0}, {kProgramParameter, (first - 1) / 127.0}}, same);
+        const Sides stayed = SidesOf(plugin);
+        send({{kFactoryByCc, 7 / 127.0}, {kProgramParameter, (last - 1) / 127.0}}, both);
+        const Sides moved = SidesOf(plugin);
+        send({{kFactoryByCc, (first - 1) / 127.0}, {kProgramParameter, 9 / 127.0}}, old);
+        const Sides settled = SidesOf(plugin);
+        plugin.Stop();
+        plugin.Free();
+        const bool quiet = same.count == 0 && stayed.playing == 2000 + first;
+        const bool told = both.count == 2 && both.Last(kPatchParameter) == NormalizedOf(7) && both.Last(kNewPatchParameter) == NewPatchOf(last) && moved.playing == 2000 + last;
+        const bool back = old.count == 2 && old.Last(kPatchParameter) == NormalizedOf(ud::PlaceOfProgram(ud::kPedalPatches, 9)) && old.Last(kNewPatchParameter) == 0.0
+            && settled.kept_program == 0;
+        Report(quiet && told && back, "R-45 CC70 and a program change in one block: away from %d and back again tells the host nothing (%d told, %d); %d over preset 8 both parameters (%d), a "
+               "preset of Patch's at the end both, too (%d)", first, same.count, quiet, last, told, back);
+    }
+
+    // R-40: a lane's point plays from the start of the block it lies in - as Patch's always have -, never earlier, and to the sample
+    // where the host begins a block there. A sound that goes on all the while.
+    {
+        const auto state = project(0, first);
+        constexpr int kPoint = 96000, kLength = 120000;
+        std::vector<float> signal(kLength);
+        for (int at = 0; at < kLength; ++at) signal[static_cast<std::size_t>(at)] = static_cast<float>(0.24 * std::sin(at * 0.057) + 0.18 * std::sin(at * 0.102));
+        const auto play = [&](int block, bool split, bool program_first, bool offline, bool change) {
+            Instance plugin;
+            plugin.Make(module, host, nullptr);
+            plugin.RecallState(state);
+            plugin.Start(48000.0, 4096);
+            Stereo out;
+            out.Resize(kLength);
+            for (int at = 0; at < kLength;) {
+                int frames = std::min(block, kLength - at);
+                if (split && at < kPoint && kPoint < at + frames) frames = kPoint - at;
+                Changes changes;
+                if (change && kPoint >= at && kPoint < at + frames) {
+                    if (program_first) changes.Line(kNewPatchParameter, {{kPoint - at, 0.0}});
+                    changes.Line(kPatchParameter, {{kPoint - at, NormalizedOf(44)}});
+                    if (!program_first) changes.Line(kNewPatchParameter, {{kPoint - at, 0.0}});
+                }
+                Steinberg_Vst_ProcessContext context = {};
+                context.sampleRate = 48000.0;
+                context.projectTimeSamples = at;
+                context.state = Steinberg_Vst_ProcessContext_StatesAndFlags_kPlaying;
+                plugin.Play(signal.data() + at, signal.data() + at, out.left.data() + at, out.right.data() + at, frames, &changes, nullptr, &context, offline);
+                at += frames;
+            }
+            const bool arrived = PresetsIn(plugin.State()).Playing() == (change ? NumberOf(44) : 2000 + first);
+            plugin.Stop();
+            plugin.Free();
+            return std::pair<Stereo, bool>{out, arrived};
+        };
+        int blocks = 0, in_block = 0, exact = 0, alike = 0;
+        std::string at_words;
+        Stereo exact_sound;
+        for (const int block : {64, 128, 480, 4096}) {
+            const Stereo still = play(block, false, false, false, false).first;
+            const auto live = play(block, false, false, false, true), split = play(block, true, true, true, true);
+            const auto first_apart = [&](const Stereo& one, const Stereo& other) {
+                for (int at = 0; at < kLength; ++at) {
+                    const auto place = static_cast<std::size_t>(at);
+                    if (one.left[place] != other.left[place] || one.right[place] != other.right[place]) return at;
+                }
+                return kLength;
+            };
+            const int from = first_apart(live.first, still), split_from = first_apart(split.first, still);
+            if (exact_sound.size() == 0) exact_sound = split.first;
+            ++blocks;
+            in_block += live.second && from >= kPoint / block * block && from <= kPoint + 64 ? 1 : 0;
+            exact += split.second && split_from >= kPoint && Compare(split.first, exact_sound).samples == 0 ? 1 : 0;
+            alike += Compare(play(block, false, true, true, true).first, live.first).samples == 0 ? 1 : 0;
+            at_words += " " + std::to_string(block) + ":" + std::to_string(from - kPoint);
+        }
+        Report(blocks == in_block && blocks == exact && blocks == alike, "R-40 from %d to Patch 45 and Follow Patch at sample %d under a steady sound: heard from the start of the block the point "
+               "lies in, not before (%d/%d, samples from the point by block:%s); where the host begins a block there, to the sample and the same bits (%d); offline with the lanes the other way "
+               "round the same (%d)", first, kPoint, in_block, blocks, at_words.c_str(), exact, alike);
     }
 }
 
@@ -14138,11 +14413,133 @@ void SaveStripViews(Module& module, HostContext& host, const Paths& paths) {
 #endif
 
 #if defined(_WIN32)
+/// The window between two of its looks (R-38), and a project saved while the host has not yet passed on what was chosen in it (R-43).
+void CheckChoiceWindow(Module& module, HostContext& host) {
+    const int first = PresentPrograms(true).front();
+    float silence[64] = {}, left[64], right[64];
+    const auto clean = StateBytes(NumberOf(0), false, 0, std::vector<ControlBytes>(8));
+    const auto play = [&](MorphWindow& window, const std::vector<std::pair<Steinberg_Vst_ParamID, double>>& points, Reported* reported = nullptr) {
+        Changes changes;
+        for (const auto& point : points) changes.Add(point.first, point.second);
+        window.plugin.Play(silence, silence, left, right, 64, &changes, nullptr, nullptr, false, nullptr, reported);
+    };
+    const auto key = [](MorphWindow& window, int code) {
+        window.view->lpVtbl->onKeyDown(window.view, 0, static_cast<Steinberg_int16>(code), 0);
+        window.view->lpVtbl->onKeyUp(window.view, 0, static_cast<Steinberg_int16>(code), 0);
+    };
+    const auto heard = [&](MorphWindow& window) {
+        for (int block = 0; block < 60; ++block) play(window, {});
+        const Stereo music = TestSound(48000.0, 1.0);
+        return window.Play(music);
+    };
+    // MIDI chooses a program, a lane then moves Patch to 45 on both sides - with a look of the window between the two or none, the program
+    // told to the controller by the host or not. Home, before the window has looked or after: 1 is shown, told, kept and heard.
+    {
+        int right_one = 0, runs = 0;
+        std::string wrong;
+        Stereo reference;
+        for (const bool passes_on : {true, false}) {
+            for (const bool look_between : {true, false}) {
+                for (const bool look_after : {true, false}) {
+                    MorphWindow window;
+                    if (!window.Open(module, host, clean, 3)) {
+                        window.Close();
+                        continue;
+                    }
+                    KnowParameters(window.plugin);
+                    auto* controller = window.plugin.controller;
+                    Reported reported;
+                    play(window, {{kFactoryByCc, (first - 1) / 127.0}}, &reported);
+                    if (passes_on) controller->lpVtbl->setParamNormalized(controller, kNewPatchParameter, reported.Last(kNewPatchParameter));
+                    if (look_between) Pump(120);
+                    controller->lpVtbl->setParamNormalized(controller, kPatchParameter, NormalizedOf(44));
+                    play(window, {{kPatchParameter, NormalizedOf(44)}});
+                    if (look_after) Pump(120);
+                    window.handler.Forget();
+                    key(window, kKeyHome);
+                    const auto told = window.handler.told;
+                    play(window, told);
+                    Pump(120);
+                    const Sides sides = SidesOf(window.plugin);
+                    const std::string name = ShownName(window.child);
+                    const Stereo sound = heard(window);
+                    if (reference.size() == 0) {
+                        Instance plain;
+                        plain.Make(module, host, nullptr);
+                        plain.RecallState(clean);
+                        plain.Start(48000.0, 512);
+                        for (int block = 0; block < 60; ++block) plain.Play(silence, silence, left, right, 64);
+                        const Stereo music = TestSound(48000.0, 1.0);
+                        reference.Resize(music.size());
+                        for (std::size_t at = 0; at < music.size(); at += 512) {
+                            const int frames = static_cast<int>(std::min<std::size_t>(512, music.size() - at));
+                            plain.Play(music.left.data() + at, music.right.data() + at, reference.left.data() + at, reference.right.data() + at, frames);
+                        }
+                        plain.Stop();
+                        plain.Free();
+                    }
+                    ++runs;
+                    const bool good = sides.playing == NumberOf(0) && sides.Agree() && name == LabelOf(0) && told.size() == 2 && Peak(sound) > 0.001;
+                    right_one += good ? 1 : 0;
+                    if (!good) {
+                        wrong += std::string(" [") + (passes_on ? "told " : "") + (look_between ? "look " : "") + (look_after ? "look " : "") + "shows " + name + ", plays "
+                            + std::to_string(sides.playing) + "]";
+                    }
+                    window.Close();
+                }
+            }
+        }
+        Report(runs == 8 && right_one == runs, "R-38 MIDI to %d, a lane of Patch to 45, Home in the window - with and without a look of the window between, the program told the controller or "
+               "not: preset 1 is shown, told to the host by both parameters, kept and played (%d/%d)%s", first, right_one, runs, wrong.c_str());
+    }
+    // The host stands still: what is chosen in the window reaches the processor with its next block. A project saved before has it
+    // already - and what a lane has said since is not lost by it.
+    {
+        MorphWindow window;
+        const bool opened = window.Open(module, host, StateBytes(NumberOf(89), false, 0, std::vector<ControlBytes>(8)), 3);
+        bool next = false, reopened = false, passed = false, back = false, lane = false;
+        if (opened) {
+            KnowParameters(window.plugin);
+            auto* controller = window.plugin.controller;
+            window.handler.Forget();
+            key(window, kKeyDown);
+            Pump(120);
+            const auto saved = window.plugin.State();
+            const Presets kept = PresetsIn(saved);
+            next = window.handler.told.size() == 1 && kept.playing == 2000 + first && kept.patch == NumberOf(89) && ShownName(window.child) == NewLabelOf(first);
+            Instance other;
+            other.Make(module, host, nullptr);
+            reopened = other.RecallState(saved) && SidesOf(other).playing == 2000 + first && other.State() == saved;
+            other.Free();
+            // A host that tells its controller at once what it was told, the processor later.
+            controller->lpVtbl->setParamNormalized(controller, kNewPatchParameter, NewPatchOf(first));
+            const bool still = PresetsIn(window.plugin.State()).playing == 2000 + first;
+            play(window, window.handler.told);
+            passed = still && window.plugin.State() == saved;
+            window.handler.Forget();
+            key(window, kKeyUp);
+            back = PresetsIn(window.plugin.State()).Playing() == NumberOf(89) && !PresetsIn(window.plugin.State()).tagged;
+            play(window, window.handler.told);
+            // The lanes play on and have the last word: chosen in the window, not passed on, then another value from the host.
+            window.handler.Forget();
+            key(window, kKeyDown);
+            play(window, {{kNewPatchParameter, 0.0}, {kPatchParameter, NormalizedOf(20)}});
+            lane = PresetsIn(window.plugin.State()).Playing() == NumberOf(20);
+        }
+        window.Close();
+        Report(opened && next && reopened && passed && back && lane, "R-43 90 and, with the host standing still, Down: the project saved now has %d (%d), opens with it (%d), is the same once the "
+               "host has passed it on (%d); Up likewise (%d); a lane's later word counts, not the window's (%d)", first, next, reopened, passed, back, lane);
+    }
+}
+
 /// The new presets in the window, in each of its five layouts: the arrows and keys go 90, 91 .. 128, U1 and back; the list has them
 /// after 90, the one that plays marked in the middle; a row clicked; Undo. The host is told each preset by its own parameter, in
 /// whole gestures, and what it hands to the processor plays.
 void CheckNewList(Module& module, HostContext& host, const Paths& paths) {
     const char* names[5] = {"compact", "wide", "matrix", "modern", "vintage"};
+    const auto listed = PresentPrograms(true);
+    const std::size_t half = (listed.size() - 1) / 2;
+    const int first = listed.front(), second = listed[1], middle = listed[half], below = listed[half + 1], last = listed.back();
     int right = 0;
     std::string wrong;
     for (int mode = 0; mode < 5; ++mode) {
@@ -14184,26 +14581,26 @@ void CheckNewList(Module& module, HostContext& host, const Paths& paths) {
         const auto note = [&](bool good) { steps += good ? "1" : "0"; };
         window.handler.Forget();
         ClickAt(window.child, next);
-        note(is({program(91)}, 89, 91));
+        note(is({program(first)}, 89, first));
         ClickAt(window.child, previous);
         note(is({follow}, 89, 0));
-        note(key(kKeyDown) && is({program(91)}, 89, 91));
-        note(key(kKeyDown) && is({program(92)}, 89, 92));
+        note(key(kKeyDown) && is({program(first)}, 89, first));
+        note(key(kKeyDown) && is({program(second)}, 89, second));
         note(key(kKeyEnd) && is({patch(kPlaces - 1), follow}, kPlaces - 1, 0));
         note(key(kKeyHome) && is({patch(0)}, 0, 0));
-        // The host's lane sets 128: the window follows and tells nobody; the arrow after it is U1's, the one before U1 128's.
-        controller->lpVtbl->setParamNormalized(controller, kNewPatchParameter, 1.0);
+        // The host's lane sets the last one: the window follows and tells nobody; the arrow after it is U1's, the one before U1 the last's.
+        controller->lpVtbl->setParamNormalized(controller, kNewPatchParameter, NewPatchOf(last));
         Changes lane;
-        lane.Add(kNewPatchParameter, 1.0);
+        lane.Add(kNewPatchParameter, NewPatchOf(last));
         float silence[64] = {}, left[64], out_right[64];
         window.plugin.Play(silence, silence, left, out_right, 64, &lane);
-        note(is({}, 0, 128));
+        note(is({}, 0, last));
         ClickAt(window.child, next);
         note(is({patch(kFactoryPlaces), follow}, kFactoryPlaces, 0));
         ClickAt(window.child, previous);
-        note(is({program(128)}, kFactoryPlaces, 128));
-        // The list: 104 in its middle, 105 the row below it, clicked; then Undo.
-        controller->lpVtbl->setParamNormalized(controller, kNewPatchParameter, NewPatchOf(104));
+        note(is({program(last)}, kFactoryPlaces, last));
+        // The list: one in its middle, the row below it clicked; then Undo.
+        controller->lpVtbl->setParamNormalized(controller, kNewPatchParameter, NewPatchOf(middle));
         Pump(120);
         ClickAt(window.child, name);
         Pump(150);
@@ -14213,10 +14610,10 @@ void CheckNewList(Module& module, HostContext& host, const Paths& paths) {
         note(ColourAt(list, list_left + 1, marked_y) != ColourAt(list, list_left + 1, marked_y + row_height));
         window.handler.Forget();
         ClickAt(window.child, list_left + 150, marked_y + row_height);
-        note(is({program(105)}, kFactoryPlaces, 105));
-        note(window.Undo() && is({program(104)}, kFactoryPlaces, 104));
-        // 88 .. 93 with the lines between the kinds, for the eye.
-        controller->lpVtbl->setParamNormalized(controller, kNewPatchParameter, NewPatchOf(91));
+        note(is({program(below)}, kFactoryPlaces, below));
+        note(window.Undo() && is({program(middle)}, kFactoryPlaces, middle));
+        // The rows around 90 with the lines between the kinds, for the eye.
+        controller->lpVtbl->setParamNormalized(controller, kNewPatchParameter, NewPatchOf(first));
         Pump(120);
         ClickAt(window.child, name);
         Pump(150);
@@ -14429,10 +14826,12 @@ int main(int count, char** arguments) {
         }
         if (count == 4 && std::string(arguments[3]) == "--check-programs") {
             CheckNewPrograms(module, host, paths);
+            CheckChoiceSides(module, host);
             return module.Unload() && !checks_failed ? 0 : 1;
         }
 #if defined(_WIN32)
         if (count == 4 && std::string(arguments[3]) == "--check-list") {
+            CheckChoiceWindow(module, host);
             CheckNewList(module, host, paths);
             CheckWindow(module, host, paths);
             CheckUserPatches(module, host, paths);
@@ -14512,6 +14911,7 @@ int main(int count, char** arguments) {
         CheckOddCalls(module, host);
         CheckWindow(module, host, paths);
         CheckEditor(module, host, paths);
+        CheckChoiceWindow(module, host);
         CheckNewList(module, host, paths);
         CheckUserPatches(module, host, paths);
         CheckTempo(module, host, paths);
@@ -14527,6 +14927,7 @@ int main(int count, char** arguments) {
         CheckMidi(module, host, paths);
         CheckProgramChange(module, host, paths);
         CheckNewPrograms(module, host, paths);
+        CheckChoiceSides(module, host);
         CheckModWheel(module, host, paths);
         CheckMidiSteps(module, host);
         CheckMidiWindow(module, host);
@@ -14557,6 +14958,7 @@ int main(int count, char** arguments) {
         CheckMidi(module, host, paths);
         CheckProgramChange(module, host, paths);
         CheckNewPrograms(module, host, paths);
+        CheckChoiceSides(module, host);
         CheckModWheel(module, host, paths);
         CheckMidiSteps(module, host);
 #if defined(__linux__)

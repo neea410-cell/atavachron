@@ -571,10 +571,16 @@ int main(int count, char** arguments) {
             return state;
         };
         const auto from_511 = StateBytes(511, false, 0);
-        std::vector<std::pair<int, std::vector<unsigned char>>> presets;
-        for (const programs::Preset& preset : programs::kTable) presets.push_back({preset.program, chosen(preset.program, from_511)});
+        std::vector<std::pair<int, std::vector<unsigned char>>> presets;        // those the table has (R-44)
+        std::vector<Stereo> sounds;                                             // ... and their sound here
+        for (const programs::Preset& preset : programs::kTable) {
+            presets.push_back({preset.program, chosen(preset.program, from_511)});
+            sounds.push_back(Render(candidate, host, bank, presets.back().second, Run{}));
+        }
+        const int count_of = static_cast<int>(presets.size()), first = presets.front().first;
 
-        // Every preset edited: 931 plays as 91 stands in, 931's own edit is NP01's with the other 37 - written here by hand.
+        // Every preset edited: 931 stands in for the first of the new ones, which plays, 931's own edit is NP01's with the others' -
+        // written here by hand.
         std::vector<std::pair<int, ud::Patch>> edits;
         std::vector<std::pair<int, std::u16string>> names;
         const auto some_edit = [&](int step) {
@@ -582,20 +588,20 @@ int main(int count, char** arguments) {
             patch.band[0].time_ms = 40.0f + static_cast<float>(step);
             return patch;
         };
-        for (int place = 0; place < kPlaces; ++place) {     // in the order the plug-in writes them: 91 after the factory's
+        for (int place = 0; place < kPlaces; ++place) {     // in the order the plug-in writes them: the new one after the factory's
             const int number = NumberOf(place);
             if (number != 931) edits.push_back({number, some_edit(place)});
-            if (place == kFactoryPlaces - 1) edits.push_back({931, programs::PatchOf(*programs::Find(91))});
+            if (place == kFactoryPlaces - 1) edits.push_back({931, programs::PatchOf(*programs::Find(first))});
             if (place >= kFactoryPlaces) names.push_back({number, u"Slot " + std::u16string(1, static_cast<char16_t>(u'A' + (place % 26)))});
         }
         auto crowded = StateBytes(931, false, 0, std::vector<ControlBytes>(8), edits, 6, 404, names);
         const auto one = PresetsIn(presets.front().second);
         {
-            // 931's record as the plug-in itself writes it for 91: its tempo and notes with it.
-            const std::size_t first = 28 + 160 + 8;
+            // 931's record as the plug-in itself writes it for the new one: its tempo and notes with it.
+            const std::size_t records = 28 + 160 + 8;
             for (std::size_t index = 0; index < edits.size(); ++index) {
                 if (edits[index].first == 931 && one.stand_in_record.size() == 400) {
-                    std::copy(one.stand_in_record.begin(), one.stand_in_record.end(), crowded.begin() + static_cast<std::ptrdiff_t>(first + index * 404 + 4));
+                    std::copy(one.stand_in_record.begin(), one.stand_in_record.end(), crowded.begin() + static_cast<std::ptrdiff_t>(records + index * 404 + 4));
                 }
             }
         }
@@ -611,64 +617,143 @@ int main(int count, char** arguments) {
         };
         put_own(931, some_edit(500));
         for (const programs::Preset& preset : programs::kTable) {
-            if (preset.program != 91) put_own(2000 + preset.program, some_edit(preset.program));
+            if (preset.program != first) put_own(2000 + preset.program, some_edit(preset.program));
         }
         crowded.insert(crowded.end(), {'N', 'P', '0', '1'});
         PushNumber(crowded, static_cast<std::uint32_t>(32 + own.size()));
-        for (const int number : {931, 2091, 511, 0, 0, 0, 404, own_count}) PushNumber(crowded, static_cast<std::uint32_t>(number));
+        for (const int number : {931, 2000 + first, 511, 0, 0, 0, 404, own_count}) PushNumber(crowded, static_cast<std::uint32_t>(number));
         crowded.insert(crowded.end(), own.begin(), own.end());
         const auto crowded_again = Resaved(candidate, host, bank, crowded);
         const Presets in_crowd = PresetsIn(crowded_again);
         const bool whole = crowded_again == crowded && in_crowd.whole && in_crowd.main_edits == 180 && static_cast<int>(in_crowd.own.size()) == own_count;
-        Report(whole, "NP a project with all 90 factory, 38 new and 90 user presets edited and 91 playing, 931 standing in for it: opened and saved again byte for byte (%d edits "
-               "where 0.7 reads, %zu behind)", in_crowd.main_edits, in_crowd.own.size());
+        Report(whole, "NP a project with all 90 factory, %d new and 90 user presets edited and %d playing, 931 standing in for it: opened and saved again byte for byte (%d edits "
+                "where 0.7 reads, %zu behind)", count_of, first, in_crowd.main_edits, in_crowd.own.size());
 
-        // 91 and 106 at Morph's ends, 113 on the other side, 97 playing.
-        const auto pinned = [&] {
-            const std::size_t settings_at = 28 + 160 + 8 + 404 + 8;
-            const auto playing = chosen(97, from_511);
-            const auto patch_of = [&](int program) { return programs::PatchOf(*programs::Find(program)); };
-            auto ends = MorphStateBytes(611, patch_of(91), patch_of(106), 0.0f);
-            const Presets said = PresetsIn(playing);
-            std::vector<unsigned char> state(playing.begin(), playing.begin() + static_cast<std::ptrdiff_t>(settings_at));
-            const Presets their = PresetsIn(ends);
-            std::vector<unsigned char> settings;    // the settings of the project with ends, its other side taken as 113's
-            const std::size_t from = 28 + 160 + 8 + static_cast<std::size_t>(their.main_edits) * 404 + 8;
-            settings.assign(ends.begin() + static_cast<std::ptrdiff_t>(from), ends.begin() + static_cast<std::ptrdiff_t>(their.end));
-            const auto put = [&](std::size_t at, std::uint32_t number) {
-                for (int byte = 0; byte < 4; ++byte) settings[at + static_cast<std::size_t>(byte)] = static_cast<unsigned char>(number >> (8 * byte));
+        // Four new presets in one project - one that plays, one on Compare's other side, one at each of Morph's ends -, as the plug-in writes
+        // it: 931 stands in for each, and each has its own patch there. An earlier build that took one for another would play the wrong one.
+        struct Four {
+            std::array<std::size_t, 4> of;          // of `presets`: the one that plays, the other side's, Morph's two ends'
+            std::vector<unsigned char> state;
+        };
+        std::vector<Four> fours;
+        int fours_kept = 0, fours_apart = 0;
+        for (std::size_t one = 0; one < 4; ++one) {
+            const std::size_t all = presets.size(), step = std::max<std::size_t>(1, all / 4);
+            Four four;
+            for (std::size_t role = 0; role < 4; ++role) four.of[role] = (one * 5 + role * step) % all;
+            const auto& playing = presets[four.of[0]];
+            constexpr std::size_t kSettingsAt = 28 + 160 + 8 + 404 + 8;     // the head, the controls, one edit, no name
+            four.state.assign(playing.second.begin(), playing.second.begin() + static_cast<std::ptrdiff_t>(std::min(kSettingsAt, playing.second.size())));
+            std::vector<unsigned char> settings;
+            PushNumber(settings, 0);                // Host sync off
+            const auto side = [&](std::size_t role) {
+                const ud::Patch blank = ud::BlankPatch();
+                PushCompareRecord(settings, 931, &blank);
+                const auto record = PresetsIn(presets[four.of[role]].second).stand_in_record;      // its patch, its tempo and notes
+                if (record.size() == 400) std::copy(record.begin(), record.end(), settings.end() - 8 * 20 - 400);
             };
-            const std::size_t morph = 8 + 604 + 16;
-            put(morph + 36, 931);
-            put(morph + 604 + 36, 931);
-            state.insert(state.end(), settings.begin(), settings.end());
-            state.insert(state.end(), {'N', 'P', '0', '1'});
-            PushNumber(state, 32);
-            for (const int number : {931, 2097, 511, 0, 2091, 2106, 404, 0}) PushNumber(state, static_cast<std::uint32_t>(number));
-            return said.playing == 2097 ? state : std::vector<unsigned char>{};
-        }();
-        const bool pins_kept = !pinned.empty() && Resaved(candidate, host, bank, pinned) == pinned && PresetsIn(pinned).pin[1] == 2106;
+            side(1);
+            settings.insert(settings.end(), {'M', 'R', '0', '1'});
+            PushFloat(settings, 0.0f);              // Morph at A, the switches at the middle, a sweep of 2 s
+            PushNumber(settings, 1);
+            PushNumber(settings, 1);
+            side(2);
+            side(3);
+            PushNumber(four.state, static_cast<std::uint32_t>(settings.size()));
+            four.state.insert(four.state.end(), settings.begin(), settings.end());
+            four.state.insert(four.state.end(), {'N', 'P', '0', '1'});
+            PushNumber(four.state, 32);
+            for (const int number : {931, 2000 + playing.first, 511, 2000 + presets[four.of[1]].first, 2000 + presets[four.of[2]].first, 2000 + presets[four.of[3]].first,
+                                     404, 0}) {
+                PushNumber(four.state, static_cast<std::uint32_t>(number));
+            }
+            fours_kept += Resaved(candidate, host, bank, four.state) == four.state ? 1 : 0;
+            fours_apart += !SameBits(sounds[four.of[0]], sounds[four.of[1]]) && !SameBits(sounds[four.of[0]], sounds[four.of[3]]) ? 1 : 0;
+            fours.push_back(four);
+        }
+        Report(fours_kept == 4 && fours_apart == 4, "NP projects with four new presets each - one plays, one on the other side of Compare, two at Morph's ends -, 931 standing in for all: opened "
+                "and saved again byte for byte (%d/4), no two of them alike in sound (%d/4)", fours_kept, fours_apart);
 
         for (Build* old : old_builds) {
             int there = 0, back = 0;
             std::string wrong;
-            for (const auto& [program, state] : presets) {
-                const Stereo here = Render(candidate, host, bank, state, Run{});
-                const bool same = SameBits(here, Render(*old, host, bank, state, Run{}));
+            for (std::size_t index = 0; index < presets.size(); ++index) {
+                const auto& state = presets[index].second;
+                const bool same = SameBits(sounds[index], Render(*old, host, bank, state, Run{}));
                 const auto saved = Resaved(*old, host, bank, state);
-                const bool returned = !saved.empty() && SameBits(here, Render(candidate, host, bank, saved, Run{}));
+                const bool returned = !saved.empty() && SameBits(sounds[index], Render(candidate, host, bank, saved, Run{}));
                 there += same ? 1 : 0;
                 back += returned ? 1 : 0;
-                if (!same || !returned) wrong += " " + std::to_string(program);
+                if (!same || !returned) wrong += " " + std::to_string(presets[index].first);
             }
             const bool crowd = SameBits(Render(candidate, host, bank, crowded, Run{}), Render(*old, host, bank, crowded, Run{}));
             const int crowd_edits = PresetsIn(Resaved(*old, host, bank, crowded)).main_edits;
-            const bool ends = SameBits(Render(candidate, host, bank, pinned, Run{}), Render(*old, host, bank, pinned, Run{}));
-            const int all = static_cast<int>(presets.size());
-            Report(there == all && back == all && crowd && crowd_edits == 180 && pins_kept && ends,
+            Report(there == count_of && back == count_of && crowd && crowd_edits == 180,
                    "NP in %s: %d/%d of the new presets open and sound as here, to the bit, and saved there come back with that sound (%d); with every preset edited, too "
-                   "(%d, its %d edits kept there); with others at Morph's ends (%d, %d)%s%s",
-                   old->name.c_str(), there, all, back, crowd, crowd_edits, pins_kept, ends, wrong.empty() ? "" : " - not:", wrong.c_str());
+                   "(%d, its %d edits kept there)%s%s",
+                   old->name.c_str(), there, count_of, back, crowd, crowd_edits, wrong.empty() ? "" : " - not:", wrong.c_str());
+
+            // R-46: that build at work with the four. On Windows by its own window, in Expert Wide, where 0.4.5 to 0.7 have the keys A and B, the
+            // panel Macros and its page Morph; elsewhere the project as it opens.
+            int heard = 0;
+#if defined(_WIN32)
+            int turned = 0, returned = 0, drawn = 0;
+            MorphWindow window;
+            UseBankFile(bank);
+            if (window.Open(old->module, host, fours.front().state, 1)) {
+                float silence[64] = {}, left[64], right[64];
+                const auto pass_on = [&] {          // the host hands what it was told to the processor, in a block
+                    Changes changes;
+                    for (const auto& one : window.handler.told) changes.Add(one.first, one.second);
+                    window.plugin.Play(silence, silence, left, right, 64, &changes);
+                    window.handler.Forget();
+                };
+                const auto open = [&](const Four& four) {
+                    window.plugin.RecallState(four.state);
+                    window.handler.Forget();
+                    pass_on();
+                    Pump(60);
+                };
+                const auto sounds_as = [&](std::size_t preset) { return SameBits(Render(*old, host, bank, window.plugin.State(), Run{}), sounds[preset]); };
+                const auto after = [&](const char* record, std::size_t bytes) {     // the four bytes there: AB01's side, MR01's position
+                    const auto state = window.plugin.State();
+                    const auto at = std::search(state.begin(), state.end(), record, record + 4);
+                    return at != state.end() ? TakeNumber(state.data() + (at - state.begin()) + bytes) : 99u;
+                };
+                for (const Four& four : fours) {
+                    open(four);
+                    heard += sounds_as(four.of[0]) ? 1 : 0;
+                    ClickAt(window.child, 540, 31);
+                    pass_on();
+                    turned += after("AB01", 4) == 1 && sounds_as(four.of[1]) ? 1 : 0;
+                    ClickAt(window.child, 500, 31);
+                    pass_on();
+                    returned += after("AB01", 4) == 0 && sounds_as(four.of[0]) ? 1 : 0;
+                }
+                ClickAt(window.child, 940, 31);
+                Pump(80);
+                ClickAt(window.child, 798, 72);
+                Pump(80);
+                std::uint32_t at_b = 0;
+                const float whole_way = 1.0f;
+                std::memcpy(&at_b, &whole_way, 4);
+                for (const Four& four : fours) {
+                    open(four);
+                    DragFrom(window.child, 480, 197, 1090, 197);
+                    pass_on();
+                    Pump(60);
+                    pass_on();
+                    drawn += after("MR01", 4) == at_b && sounds_as(four.of[3]) ? 1 : 0;
+                }
+            }
+            window.Close();
+            Report(heard == 4 && turned == 4 && returned == 4 && drawn == 4,
+                   "NP/R-46 in %s, four new presets in one project, one number for all: as it opens the one that plays (%d/4), its key B the other side's (%d/4), A the first again "
+                   "(%d/4), Morph drawn to its end the one there (%d/4), to the bit", old->name.c_str(), heard, turned, returned, drawn);
+#else
+            for (const Four& four : fours) heard += SameBits(Render(*old, host, bank, four.state, Run{}), sounds[four.of[0]]) ? 1 : 0;
+            Report(heard == 4, "NP/R-46 in %s, four new presets in one project, one number for all: the one that plays is heard, to the bit (%d/4)", old->name.c_str(), heard);
+#endif
 
             // Patch, the host's: its description, each of its steps, and its text.
             Instance mine, theirs;

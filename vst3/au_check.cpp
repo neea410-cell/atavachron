@@ -2,7 +2,8 @@
 // through, its window asked for - and compared with the VST3 of the same file: the same sound, to the bit. Then a new
 // instance's window as the VST3's new instance draws it (U01), and in one instance the five layouts by the View menu,
 // four sizes by the corner's menu and the window closed and opened ten times (U03); a project's user patch keeps the
-// project's name through ClassInfo (G18); the window's view, Snap to grid's step with it, is kept in ClassInfo (R-24).
+// project's name through ClassInfo (G18); the window's view, Snap to grid's step with it, is kept in ClassInfo (R-24); a preset of
+// programs 91 .. 128 in a project, and which preset plays when the window, a project and the host's Patch have spoken (NP, R-42).
 //   au_check <the VST3's binary (Atavachron.vst3/Contents/MacOS/Atavachron)> <folder for its pictures>
 // Between versions (S06, U01, R03), with whichever AU is installed, through files in <exchange folder>:
 //   au_check --step old1 <exchange folder>   0.6.0 installed: a new instance and a project's state (ClassInfo) recorded
@@ -936,9 +937,9 @@ int main(int count, char** arguments) {
                view.size(), made, round_trip, old_right);
     }
 
-    // ---- NP AU (0.8, the author's decision 27): a preset of programs 91 .. 128 in a project - 97, Patch at 1 under it - in the AU, whose
-    // list of parameters ends before Patch 91-128: it plays, to the bit as the patch that stands in for it would, Patch shows 1, and
-    // the state saved again is the same; Patch moved by the host is the way back ----
+    // ---- NP AU (0.8, the author's decision 27): a preset of programs 91 .. 128 in a project - one in the middle of the table, Patch at 1
+    // under it - in the AU, whose list of parameters ends before Patch 91-128: it plays, to the bit as the patch that stands in for it
+    // would, Patch shows 1, and the state saved again is the same; Patch moved by the host is the way back ----
     {
         Core core;
         const auto put = [](Bytes& bytes, std::uint32_t number) {
@@ -949,14 +950,13 @@ int main(int count, char** arguments) {
             std::memcpy(&bits, &value, sizeof(bits));
             put(bytes, bits);
         };
-        const programs::Preset* preset = nullptr;
-        for (const programs::Preset& one : programs::kTable) preset = one.program == 97 ? &one : preset;
+        const programs::Preset* preset = std::begin(programs::kTable) + std::size(programs::kTable) / 2;     // whichever are there (R-44)
         AudioUnit first = OpenUnit(t);
         const Bytes plist = first != nullptr ? TakeState(t, core, m, first) : Bytes();
         CloseUnit(t, first);
         const Bytes plain = StateEntry(core, m, plist, "data");
         constexpr std::size_t kEditsAt = 24 + 4 + 8 * 20;       // the head, the controls; then the bytes of an edit, how many, each
-        const bool laid_out = preset != nullptr && plain.size() == kEditsAt + 8 + 8 + 4 + 4 && plain[8] == 11;
+        const bool laid_out = plain.size() == kEditsAt + 8 + 8 + 4 + 4 && plain[8] == 11;
         Bytes stand_in, with_tail;
         if (laid_out) {
             const ud::Patch patch = programs::PatchOf(*preset);
@@ -981,7 +981,7 @@ int main(int count, char** arguments) {
             stand_in.insert(stand_in.begin() + static_cast<std::ptrdiff_t>(kEditsAt + 8), record.begin(), record.end());
             with_tail = stand_in;
             with_tail.insert(with_tail.end(), {'N', 'P', '0', '1'});
-            for (const int number : {32, 931, 2097, 11, 0, 0, 0, 404, 0}) put(with_tail, static_cast<std::uint32_t>(number));
+            for (const int number : {32, 931, 2000 + preset->program, 11, 0, 0, 0, 404, 0}) put(with_tail, static_cast<std::uint32_t>(number));
         }
         const auto play = [&](const Bytes& data, Bytes& saved, float& patch_shown) {
             Bytes sound;
@@ -1009,17 +1009,17 @@ int main(int count, char** arguments) {
             Render(t, back, 4);
             const Bytes after = StateEntry(core, m, TakeState(t, core, m, back), "data");
             const auto number = [&](std::size_t at) { return at + 4 <= after.size() ? after[at] | after[at + 1] << 8 | after[at + 2] << 16 | after[at + 3] << 24 : -1; };
-            // 45 is the original's 433. The patch given is 97 without its notes - an edit of it, which the project keeps, as any
-            // preset's that a lane leaves: behind the settings, where 0.7 does not read.
+            // 45 is the original's 433. The patch given is the preset's without its notes - an edit of it, which the project keeps, as
+            // any preset's that a lane leaves: behind the settings, where 0.7 does not read.
             const std::size_t tail = plain.size();
             way_back = after.size() == tail + 8 + 32 + 404 && number(8) == 433 && number(28 + 160 + 4) == 0 && std::memcmp(after.data() + tail, "NP01", 4) == 0
-                && number(tail + 12) == 0 && number(tail + 36) == 1 && number(tail + 40) == 2097;
+                && number(tail + 12) == 0 && number(tail + 36) == 1 && number(tail + 40) == 2000 + preset->program;
         }
         CloseUnit(t, back);
         Report(laid_out && plays && kept && way_back,
-               "NP AU: a project with program 97 and Patch at 1 (%zu bytes): the patch that stands in for it plays to the bit (%d), Patch shows %.0f, the state saved again the same "
-               "(%d); Patch moved by the host to 45 plays 45, the edit of 97 kept behind the settings (%d)",
-               with_tail.size(), plays, static_cast<double>(shown_new) + 1.0, kept, way_back);
+               "NP AU: a project with program %d and Patch at 1 (%zu bytes): the patch that stands in for it plays to the bit (%d), Patch shows %.0f, the state saved again the same "
+               "(%d); Patch moved by the host to 45 plays 45, the edit of %d kept behind the settings (%d)",
+               preset->program, with_tail.size(), plays, static_cast<double>(shown_new) + 1.0, kept, preset->program, way_back);
     }
 
     // ---- its window, as Logic asks for it: the view's bundle and class (CocoaUI), the factory's view ----
@@ -1398,6 +1398,89 @@ int main(int count, char** arguments) {
                    "U04 AU: in the AU's window (Expert Wide) the save of the edited patch to U2 with the bank busy, damaged and unreadable "
                    "refused with a notice, the file as it was: %d/3; the cause taken away, the same save goes through: %d/3; Escape while "
                    "naming saves nothing %d/3; no window of its own %d%s", refused, again, cancelled, no_dialog, wrong.c_str());
+        }
+        // NP/R-42 AU: the window, a project and the host's Patch one after the other, the unit played or not in between - a channel that is
+        // not played passes nothing on. Patch is the host's only word here, so it plays, in the song and standing; but the window's own value
+        // on its way back does not take away a preset of 91 .. 128 chosen after it, nor does the project's own, given again with the first
+        // block while the song stands. A project that comes ends the waiting for what was chosen before it.
+        {
+            const programs::Preset* first_new = nullptr;
+            for (const programs::Preset& one : programs::kTable) first_new = first_new == nullptr && one.browser == programs::Listed ? &one : first_new;
+            const int program = first_new != nullptr ? first_new->program : -1;
+            struct HostCallbacks {
+                void* data;
+                void* beat_and_tempo;
+                void* time_location;
+                OSStatus (*transport)(void*, std::uint8_t*, std::uint8_t*, double*, std::uint8_t*, double*, double*);
+                void* transport2;
+            };
+            bool rolling = false;
+            const HostCallbacks callbacks{&rolling, nullptr, nullptr,
+                                          [](void* data, std::uint8_t* playing, std::uint8_t* changed, double* sample, std::uint8_t* cycling, double*, double*) -> OSStatus {
+                                              *playing = *static_cast<const bool*>(data) ? 1 : 0;
+                                              *changed = 0;
+                                              *sample = 0.0;
+                                              *cycling = 0;
+                                              return 0;
+                                          },
+                                          nullptr};
+            shown_unit = OpenUnit(t);
+            const bool ready = shown_unit != nullptr && t.AudioUnitSetProperty(shown_unit, 27, 0, 0, &callbacks, sizeof(callbacks)) == 0 && open_view();
+            const auto patch = [&](int place) { c.AudioUnitSetParameter(shown_unit, 0, 0, 0, static_cast<float>(place), 0); };      // as the host's lane does
+            const auto play = [&](bool song) {
+                rolling = song;
+                Render(t, shown_unit, 4);
+                c.Pump(0.1);
+            };
+            // What a project saved now has: 91 .. 128, or the original's number.
+            const auto plays = [&]() {
+                const Bytes data = StateEntry(c, m, TakeState(t, c, m, shown_unit), "data");
+                const char mark[] = {'N', 'P', '0', '1'};
+                const auto tail = std::search(data.begin(), data.end(), mark, mark + 4);
+                const auto number = [&](std::size_t at) { return at + 4 <= data.size() ? data[at] | data[at + 1] << 8 | data[at + 2] << 16 | data[at + 3] << 24 : -1; };
+                const int playing = tail != data.end() ? number(static_cast<std::size_t>(tail - data.begin()) + 12) : 0;
+                return playing != 0 ? playing - 2000 : number(8);
+            };
+            const auto arrow = [&](int x) { press(x, 31, 1, 1); };      // Modern's arrows, at 100 %: 165 the preset before, 195 the next
+            std::string steps;
+            const auto note = [&](bool good) { steps += good ? "1" : "0"; };
+            Bytes project;
+            if (ready) {
+                patch(88);                          // "89", the original's 932
+                play(false);
+                arrow(195);                         // 90, told the host ...
+                arrow(195);                         // ... and the first of the new, of which it knows nothing; not a block between
+                note(plays() == program);
+                play(true);
+                note(plays() == program);           // 90's own value came back with the first block of the song
+                project = TakeState(t, c, m, shown_unit);
+                patch(89);
+                play(true);
+                note(plays() == 933);               // a lane at 90
+                patch(88);
+                play(false);
+                arrow(195);                         // 90 again, on its way when the project comes
+                note(GiveState(t, c, m, shown_unit, project) && plays() == program);
+                patch(89);
+                play(true);
+                note(plays() == 933);               // and the lane's first value there is the lane's
+                note(GiveState(t, c, m, shown_unit, project));
+                patch(89);
+                play(false);
+                note(plays() == program);           // what the project has, given again with its first block
+                play(false);
+                const mac::String name("90");
+                const AUPreset same{89, name.get()};
+                note(t.AudioUnitSetProperty(shown_unit, 36, 0, 0, &same, sizeof(same)) == 0);
+                play(false);
+                note(plays() == 933);               // chosen in the host's menu of presets, the song standing
+            }
+            close_view();
+            CloseUnit(t, shown_unit);
+            shown_unit = nullptr;
+            Report(steps == "111111111", "NP/R-42 AU: 90 and %d by the window's arrows with no block between - %d, with 90's value back, too; a lane at 90 plays 90; 90 chosen and not passed on, "
+                   "a project of %d over 90: a lane at 90 plays 90; the project's own Patch given again with its first block leaves %d, 90 in the host's menu of presets plays 90 (%s)",
+                   program, program, program, program, steps.c_str());
         }
         m.Send<void>(host_window, "close");
         if (factory != nullptr) m.Send<void>(factory, "release");
