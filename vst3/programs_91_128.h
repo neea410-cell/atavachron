@@ -398,15 +398,17 @@ constexpr bool Right(const Preset& preset) {
     return lines > 0;
 }
 
-/// The first program whose entry is not as the head of this file says, or stands before the entry above it; 0: none.
+/// The first program whose entry is not as the head of this file says, or stands before the entry above it; kNoneWrong: there is
+/// none - a number nobody types, as 0 is one a slip of the hand may.
+constexpr int kNoneWrong = -999999;
 constexpr int FirstWrong() {
     int before = 0;
     for (const Preset& preset : kTable) {
         if (preset.program <= before || !Right(preset)) return preset.program;
         before = preset.program;
     }
-    return 0;
+    return kNoneWrong;
 }
-static_assert(FirstWrong() == 0, "an entry of programs 91 .. 128 is wrong: the program is the number that is not 0");
+static_assert(FirstWrong() == kNoneWrong, "an entry of programs 91 .. 128 is wrong: the program is the first number");
 
 }  // namespace programs
