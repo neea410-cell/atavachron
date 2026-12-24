@@ -14999,7 +14999,7 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
 void CheckNewList(Module& module, HostContext& host, const Paths& paths) {
     const char* names[5] = {"compact", "wide", "matrix", "modern", "vintage"};
     const auto listed = PresentPrograms(true);
-    if (!EnoughPrograms(listed, 3, "NP the window")) return;
+    if (!EnoughPrograms(listed, 5, "NP the window")) return;
     const std::size_t half = (listed.size() - 1) / 2;
     const int first = listed.front(), second = listed[1], middle = listed[half], below = listed[half + 1], last = listed.back();
     int right = 0;

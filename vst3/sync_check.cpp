@@ -1978,7 +1978,7 @@ int main(int count, char** arguments) {
                     && said.own.size() == present.size() ? 1 : 0;
             }
         }
-        Report(back == kProjects && again == kProjects && known == kProjects && tails == kProjects && largest == 180 && crowded > 100 && crowded_own == crowded,
+        Report(back == kProjects && again == kProjects && known == kProjects && tails == kProjects && largest == 180 && crowded > 5 * static_cast<int>(present.size()) && crowded_own == crowded,
                "NP %d projects with any presets edited, on the other side and at Morph's ends: read back as written (%d), the same bytes again (%d); what 0.7 reads "
                "has only numbers it knows, each once, at most %d of 180 (%d); NP01 only with a new preset (%d); with all %zu edited and a new one playing 931 stands in and "
                "its own edit is NP01's (%d/%d)", kProjects, back, again, largest, known, tails, 180 + present.size(), crowded_own, crowded);
