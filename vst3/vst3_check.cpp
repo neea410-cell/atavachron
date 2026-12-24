@@ -13611,11 +13611,16 @@ void CheckTabs(Module& module, HostContext& host, const Paths& paths) {
                 press(child, at.cell(4, 5));            // and the pan of tap 5
                 const Picture edited = shown(child);
                 const bool follows = !lit(edited, at.lock_value(0)) && lit(edited, at.lock_tap(1)) && !lit(edited, at.lock_tap(4)) && lit(edited, at.cell(0, 2));
-                press(child, at.randomize());
-                const ud::Patch now = design();
-                const bool heeded = RowsOf(now.band[1]) == RowsOf(open_patch.band[1]) && now.band[4].pan == open_patch.band[4].pan
-                    && now.band[0].time_ms != open_patch.band[0].time_ms;
-                window.Undo();
+                // Now and then chance leaves tap 1's time where it was, on its grid: a few turns, the locks held in each.
+                bool heeded = true, moved = false;
+                for (int turn = 0; turn < 8 && !moved; ++turn) {
+                    press(child, at.randomize());
+                    const ud::Patch now = design();
+                    heeded = heeded && RowsOf(now.band[1]) == RowsOf(open_patch.band[1]) && now.band[4].pan == open_patch.band[4].pan;
+                    moved = now.band[0].time_ms != open_patch.band[0].time_ms;
+                    window.Undo();
+                }
+                heeded = heeded && moved;
                 press(child, at.lock_tap(1));           // and let go by the strip: gone from the table
                 const bool returns = !lit(shown(child), at.cell(0, 2));
                 press(child, at.unlock_all());
