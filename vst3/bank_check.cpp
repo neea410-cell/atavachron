@@ -40,7 +40,7 @@ void Environment(const char* name, const fs::path& path) {
 #endif
 }
 
-constexpr int u1 = kFactoryPlaces, u7 = kFactoryPlaces + 6, u15 = kFactoryPlaces + 14, u90 = kPlaces - 1;
+constexpr int u1 = kUserFirst, u7 = kUserFirst + 6, u15 = kUserFirst + 14, u90 = kPlaces - 1;
 
 bool Change(const fs::path& path, int slot, const wchar_t* name, BankResult& result) {
     UserBank bank;
