@@ -14507,6 +14507,7 @@ int main(int count, char** arguments) {
         CheckOddCalls(module, host);
         CheckWindow(module, host, paths);
         CheckEditor(module, host, paths);
+        CheckNewList(module, host, paths);
         CheckUserPatches(module, host, paths);
         CheckTempo(module, host, paths);
         CheckSyncMenu(module, host, paths);

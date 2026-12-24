@@ -1947,6 +1947,32 @@ int main(int count, char** arguments) {
             ++wrongs;
             wrong += read_state(bytes, got) && same_kept(got, plain) ? 1 : 0;
         }
+        {
+            // The other side and Morph's ends named where there are none, or others than the one that stands in.
+            Kept alone;
+            alone.choice = Choice{44, 1};
+            alone.place = kFactoryPlaces;
+            alone.edited_places = {alone.place};
+            alone.edited_patches = {FactoryPatch(alone.place)};
+            alone.edited_tempos = {FactoryTempo(alone.place)};
+            Kept beside = alone;
+            beside.compare.other.place = 44;
+            beside.compare.other.patch = FactoryPatch(44);
+            for (ud::ControlSetting& control : beside.compare.other.control) control.band = 1;
+            for (const Kept* one : {&alone, &beside}) {
+                const auto state = StateOf(*one);
+                const std::size_t tail = numbers_in(state).settings_end;
+                Kept as_before;
+                read_state({state.begin(), state.begin() + static_cast<std::ptrdiff_t>(tail)}, as_before);
+                for (const std::size_t at : {20u, 24u, 28u}) {
+                    auto bytes = state;
+                    PutNumber(bytes.data() + tail + at, 2092);
+                    Kept got;
+                    ++wrongs;
+                    wrong += read_state(bytes, got) && same_kept(got, as_before) ? 1 : 0;
+                }
+            }
+        }
         for (int index = 0; index < kDamaged; ++index) {
             auto bytes = whole;
             const int many = 1 + draw(4);
