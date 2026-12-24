@@ -17,6 +17,7 @@
 #include <iterator>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -122,13 +123,14 @@ struct MemoryStream {
 };
 
 /// A host's component handler that counts what the plug-in says has changed in the project (IComponentHandler2::
-/// setDirty) and that the CCs' table has (M14), and writes down what it is told of Expression - "[", each value, "]" -; other
-/// edits and restarts it takes and forgets.
+/// setDirty) and that the CCs' table has (M14), and writes down what it is told of Expression - "[", each value, "]" - and of
+/// Patch and Patch 91-128 - "P" and "N" with the step -; other edits and restarts it takes and forgets.
 struct DirtyCounter {
     Face face, second;
     int dirty = 0;
     int midi = 0;                                   // restartComponent(kMidiCCAssignmentChanged)
     std::string pedal;                              // beginEdit, performEdit and endEdit of Expression
+    std::string presets;                            // performEdit of Patch and of Patch 91-128
     DirtyCounter() : face{&kTable, this}, second{&kSecondTable, this} {}
     Steinberg_Vst_IComponentHandler* AsHandler() { return reinterpret_cast<Steinberg_Vst_IComponentHandler*>(&face); }
     static DirtyCounter& Self(void* face) { return *static_cast<DirtyCounter*>(static_cast<Face*>(face)->self); }
@@ -156,6 +158,8 @@ struct DirtyCounter {
         char text[32];
         std::snprintf(text, sizeof(text), "%.3f", value);
         if (id == kExpressionParameter) Self(face).pedal += text;
+        if (id == kPatchParameter) Self(face).presets += " P" + std::to_string(StepOf(value));
+        if (id == kNewPatchParameter) Self(face).presets += " N" + std::to_string(NewStepOf(value));
         return Steinberg_kResultOk;
     }
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE Restart(void* face, Steinberg_int32 flags) {
@@ -178,6 +182,12 @@ const Steinberg_Vst_IComponentHandler2Vtbl DirtyCounter::kSecondTable = {&Query,
 void Attach(Plugin& plugin, DirtyCounter& counter) {
     Face face{nullptr, &plugin};
     Plugin::SetComponentHandler(&face, counter.AsHandler());
+}
+
+/// ... and taken from it again: the handler goes before the plug-in does.
+void LetGoOf(Plugin& plugin) {
+    Face face{nullptr, &plugin};
+    Plugin::SetComponentHandler(&face, nullptr);
 }
 
 /// The window's view as a project keeps it (the controller's state), and given back.
@@ -347,7 +357,7 @@ int main(int count, char** arguments) {
         Report(all, "the check's own bank written: U1 eight lines in ms, U2 712's loop at 100 BPM, U3 a quarter triplet, U4 mixed");
     }
     auto plugin = std::make_unique<Plugin>();
-    const int user1 = kFactoryPlaces, user2 = kFactoryPlaces + 1, user3 = kFactoryPlaces + 2, user4 = kFactoryPlaces + 3;
+    const int user1 = kUserFirst, user2 = kUserFirst + 1, user3 = kUserFirst + 2, user4 = kUserFirst + 3;
     const auto load = [&](int place) {
         plugin->LoadPresetInWindow(place);
         plugin->EndStep();
@@ -739,7 +749,7 @@ int main(int count, char** arguments) {
             applied = change.lines > 0 && plugin->edited(holdsworth) && AnyNote(plugin->tempo_view(holdsworth));
             const Tempo with_notes = plugin->tempo_view(holdsworth);
             const ud::Patch with_patch = plugin->patch_view(holdsworth);
-            const int slot = kFactoryPlaces + 9;
+            const int slot = kUserFirst + 9;
             saved = plugin->SaveInWindow(holdsworth, slot, L"In time") && plugin->user_used(slot)
                 && SameTempo(plugin->StoredTempo(slot), with_notes) && SamePatch(plugin->Stored(slot), with_patch);
             load(holdsworth);
@@ -860,7 +870,7 @@ int main(int count, char** arguments) {
         fs::create_directories(other_bank.parent_path());
         fs::remove(other_bank);
         fs::remove(fs::path(other_bank.string() + ".bak"));
-        const int u1 = kFactoryPlaces, u7 = kFactoryPlaces + 6, u15 = kFactoryPlaces + 14;
+        const int u1 = kUserFirst, u7 = kUserFirst + 6, u15 = kUserFirst + 14;
         {
             UserBank written;
             bool known = false;
@@ -1067,7 +1077,7 @@ int main(int count, char** arguments) {
     {
         auto saver = std::make_unique<Plugin>();
         const int rhythm = PlaceOfNumber(732);
-        const int u5 = kFactoryPlaces + 4;
+        const int u5 = kUserFirst + 4;
         struct Step {
             float position;
             double wholes;
@@ -1132,7 +1142,7 @@ int main(int count, char** arguments) {
     // the slot from the bank. R-30: what Expression does by its marks counts as what the macros do. R-32: a note halved to fit
     // the memory and moved by Delay Time is kept as the note that plays: the slot follows another tempo.
     {
-        const int rhythm = PlaceOfNumber(732), slot = kFactoryPlaces + 5;
+        const int rhythm = PlaceOfNumber(732), slot = kUserFirst + 5;
         const int fourth = NoteOfFraction(1, 4), eighth = NoteOfFraction(1, 8), sixteenth = NoteOfFraction(1, 16);
         struct Setup {
             int note = 0;                           // line 5's TIME ...
@@ -1533,7 +1543,7 @@ int main(int count, char** arguments) {
             with += any && !IsUser(place) ? 1 : 0;
             users += any && IsUser(place) ? 1 : 0;
         }
-        const int rhythm = PlaceOfNumber(712), chorus = PlaceOfNumber(11), u8 = kFactoryPlaces + 7;
+        const int rhythm = PlaceOfNumber(712), chorus = PlaceOfNumber(11), u8 = kUserFirst + 7;
         const auto marks = [&](int place) { return pedal->expression_plan(place).marks; };
         pedal->LoadPresetInWindow(rhythm);
         pedal->EndStep();
@@ -1578,7 +1588,7 @@ int main(int count, char** arguments) {
     // change on: the memory held the groups otherwise than the file gives them back.
     {
         auto writer = std::make_unique<Plugin>();
-        const int u9 = kFactoryPlaces + 8;
+        const int u9 = kUserFirst + 8;
         int right = 0;
         std::string refused;
         for (int place = 0; place < kFactoryPlaces; ++place) {
@@ -1616,7 +1626,7 @@ int main(int count, char** arguments) {
         const auto has = [](const std::vector<unsigned char>& bytes, const char* name) {
             return std::search(bytes.begin(), bytes.end(), name, name + 4) != bytes.end();
         };
-        const int rhythm = PlaceOfNumber(712), chorus = PlaceOfNumber(11), u3 = kFactoryPlaces + 2;
+        const int rhythm = PlaceOfNumber(712), chorus = PlaceOfNumber(11), u3 = kUserFirst + 2;
         Kept none;
         none.place = rhythm;
         const auto plain = write(none);
@@ -1694,6 +1704,582 @@ int main(int count, char** arguments) {
                "R-35 a project with two presets marked (%d): EP01's count 999, 4294967295, 3, 1 or 0 (%d/5), a record not known behind it or before it "
                "(%d/2) - the preset that plays has its marks, no other gets them; presets marked:%s",
                found_length && marked_places(whole, true), damaged, unknown, spread.c_str());
+    }
+
+    // ---- NP: the presets of programs 91 .. 128 (the author's decision 27 and his answer of 24.12.2026) ---------------------------
+    // The table: each entry comes to a patch the pedal plays as it is - through the bytes of a project, too -, its notes are of the
+    // list, no line of it carries an EXP mark, its number and place find each other, and the browser's kinds are its own.
+    {
+        int plays = 0, numbers = 0, tagged = 0, presets = 0;
+        std::string wrong;
+        for (int place = kFactoryPlaces; place < kUserFirst; ++place) {
+            const programs::Preset* preset = NewPreset(place);
+            if (preset == nullptr) continue;
+            ++presets;
+            const ud::Patch& patch = FactoryPatch(place);
+            const Tempo tempo = FactoryTempo(place);
+            unsigned char bytes[kPatchBytes + kTempoBytes] = {};
+            PutPatch(bytes, patch);
+            PutTempo(bytes + kPatchBytes, tempo);
+            int lines = 0, on = 0;
+            for (const programs::Line& line : preset->lines) lines += line.line != 0 ? 1 : 0;
+            for (const ud::BandParams& band : patch.band) on += band.on ? 1 : 0;
+            const bool good = SamePatch(Sane(patch), patch) && SamePatch(TakePatch(bytes, place), patch) && SameTempo(TakeTempo(bytes + kPatchBytes), tempo)
+                && lines == on && lines > 0 && tempo.bpm == preset->bpm;
+            plays += good ? 1 : 0;
+            if (!good) wrong += " " + std::to_string(preset->program);
+            numbers += preset->program == place + 1 && NumberOf(place) == 2000 + preset->program && PlaceOfNumber(2000 + preset->program) == place
+                && std::string(NameOf(place)) == preset->name && FirstMarks(place, 0) == 0 && MacroName(1, place) == std::wstring(L"Delay Time") ? 1 : 0;
+            tagged += PresetLibrary::Types(place, L"reverb chorus delay") == preset->kind ? 1 : 0;
+        }
+        Report(presets > 0 && plays == presets && numbers == presets && tagged == presets && PlaceOfNumber(2090) < 0 && PlaceOfNumber(2129) < 0 && PlaceOfNumber(91) < 0,
+               "NP the table: %d presets, each a patch the pedal and a project keep as it is (%d), found by its number, no marks EXP (%d), its kinds the browser's (%d)%s%s",
+               presets, plays, numbers, tagged, wrong.empty() ? "" : " - not:", wrong.c_str());
+    }
+
+    // What a project says of its presets, read by this check's own means: the numbers where 0.7 reads, and NP01's.
+    struct Numbers {
+        std::vector<int> main, main_names, own;
+        int head = 0, other = 0, pin[2] = {0, 0}, stand_in = 0, playing = 0;
+        std::size_t settings_end = 0;
+        bool tail = false;
+    };
+    const auto numbers_in = [](const std::vector<unsigned char>& state) {
+        Numbers found;
+        const auto number = [&](std::size_t at) { return at + 4 <= state.size() ? TakeNumber(state.data() + at) : 0u; };
+        found.head = static_cast<int>(number(8));
+        std::size_t at = 28 + 20 * 8;
+        for (std::vector<int>* list : {&found.main, &found.main_names}) {
+            const std::size_t record = number(at), many = number(at + 4);
+            for (std::size_t index = 0; index < many; ++index) list->push_back(static_cast<int>(number(at + 8 + index * record)));
+            at += 8 + record * many;
+        }
+        const std::size_t settings = at + 8;
+        found.settings_end = at + 4 + number(at);
+        if (found.settings_end >= settings + 604 && std::memcmp(state.data() + settings, "AB01", 4) == 0) found.other = static_cast<int>(number(settings + 36));
+        if (found.settings_end >= settings + 604 + 1224 && std::memcmp(state.data() + settings + 604, "MR01", 4) == 0) {
+            for (int end = 0; end < 2; ++end) found.pin[end] = static_cast<int>(number(settings + 604 + 16 + static_cast<std::size_t>(end) * 604 + 36));
+        }
+        if (found.settings_end + 8 <= state.size() && std::memcmp(state.data() + found.settings_end, "NP01", 4) == 0) {
+            found.tail = true;
+            const std::size_t tail = found.settings_end + 8;
+            found.stand_in = static_cast<int>(number(tail));
+            found.playing = static_cast<int>(number(tail + 4));
+            for (std::uint32_t index = 0; index < number(tail + 28); ++index) found.own.push_back(static_cast<int>(number(tail + 32 + index * 404)));
+        }
+        return found;
+    };
+    const auto known_before = [](int number) { return ud::PedalPlace(ud::kPedalPatches, number) >= 0 || (number > 1000 && number <= 1090); };
+    const auto read_state = [](const std::vector<unsigned char>& bytes, Kept& kept) {
+        MemoryStream stream;
+        stream.bytes = bytes;
+        return ReadState(&stream.face, kept);
+    };
+    const auto same_kept = [](const Kept& one, const Kept& other) {
+        const auto edits = [](const Kept& kept) {
+            std::vector<std::pair<int, std::size_t>> list;
+            for (std::size_t index = 0; index < kept.edited_places.size(); ++index) list.push_back({kept.edited_places[index], index});
+            std::sort(list.begin(), list.end());
+            return list;
+        };
+        const auto a = edits(one), b = edits(other);
+        bool same = one.place == other.place && one.choice == other.choice && one.scene == other.scene && a.size() == b.size() && one.sync == other.sync
+            && SameSound(one.compare.other, other.compare.other) && SameSound(one.compare.morph.pin[0], other.compare.morph.pin[0])
+            && SameSound(one.compare.morph.pin[1], other.compare.morph.pin[1])
+            && std::equal(one.expression_marks, one.expression_marks + kPlaces, other.expression_marks) && one.named_places == other.named_places;
+        for (std::size_t index = 0; same && index < a.size(); ++index) {
+            same = a[index].first == b[index].first && SamePatch(one.edited_patches[a[index].second], other.edited_patches[b[index].second])
+                && SameTempo(one.edited_tempos[a[index].second], other.edited_tempos[b[index].second]);
+        }
+        return same;
+    };
+    std::uint32_t seed = 20261225u;
+    const auto draw = [&](int below) {
+        seed = seed * 1664525u + 1013904223u;
+        return static_cast<int>((seed >> 8) % static_cast<std::uint32_t>(below));
+    };
+    // A project out of the plug-in's own patches: `most` - how many of a hundred places are edited, 100 every one.
+    const auto drawn_project = [&](int most) {
+        const auto some_patch = [&]() {
+            ud::Patch patch = FactoryPatch(draw(kUserFirst));
+            patch.effect_level = static_cast<float>(1 + draw(99)) / 10.0f;
+            return Sane(patch);
+        };
+        const auto some_tempo = [&]() {
+            Tempo tempo = FactoryTempo(draw(kUserFirst));
+            tempo.bpm = static_cast<float>(60 + draw(100));
+            return tempo;
+        };
+        Kept kept;
+        kept.choice = Choice{draw(kPatchSteps), draw(3) == 0 ? 0 : 1 + draw(kNewPlaces)};
+        kept.place = kept.choice.Place();
+        const int under = PlaceOfStep(kept.choice.step);
+        for (int place = 0; place < kPlaces; ++place) {
+            const bool always = (IsUser(place) && place == under) || (IsNew(place) && place == kept.place);
+            if (draw(100) >= most && !always) continue;
+            kept.edited_places.push_back(place);
+            kept.edited_patches.push_back(some_patch());
+            kept.edited_tempos.push_back(some_tempo());
+            if (IsUser(place)) {
+                kept.named_places.push_back(place);
+                kept.names.push_back(L"Slot " + std::to_wstring(UserIndex(place) + 1));
+            }
+        }
+        const auto slot = [&](SoundSlot& sound) {
+            if (draw(3) == 0) return;
+            sound.place = draw(kPlaces);
+            sound.patch = some_patch();
+            sound.tempo = some_tempo();
+            for (ud::ControlSetting& control : sound.control) {
+                control.band = 1;
+                control.minimum = 0.0f;
+                control.maximum = 10.0f;
+            }
+        };
+        slot(kept.compare.other);
+        slot(kept.compare.morph.pin[0]);
+        slot(kept.compare.morph.pin[1]);
+        kept.scene = draw(8) == 0 ? 1 + draw(kShowCount) : 0;
+        if (draw(2) == 0) kept.expression_marks[draw(kPlaces)] = static_cast<std::uint16_t>(kMarksOwn | 1u << draw(7));
+        return kept;
+    };
+    const auto has_new = [](const Kept& kept) {
+        bool any = kept.choice.program != 0 || IsNew(kept.compare.other.place) || IsNew(kept.compare.morph.pin[0].place) || IsNew(kept.compare.morph.pin[1].place);
+        for (const int place : kept.edited_places) any = any || IsNew(place);
+        return any;
+    };
+    {
+        // 4000 projects, a quarter of them with every preset edited: read back they are what was written, byte for byte again; the part
+        // 0.7 reads has numbers it knows, each once and no more than its 180; without a new preset there is no NP01.
+        constexpr int kProjects = 4000;
+        int back = 0, again = 0, known = 0, tails = 0, largest = 0, crowded = 0, crowded_own = 0;
+        for (int index = 0; index < kProjects; ++index) {
+            const int most = index % 4 == 0 ? 100 : index % 4 == 1 ? 90 : index % 4 == 2 ? 5 : 0;
+            const Kept kept = drawn_project(most);
+            const auto bytes = StateOf(kept);
+            Kept got;
+            back += read_state(bytes, got) && same_kept(kept, got) ? 1 : 0;
+            again += StateOf(got) == bytes ? 1 : 0;
+            const Numbers said = numbers_in(bytes);
+            auto once = said.main;
+            std::sort(once.begin(), once.end());
+            const bool each_once = std::adjacent_find(once.begin(), once.end()) == once.end();
+            const bool all_known = std::all_of(once.begin(), once.end(), known_before) && known_before(said.head)
+                && std::all_of(said.main_names.begin(), said.main_names.end(), known_before) && (said.other == 0 || known_before(said.other))
+                && (said.pin[0] == 0 || known_before(said.pin[0])) && (said.pin[1] == 0 || known_before(said.pin[1]));
+            const bool there = !IsNew(kept.place) || std::binary_search(once.begin(), once.end(), said.head);
+            known += each_once && all_known && there && once.size() <= 180 ? 1 : 0;
+            largest = std::max(largest, static_cast<int>(once.size()));
+            tails += said.tail == has_new(kept) && (said.tail || said.settings_end == bytes.size()) ? 1 : 0;
+            if (most == 100 && IsNew(kept.place)) {
+                ++crowded;
+                crowded_own += said.stand_in == 931 && said.head == 931 && std::count(said.own.begin(), said.own.end(), 931) == 1
+                    && static_cast<int>(said.own.size()) == kNewPlaces ? 1 : 0;
+            }
+        }
+        Report(back == kProjects && again == kProjects && known == kProjects && tails == kProjects && largest == 180 && crowded > 100 && crowded_own == crowded,
+               "NP %d projects with any presets edited, on the other side and at Morph's ends: read back as written (%d), the same bytes again (%d); what 0.7 reads "
+               "has only numbers it knows, each once, at most %d of 180 (%d); NP01 only with a new preset (%d); with all 218 edited and a new one playing 931 stands in and "
+               "its own edit is NP01's (%d/%d)", kProjects, back, again, largest, known, tails, crowded_own, crowded);
+    }
+    {
+        // Which number stands in: 931, or with it edited the next of the eight, or any with no pedal and no tail of its own.
+        std::string order;
+        Kept kept;
+        kept.choice = Choice{0, 1};
+        kept.place = kept.choice.Place();
+        const auto edit = [&](int place) {
+            kept.edited_places.push_back(place);
+            kept.edited_patches.push_back(FactoryPatch(place));
+            kept.edited_tempos.push_back(Tempo{});
+        };
+        edit(kept.place);
+        for (int round = 0; round < 8; ++round) {
+            const int number = numbers_in(StateOf(kept)).stand_in;
+            order += " " + std::to_string(number);
+            edit(PlaceOfNumber(number));
+        }
+        int plain = 0, others = 0;
+        for (;; ++others) {
+            const int number = numbers_in(StateOf(kept)).stand_in, place = PlaceOfNumber(number);
+            if (std::count(kept.edited_places.begin(), kept.edited_places.end(), place) != 0) break;
+            plain += ExpressionDefaultOf(number) == nullptr && !TailProgram(place) ? 1 : 0;
+            edit(place);
+        }
+        Kept playing;                               // the stand-in for the other side alone is not the preset that plays itself
+        playing.choice = Choice{StepOfPlace(PlaceOfNumber(931)), 0};
+        playing.place = PlaceOfNumber(931);
+        playing.compare.other.place = kFactoryPlaces;
+        playing.compare.other.patch = FactoryPatch(kFactoryPlaces);
+        for (ud::ControlSetting& control : playing.compare.other.control) control.band = 1;
+        const Numbers beside = numbers_in(StateOf(playing));
+        Report(order == " 931 932 933 922 923 921 912 913" && others > 40 && plain == others && beside.head == 931 && beside.stand_in == 932 && beside.other == 932 && beside.playing == 0,
+               "NP what stands in, as one after the other is edited:%s, then %d more, none with a pedal or a tail (%d); 931 playing itself, 932 for the other side (%d)",
+               order.c_str(), others, plain, beside.stand_in);
+    }
+    {
+        // A tail that is cut or damaged: the project opens as 0.7 reads it, or as what the tail still says - never refused, never a place that
+        // is not there or a value the pedal cannot play. Cut at every byte, and each of its numbers put wrong: as 0.7 reads it.
+        int cut = 0, cuts = 0, opened = 0, sane = 0, damaged = 0, wrong = 0, wrongs = 0;
+        constexpr int kDamaged = 20000;
+        const Kept kept = [&] {
+            for (;;) {
+                Kept drawn = drawn_project(90);
+                if (IsNew(drawn.place) && IsNew(drawn.compare.other.place) && IsNew(drawn.compare.morph.pin[1].place)) return drawn;
+            }
+        }();
+        const auto whole = StateOf(kept);
+        const std::size_t end = numbers_in(whole).settings_end;
+        const std::vector<unsigned char> without(whole.begin(), whole.begin() + static_cast<std::ptrdiff_t>(end));
+        Kept plain;
+        read_state(without, plain);
+        for (std::size_t length = end; length < whole.size(); length += length < end + 64 ? 1 : 97) {
+            Kept got;
+            ++cuts;
+            cut += read_state({whole.begin(), whole.begin() + static_cast<std::ptrdiff_t>(length)}, got) && same_kept(got, plain) ? 1 : 0;
+        }
+        for (const std::pair<std::size_t, std::uint32_t>& put : std::initializer_list<std::pair<std::size_t, std::uint32_t>>{
+                 {0, 0x3130504Eu ^ 1u}, {4, 0}, {4, 31}, {4, 0xFFFFFFFFu}, {8, 611}, {8, 999}, {8, 0}, {8, 1001}, {8, 2091}, {12, 45}, {12, 2090}, {12, 2129}, {12, 0xFFFFFFFFu},
+                 {16, 0}, {16, 2092}, {16, 999}, {20, 45}, {20, 1001}, {28, 931}, {32, 403}, {32, 0}, {32, 65537}, {36, 40}, {36, 0xFFFFFFFFu}}) {
+            auto bytes = whole;
+            PutNumber(bytes.data() + end + put.first, put.second);
+            Kept got;
+            ++wrongs;
+            wrong += read_state(bytes, got) && same_kept(got, plain) ? 1 : 0;
+        }
+        for (int index = 0; index < kDamaged; ++index) {
+            auto bytes = whole;
+            const int many = 1 + draw(4);
+            for (int flip = 0; flip < many; ++flip) {
+                const std::size_t span = draw(2) == 0 ? 40 : bytes.size() - end;
+                bytes[end + static_cast<std::size_t>(draw(static_cast<int>(span)))] = static_cast<unsigned char>(draw(256));
+            }
+            Kept got;
+            opened += read_state(bytes, got) ? 1 : 0;
+            bool good = HasPreset(got.place) && got.choice.Place() == got.place && got.edited_places.size() == got.edited_patches.size()
+                && got.edited_places.size() == got.edited_tempos.size() && (got.compare.other.place < 0 || HasPreset(got.compare.other.place));
+            for (std::size_t at = 0; good && at < got.edited_places.size(); ++at) {
+                good = HasPreset(got.edited_places[at]) && SamePatch(Sane(got.edited_patches[at]), got.edited_patches[at])
+                    && SameTempo(SaneTempo(got.edited_tempos[at]), got.edited_tempos[at]);
+            }
+            sane += good ? 1 : 0;
+            damaged += same_kept(got, kept) ? 0 : 1;
+        }
+        Report(cut == cuts && wrong == wrongs && opened == kDamaged && sane == kDamaged && damaged > kDamaged / 4,
+               "NP NP01 cut short at %d places (%d) or with a number that cannot be (%d/%d): the project as 0.7 reads it; damaged at random %d times (%d changed what is read): "
+               "always opened (%d), only places and values there are (%d)", cuts, cut, wrong, wrongs, kDamaged, damaged, opened, sane);
+    }
+    {
+        // A program this version does not have - taken out since, or of a later one: it plays on in its stand-in; a lane, MIDI and the arrows
+        // find nothing there; and a project that has the empty program's number in Patch 91-128 keeps it.
+        const int place = kFactoryPlaces + 12;      // 103
+        Kept kept;
+        kept.choice = Choice{44, 13};
+        kept.place = place;
+        kept.edited_places = {place};
+        kept.edited_patches = {FactoryPatch(place)};
+        kept.edited_tempos = {FactoryTempo(place)};
+        const auto bytes = StateOf(kept);
+        const ud::Patch was = FactoryPatch(place);
+        empty_for_check[place] = true;
+        Kept got;
+        const bool opened = read_state(bytes, got) && got.place == PlaceOfNumber(931) && got.choice == (Choice{StepOfPlace(PlaceOfNumber(931)), 0})
+            && got.edited_places == std::vector<int>{got.place} && SamePatch(got.edited_patches[0], was);
+        const bool nothing = PlaceOfNumber(2103) < 0 && PlaceOfProgramChange(0, 102) < 0 && PlaceOfPresetCc(kFactoryByCcParameter, 102.0 / 127.0) < 0
+            && (Choice{44, 13}).Place() == 44 && StepPlace(place - 1, 1) == place + 1 && StepPlace(place + 1, -1) == place - 1;
+        auto plugin = std::make_unique<Plugin>();
+        const bool named = plugin->ProgramName(102) == L"103 (empty)";
+        plugin->LoadPresetInWindow(place);
+        plugin->EndStep();
+        const bool stays = plugin->shown_place() == 0 && !plugin->CanUndo();
+        PresetLibrary library;
+        library.Build(*plugin, false);
+        const bool not_listed = library.count == kPlaces - 1 && library.Index(place) < 0;
+        Kept lane;
+        lane.choice = Choice{44, 13};
+        lane.place = 44;
+        const auto lane_bytes = StateOf(lane);
+        Kept lane_got;
+        const bool lane_kept = read_state(lane_bytes, lane_got) && lane_got.choice == lane.choice && lane_got.place == 44 && numbers_in(lane_bytes).head == NumberOf(44)
+            && numbers_in(lane_bytes).stand_in == 0 && StateOf(lane_got) == lane_bytes;
+        empty_for_check[place] = false;
+        Kept later;
+        const bool later_plays = read_state(lane_bytes, later) && later.place == place && later.choice == lane.choice;
+        Report(opened && nothing && named && stays && not_listed && lane_kept && later_plays,
+               "NP a program that is empty here: a project with it plays its patch on in 931 (%d); MIDI, a lane and the arrows find nothing there (%d), \"103 (empty)\" (%d), "
+               "not loaded, not listed (%d, %d); a lane's value on it is kept (%d), and is the preset once there is one (%d)",
+               opened, nothing, named, stays, not_listed, lane_kept, later_plays);
+    }
+
+    // The window: what the host is told as presets are chosen, taken back and done again. Steps of Patch behind P, of Patch 91-128
+    // behind N. A new preset moves its own parameter alone; the way back Patch - where it is another - and Follow Patch.
+    const int p45 = 44, p91 = kFactoryPlaces, p92 = kFactoryPlaces + 1;
+    const auto choose = [](Plugin& plugin, int place) {
+        plugin.LoadPresetInWindow(place);
+        plugin.EndStep();
+    };
+    const auto ask_parameters = [](Plugin& plugin) {
+        Face face{nullptr, &plugin};
+        for (int index = 0; index < Plugin::GetParameterCount(&face); ++index) {
+            Steinberg_Vst_ParameterInfo info{};
+            Plugin::GetParameterInfo(&face, index, &info);
+        }
+    };
+    {
+        DirtyCounter counter;
+        auto plugin = std::make_unique<Plugin>();
+        Attach(*plugin, counter);
+        ask_parameters(*plugin);
+        choose(*plugin, p45);
+        choose(*plugin, p91);
+        choose(*plugin, p92);
+        choose(*plugin, p45);
+        choose(*plugin, p91);
+        choose(*plugin, user3);
+        const std::string chosen = counter.presets;
+        counter.presets.clear();
+        plugin->Traverse(false);
+        plugin->Traverse(true);
+        plugin->Traverse(false);
+        plugin->Traverse(false);
+        const std::string undone = counter.presets;
+        const bool there = plugin->shown_place() == p45 && plugin->shown_choice() == (Choice{44, 0});
+        Report(chosen == " P44 N1 N2 N0 N1 P92 N0" && undone == " N1 P44 P92 N0 N1 P44 N0" && there,
+               "NP the window tells the host of 45, 91, 92, 45, 91 and U3:%s; Undo, Redo, Undo, Undo:%s - Patch under the new preset put back, too (%d)",
+               chosen.c_str(), undone.c_str(), there);
+    }
+    {
+        // Undo and Redo give the whole project back, a draft of a new preset with it; a preset left loses its draft, as any.
+        auto plugin = std::make_unique<Plugin>();
+        choose(*plugin, p45);
+        std::vector<std::vector<unsigned char>> states = {TakeState(*plugin)};
+        const auto step = [&]() {
+            plugin->EndStep();
+            states.push_back(TakeState(*plugin));
+        };
+        plugin->LoadPresetInWindow(p91);
+        step();
+        plugin->EditInWindow(0, Field::Feedback, 7.0f, true, true);
+        step();
+        plugin->ToggleExpressionMark(4);
+        step();
+        plugin->LoadPresetInWindow(p92);
+        step();
+        const bool draft_gone = !plugin->edited(p91);
+        plugin->LoadPresetInWindow(user2);
+        step();
+        plugin->SelectSide(true);
+        step();
+        plugin->LoadPresetInWindow(p91);
+        step();
+        plugin->SelectSide(false);
+        step();
+        plugin->PinMorph(0);
+        step();
+        plugin->SelectSide(true);
+        step();
+        int back = 0, forth = 0;
+        for (std::size_t at = states.size() - 1; at > 0; --at) {
+            back += plugin->Traverse(false) && TakeState(*plugin) == states[at - 1] ? 1 : 0;
+        }
+        for (std::size_t at = 1; at < states.size(); ++at) {
+            forth += plugin->Traverse(true) && TakeState(*plugin) == states[at] ? 1 : 0;
+        }
+        int opened = 0;
+        for (const auto& state : states) {
+            auto other = std::make_unique<Plugin>();
+            opened += GiveState(*other, state) && TakeState(*other) == state ? 1 : 0;
+        }
+        const Numbers last = numbers_in(states.back());
+        const int steps = static_cast<int>(states.size()) - 1;
+        Report(draft_gone && opened == steps + 1 && last.tail && last.other != 0 && back == steps && forth == steps,
+               "NP %d steps in the window with new presets - an edit and a mark of 91, left and loaded again, both sides of Compare, Morph's A: Undo %d and Redo %d "
+               "give the project back byte for byte, each opens elsewhere as it is (%d/%d); a preset left loses its draft (%d)", steps, back, forth, opened, steps + 1, draft_gone);
+    }
+    {
+        // A user's preset under a new one is in the project as it was when it played: with its patch and name - Follow Patch in another
+        // computer, whose bank has none, plays it.
+        auto plugin = std::make_unique<Plugin>();
+        plugin->SaveInWindow(PlaceOfNumber(722), user2, L"Under it");
+        choose(*plugin, user2);
+        const UserSlot slot = plugin->SavedSlot(user2);
+        choose(*plugin, p91);
+        const auto state = TakeState(*plugin);
+        const Numbers said = numbers_in(state);
+        plugin->ClearInWindow(user2);
+        auto other = std::make_unique<Plugin>();
+        const bool given = GiveState(*other, state) && !other->user_used(user2) && other->shown_place() == p91;
+        Face face{nullptr, other.get()};
+        Plugin::SetParamNormalized(&face, kNewPatchParameter, 0.0);
+        const bool follows = other->shown_place() == user2 && SameDraft(*other, user2, slot.patch, slot.tempo) && other->UserName(user2) == L"Under it";
+        Report(slot.used && std::count(said.main.begin(), said.main.end(), 1002) == 1 && said.main_names == std::vector<int>{1002} && given && follows,
+               "NP U2 under 91 is in the project, its name too (%zu edits, %zu names); opened where the bank has none, Follow Patch plays it (%d, %d)",
+               said.main.size(), said.main_names.size(), given, follows);
+    }
+    {
+        // Each: Host sync switched on moves nothing; saved to a slot, it is the same patch, tempo and notes, and sounds the same; a line of
+        // it let go to milliseconds is no edit's loss - Revert to factory brings the preset back.
+        int still = 0, saved = 0, sounds = 0, reverted = 0, presets = 0;
+        const int u9 = kUserFirst + 8;
+        for (int place = kFactoryPlaces; place < kUserFirst; ++place) {
+            if (!HasPreset(place)) continue;
+            ++presets;
+            auto plugin = std::make_unique<Plugin>();
+            choose(*plugin, place);
+            plugin->SyncInWindow(true);
+            plugin->EndStep();
+            still += !plugin->edited(place) && SameDraft(*plugin, place, FactoryPatch(place), FactoryTempo(place)) ? 1 : 0;
+            plugin->Traverse(false);
+            const bool written = plugin->SaveInWindow(place, u9, L"A new one");
+            const UserSlot slot = plugin->SavedSlot(u9);
+            saved += written && SamePatch(slot.patch, FactoryPatch(place)) && SameTempo(slot.tempo, FactoryTempo(place)) ? 1 : 0;
+            if (place % 5 == 0) {
+                StartSound(*plugin);
+                const auto as_new = AnswerOf(*plugin, 120.0);
+                auto other = std::make_unique<Plugin>();
+                choose(*other, u9);
+                StartSound(*other);
+                sounds += as_new == AnswerOf(*other, 120.0) ? 1 : 0;
+            }
+            plugin->NoteInWindow(0, Field::Time, 0);
+            plugin->EditInWindow(0, Field::Level, 3.0f, true, true);
+            plugin->EndStep();
+            const bool edited = plugin->edited(place);
+            plugin->RevertInWindow(place);
+            plugin->EndStep();
+            reverted += edited && !plugin->edited(place) && SameDraft(*plugin, place, FactoryPatch(place), FactoryTempo(place)) ? 1 : 0;
+            plugin->ClearInWindow(u9);
+        }
+        Report(still == presets && saved == presets && sounds == 8 && reverted == presets,
+               "NP each new preset: Host sync switched on moves no line of it (%d/%d); saved to U9 with its tempo and notes (%d), the same sound (%d/8 heard); edited and "
+               "reverted (%d)", still, presets, saved, sounds, reverted);
+    }
+    {
+        // A host without the parameter - an Audio Unit's -, whose window tells it only of Patch: what is chosen plays at once; Patch's value
+        // on its way back does not undo a new preset chosen since, a lane of Patch in a song that rolls does, the window with it.
+        DirtyCounter counter;
+        auto plugin = std::make_unique<Plugin>();
+        Attach(*plugin, counter);
+        StartSound(*plugin);
+        const auto block = [&](int patch, bool rolling) {
+            struct Point {
+                Face changes, queue;
+                double value;
+            } point;
+            static const auto none = [](void*, const Steinberg_TUID, void**) -> Steinberg_tresult { return Steinberg_kNoInterface; };
+            static const auto one = [](void*) -> Steinberg_uint32 { return 1; };
+            static const Steinberg_Vst_IParamValueQueueVtbl queue_table = {
+                none, one, one, [](void*) -> Steinberg_Vst_ParamID { return kPatchParameter; }, [](void*) -> Steinberg_int32 { return 1; },
+                [](void* face, Steinberg_int32, Steinberg_int32* offset, Steinberg_Vst_ParamValue* value) -> Steinberg_tresult {
+                    *offset = 0;
+                    *value = static_cast<Point*>(static_cast<Face*>(face)->self)->value;
+                    return Steinberg_kResultOk;
+                },
+                [](void*, Steinberg_int32, Steinberg_Vst_ParamValue, Steinberg_int32*) -> Steinberg_tresult { return Steinberg_kResultFalse; }};
+            static const Steinberg_Vst_IParameterChangesVtbl changes_table = {
+                none, one, one, [](void*) -> Steinberg_int32 { return 1; },
+                [](void* face, Steinberg_int32) -> Steinberg_Vst_IParamValueQueue* {
+                    return reinterpret_cast<Steinberg_Vst_IParamValueQueue*>(&static_cast<Point*>(static_cast<Face*>(face)->self)->queue);
+                },
+                [](void*, const Steinberg_Vst_ParamID*, Steinberg_int32*) -> Steinberg_Vst_IParamValueQueue* { return nullptr; }};
+            point.changes = Face{&changes_table, &point};
+            point.queue = Face{&queue_table, &point};
+            point.value = NormalizedOf(patch);
+            Face face{nullptr, plugin.get()};
+            Steinberg_Vst_ProcessContext context{};
+            context.state = rolling ? Steinberg_Vst_ProcessContext_StatesAndFlags_kPlaying : 0;
+            Steinberg_Vst_ProcessData data{};
+            data.processContext = &context;
+            data.inputParameterChanges = patch < 0 ? nullptr : reinterpret_cast<Steinberg_Vst_IParameterChanges*>(&point.changes);
+            Plugin::Process(&face, &data);
+            plugin->FollowMidiPlace();
+            return numbers_in(TakeState(*plugin)).playing;
+        };
+        choose(*plugin, user3);
+        choose(*plugin, p91);
+        const bool at_once = numbers_in(TakeState(*plugin)).playing == 2091 && plugin->shown_place() == p91;
+        const bool back = block(92, true) == 2091 && plugin->shown_place() == p91;
+        const bool stopped = block(92, false) == 2091;
+        const bool lane = block(92, true) == 0 && plugin->shown_place() == user3;
+        choose(*plugin, p92);
+        const bool another = block(20, false) == 0 && plugin->shown_place() == 20;
+        Report(at_once && back && stopped && lane && another,
+               "NP a host without Patch 91-128, U3 and 91 chosen in the window: 91 at once (%d), and still with U3's value back in the first block of the song (%d) or given "
+               "again while it stands (%d); a lane of Patch at U3 in the song plays U3 (%d), another value in any case (%d) - the window follows",
+               at_once, back, stopped, lane, another);
+        LetGoOf(*plugin);
+    }
+    {
+        // The list: 1..90, 91..128, U1..U90; its filters, kinds and search; a hidden preset only while it plays or has a star, and the arrows
+        // go past it; stars by the preset's own number, kept in the file beside the bank.
+        auto plugin = std::make_unique<Plugin>();
+        PresetLibrary library;
+        plugin->SaveInWindow(0, user2, L"To be found");
+        const auto listed = [&](const wchar_t* query = L"", PresetLibrary::Bank from = PresetLibrary::All, PresetLibrary::Family family = PresetLibrary::Any) {
+            library.query = query;
+            library.bank = from;
+            library.family = family;
+            library.Build(*plugin, false);
+            return std::vector<int>(library.places, library.places + library.count);
+        };
+        const auto all = listed(), factory = listed(L"", PresetLibrary::Factory), legacy = listed(L"", PresetLibrary::Legacy);
+        const bool whole = static_cast<int>(all.size()) == kPlaces && std::is_sorted(all.begin(), all.end()) && factory.size() == 128 && factory.back() == kUserFirst - 1
+            && legacy.size() == 27;
+        const std::vector<int> both = {PlaceOfNumber(111), kFactoryPlaces + 20}, only_91 = {p91}, only_u2 = {user2};
+        const auto auras = static_cast<std::size_t>(std::count_if(std::begin(programs::kTable), std::end(programs::kTable),
+                                                                  [](const programs::Preset& preset) { return std::strstr(preset.name, "Aura") != nullptr; }));
+        const bool searched = listed(L"111") == both && listed(L"91") == only_91 && listed(L"at aura").size() == auras && listed(L"aura 94").size() == 1
+            && listed(L"u91").empty() && listed(L"u2") == only_u2;
+        int kinds = 0;
+        for (const int family : {PresetLibrary::Delay, PresetLibrary::Chorus, PresetLibrary::Reverb, PresetLibrary::Mod, PresetLibrary::Rhythm}) {
+            const auto shown = listed(L"", PresetLibrary::Factory, static_cast<PresetLibrary::Family>(family));
+            int of_table = 0, there = 0;
+            for (const programs::Preset& preset : programs::kTable) of_table += (preset.kind >> family & 1u) != 0 ? 1 : 0;
+            for (const int place : shown) there += IsNew(place) ? 1 : 0;
+            kinds += of_table == there && of_table > 0 ? 1 : 0;
+        }
+        const int old_one = 40;
+        hidden_for_check[old_one] = hidden_for_check[p92] = true;
+        const auto has = [&](int place) {
+            const auto places = listed();
+            return std::count(places.begin(), places.end(), place) != 0;
+        };
+        const bool hidden = !has(old_one) && !has(p92) && StepPlace(old_one - 1, 1) == old_one + 1 && StepPlace(p92 + 1, -1) == p91 && StepPlace(p92 - 1, 1) == p92 + 1
+            && StepPlace(0, -1) == 0 && StepPlace(kPlaces - 1, 1) == kPlaces - 1 && StepPlace(0, kPlaces) == kPlaces - 1 && StepPlace(kPlaces - 1, -kPlaces) == 0;
+        Kept lane;
+        lane.choice = Choice{0, 2};
+        lane.place = p92;
+        const bool called = PlaceOfProgramChange(0, 91) == p92 && PlaceOfNumber(2092) == p92 && lane.choice.Place() == p92;
+        choose(*plugin, p92);
+        const bool playing = has(p92);
+        choose(*plugin, 0);
+        const bool gone = !has(p92);
+        const bool starred = library.SetStar(*plugin, p92, true) && has(p92);
+        const fs::path stars = PresetLibrary::PathFor(*plugin);
+        const auto file = FileOf(stars);
+        PresetLibrary again;
+        const bool kept = file.size() == 8 && TakeNumber(file.data() + 4) == 2092 && again.Load(PresetLibrary::PathFor(*plugin)) && again.star[p92] && !again.star[p91];
+        library.SetStar(*plugin, p92, false);
+        hidden_for_check[old_one] = hidden_for_check[p92] = false;
+        library.Build(*plugin, true);
+        const bool saving = library.count == kUserPlaces && library.places[0] == kUserFirst;
+        fs::remove(stars);
+        plugin->ClearInWindow(user2);
+        Report(whole && searched && kinds == 5 && hidden && called && playing && gone && starred && kept && saving,
+               "NP the list: 218 places in order, Factory 128, Legacy 27 (%d); \"111\" finds the original's 1.1.1 and program 111, \"at aura\" those of the name (%d); the kinds of the table "
+               "(%d/5); a hidden one not there and stepped over (%d), called as ever (%d), there while it plays (%d, %d) or with its star (%d), kept as 2092 (%d); Save as shows "
+               "the 90 slots (%d)", whole, searched, kinds, hidden, called, playing, gone, starred, kept, saving);
+    }
+    {
+        // Two threads move the two values, a million times each: neither loses the other's.
+        ChoiceCell cell;
+        std::thread patch([&] {
+            for (int turn = 1; turn <= 1000000; ++turn) cell.Move([&](Choice choice) { return Choice{turn % kPatchSteps, choice.program}; });
+        });
+        for (int turn = 1; turn <= 1000000; ++turn) cell.Move([&](Choice choice) { return Choice{choice.step, turn % (kNewPlaces + 1)}; });
+        patch.join();
+        Report(cell.Get() == (Choice{1000000 % kPatchSteps, 1000000 % (kNewPlaces + 1)}), "NP Patch and Patch 91-128 moved from two threads: %d and %d, neither lost",
+               cell.Get().step, cell.Get().program);
     }
 
     // ---- M14 (the author's decision 23 of 23.12.2026): the mod wheel let go of Morph - a setting of the instance ----------
