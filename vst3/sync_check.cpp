@@ -2291,10 +2291,12 @@ int main(int count, char** arguments) {
         // plays - in the song and standing, its present value, too -, but the project's own value given again with the first block after
         // it. What was on its way when a project came is no longer awaited (R-42).
         audio_unit_for_check = &DirtyCounter::kTable;
+        now_for_check = 1000000;
         DirtyCounter counter;
         auto plugin = std::make_unique<Plugin>();
         Attach(*plugin, counter);
         StartSound(*plugin);
+        Face face{nullptr, plugin.get()};
         const auto block = [&](int patch, bool rolling) {
             HostBlock host;
             if (patch >= 0) host.Add(kPatchParameter, NormalizedOf(patch));
@@ -2336,12 +2338,15 @@ int main(int count, char** arguments) {
                 block(5, false);
                 if (pending) choose(*plugin, 1);    // told the host, which passes it on no more: a project comes
                 note(GiveState(*plugin, project) && plugin->shown_place() == new_one);
-                note(block(1, rolling) == (rolling ? -1 - 1 : program));
+                now_for_check += 1500;              // the host gives it after a while: to the controller by the wrapper's timer, too
+                Plugin::SetParamNormalized(&face, kPatchParameter, NormalizedOf(1));
+                note(block(1, rolling) == (rolling ? -1 - 1 : program) && plugin->shown_place() == (rolling ? 1 : new_one));
                 note(block(1, false) == -1 - 1);
             }
         }
         LetGoOf(*plugin);
         audio_unit_for_check = nullptr;
+        now_for_check = 0;
         // The same host's handler, but not the wrapper's: a VST3 host. Patch is remembered, whatever comes.
         auto plain = std::make_unique<Plugin>();
         Attach(*plain, counter);
@@ -2401,19 +2406,22 @@ int main(int count, char** arguments) {
         }
         Words between;
         std::atomic<int> heard{0};
+        std::atomic<bool> lost{false};              // a word that did not come in half a minute
         constexpr int kMany = 100000;
         std::thread hearer([&] {
-            for (int next = 0; next < kMany;) {
+            const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            for (int next = 0; next < kMany && !lost.load();) {
                 if (const auto at = between.Find(next % kPatchSteps, 0, 0)) {
                     between.HeardTo(*at);
                     heard.store(++next);
                 } else {
                     std::this_thread::yield();
+                    if (std::chrono::steady_clock::now() > end) lost.store(true);
                 }
             }
         });
-        for (int next = 0; next < kMany; ++next) {
-            while (next - heard.load() > 60) std::this_thread::yield();
+        for (int next = 0; next < kMany && !lost.load(); ++next) {
+            while (next - heard.load() > 60 && !lost.load()) std::this_thread::yield();
             between.Say(next % kPatchSteps, 0);
         }
         hearer.join();
@@ -2536,7 +2544,7 @@ int main(int count, char** arguments) {
                     }));
                     host.AddPoint(id, value);
                     plays.Half(word.half) = word.value;
-                    fresh[word.half] = !word.window && !word.shown && std::count_if(words.begin(), words.end(), [&](const Word& other) {
+                    fresh[word.half] = !drops && !word.window && !word.shown && std::count_if(words.begin(), words.end(), [&](const Word& other) {
                         return other.half == word.half && other.value == word.value;
                     }) == 1;
                 }
@@ -2792,7 +2800,11 @@ int main(int count, char** arguments) {
             }
             return steady && keeps(expected);
         };
+        block(64, {{kPatchParameter, NormalizedOf(7)}});
         block(64, {{kPatchParameter, NormalizedOf(5)}});
+        for (int time = 0; time < 200; ++time) say(5);
+        say(7);                                     // late, after all those
+        note(again_words, both(5));
         note(again_words, repeat(5, 5));
         block(64, {{kFactoryByCcParameter, 30 / 127.0}});
         note(again_words, repeat(5, 30));
@@ -2841,9 +2853,18 @@ int main(int count, char** arguments) {
         block(64, {{kNewPatchParameter, NormalizedOfNewStep(step_of_new(listed_new[2]))}});
         plugin->FollowChoice();
         note(quick_words, keeps(next_new) && plugin->shown_place() == next_new);
+        // What the host tells the controller while the window's choice waits, and then the processor, is from after it: it plays, till that comes.
+        block(64, {{kPatchParameter, NormalizedOf(5)}, {kNewPatchParameter, 0.0}});
+        choose(*plugin, 50);
+        say(63);
+        note(quick_words, both(50));
+        block(64, {{kPatchParameter, NormalizedOf(63)}});
+        note(quick_words, both(63));
+        block(64, {{kPatchParameter, NormalizedOf(50)}});
+        note(quick_words, both(50));
         LetGoOf(*plugin);
         now_for_check = 0;
-        Report(again_words == "111111" && still_words == "11111111" && quick_words == "1111111",
+        Report(again_words == "1111111" && still_words == "11111111" && quick_words == "1111111111",
                "R-38, R-48 a host that says one thing again and again: what MIDI or the window chose since stays shown (%s, the last: told the controller alone, %d samples of sound long); with no "
                "sound the host's own value is shown, the last of many, and what plays when it says that (%s); two presets chosen quickly: the second is kept with the first alone passed on, or an old "
                "word of the host's, a lane's new one outdates it, and a choice after that one is not outdated by those before (%s)", again_words.c_str(), alone, still_words.c_str(), quick_words.c_str());

@@ -6996,7 +6996,7 @@ class Plugin {
         constexpr std::uint64_t kEver = ~std::uint64_t{0} >> 1;
         const std::uint64_t run = Run();
         const auto late = echo_[half].Find(value, NowMs(), kLateMs);
-        const bool plays = value == wanted_.Get().Half(half), on_its_way = told_[half].Last(run, PassedOn()) >= 0;
+        const bool plays = value == wanted_.Get().Half(half);
         if (half == 0 && audio_unit_.load(std::memory_order_relaxed)) {
             if (late) {
                 echo_[0].HeardTo(*late);
@@ -7007,8 +7007,8 @@ class Plugin {
             }
         } else if (late || plays) {
             MayComeBack(half, value);               // and may be said again
-            if (plays && !on_its_way) ahead_[half].Outdate();
-        } else if (!on_its_way && ahead_[half].Last(run, kEver) != value) {
+            if (plays) ahead_[half].Outdate();      // the host is back there
+        } else if (told_[half].Last(run, PassedOn()) < 0 && ahead_[half].Last(run, kEver) != value) {
             ahead_[half].Say(value, run);
         }
         FollowChoice();
