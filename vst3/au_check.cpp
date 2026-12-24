@@ -1008,12 +1008,17 @@ int main(int count, char** arguments) {
             core.AudioUnitSetParameter(back, 0, 0, 0, 44.0f, 0);
             Render(t, back, 4);
             const Bytes after = StateEntry(core, m, TakeState(t, core, m, back), "data");
-            way_back = after.size() == plain.size() && after[8] != 11 && after[8] != static_cast<std::uint8_t>(931 & 0xFF);
+            const auto number = [&](std::size_t at) { return at + 4 <= after.size() ? after[at] | after[at + 1] << 8 | after[at + 2] << 16 | after[at + 3] << 24 : -1; };
+            // 45 is the original's 433. The patch given is 97 without its notes - an edit of it, which the project keeps, as any
+            // preset's that a lane leaves: behind the settings, where 0.7 does not read.
+            const std::size_t tail = plain.size();
+            way_back = after.size() == tail + 8 + 32 + 404 && number(8) == 433 && number(28 + 160 + 4) == 0 && std::memcmp(after.data() + tail, "NP01", 4) == 0
+                && number(tail + 12) == 0 && number(tail + 36) == 1 && number(tail + 40) == 2097;
         }
         CloseUnit(t, back);
         Report(laid_out && plays && kept && way_back,
                "NP AU: a project with program 97 and Patch at 1 (%zu bytes): the patch that stands in for it plays to the bit (%d), Patch shows %.0f, the state saved again the same "
-               "(%d); Patch moved by the host to 45 plays 45, nothing of the new preset left (%d)",
+               "(%d); Patch moved by the host to 45 plays 45, the edit of 97 kept behind the settings (%d)",
                with_tail.size(), plays, static_cast<double>(shown_new) + 1.0, kept, way_back);
     }
 
