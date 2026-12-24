@@ -1474,13 +1474,32 @@ int main(int count, char** arguments) {
                 note(t.AudioUnitSetProperty(shown_unit, 36, 0, 0, &same, sizeof(same)) == 0);
                 play(false);
                 note(plays() == 933);               // chosen in the host's menu of presets, the song standing
+                // The last chosen plays, wherever: the host's 90 waits at the wrapper as the window goes on to the first of the new; and
+                // 90 in the window, that new one, then 90 in the host's menu, some time on and with no block between.
+                patch(88);
+                play(false);
+                patch(89);
+                c.Pump(0.1);
+                arrow(195);
+                note(plays() == program);
+                play(true);
+                note(plays() == program);
+                patch(88);
+                play(false);
+                arrow(195);
+                arrow(195);
+                c.Pump(1.3);
+                note(plays() == program && t.AudioUnitSetProperty(shown_unit, 36, 0, 0, &same, sizeof(same)) == 0);
+                c.Pump(0.1);
+                play(false);
+                note(plays() == 933);
             }
             close_view();
             CloseUnit(t, shown_unit);
             shown_unit = nullptr;
-            Report(steps == "111111111", "NP/R-42 AU: 90 and %d by the window's arrows with no block between - %d, with 90's value back, too; a lane at 90 plays 90; 90 chosen and not passed on, "
-                   "a project of %d over 90: a lane at 90 plays 90; the project's own Patch given again with its first block leaves %d, 90 in the host's menu of presets plays 90 (%s)",
-                   program, program, program, program, steps.c_str());
+            Report(steps == "1111111111111", "NP/R-42 AU: 90 and %d by the window's arrows with no block between - %d, with 90's value back, too; a lane at 90 plays 90; 90 chosen and not passed on, "
+                   "a project of %d over 90: a lane at 90 plays 90; the project's own Patch given again with its first block leaves %d, 90 in the host's menu of presets plays 90; 90 by the host "
+                   "and then %d in the window plays %d, and 90 in the menu after both of them 90, with no block between (%s)", program, program, program, program, program, program, steps.c_str());
         }
         m.Send<void>(host_window, "close");
         if (factory != nullptr) m.Send<void>(factory, "release");

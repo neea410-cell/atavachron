@@ -554,7 +554,9 @@ int main(int count, char** arguments) {
     // They know no such preset and refuse a number they do not know; the project has one they do, with the whole patch (NP01). So each
     // sounds there as here - at its own tempo - also with every preset of the list edited; a project they saved again comes back as
     // it sounded; and Patch is what it was: as many steps, the same values, the same texts.
-    {
+    if (std::size(programs::kTable) < 4) {          // the author may take presets out, but not all of what is checked here (R-52)
+        Report(false, "NP the table has %zu presets of 91 .. 128: a project with four of them is needed here", std::size(programs::kTable));
+    } else {
         const auto chosen = [&](int program, const std::vector<unsigned char>& from) {
             Instance plugin;
             std::vector<unsigned char> state;

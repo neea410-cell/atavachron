@@ -139,6 +139,11 @@ std::vector<int> PresentPrograms(bool listed = false) {
     }
     return present;
 }
+/// A check that wants a few of them says so where the table has fewer; it is never read past its end (R-52).
+bool EnoughPrograms(const std::vector<int>& programs, std::size_t least, const char* check) {
+    if (programs.size() < least) Report(false, "%s wants %zu of the presets of 91 .. 128, there are %zu", check, least, programs.size());
+    return programs.size() >= least;
+}
 /// A program's name, 91 .. 128, as its table has it.
 std::string NewLabelOf(int program) {
     const programs::Preset* preset = programs::Find(program);
@@ -610,7 +615,8 @@ const Steinberg_IBStreamVtbl Stream::kTable = {
     &Stream::Query, &Hold<Stream>, &LetGo<Stream>, &Stream::Read, &Stream::Write, &Stream::Seek, &Stream::Tell,
 };
 
-/// The changes of parameters that come with a block: one value each of up to twelve parameters.
+/// The changes of parameters that come with a block: a queue for each parameter there is, and room to spare. A check that asks
+/// for more has not told the plug-in what it says it has: that is a failure, and said (R-52).
 struct Changes : Counted {
     /// One parameter's values: its holds are counted on the Changes it belongs to.
     struct Queue {
@@ -621,8 +627,9 @@ struct Changes : Counted {
         Steinberg_int32 offsets[128];               // as many as a dense lane brings in a block (0.7: more than 64);
         double values[128];                         // only the first `points` are ever read
     };
+    static constexpr int kQueues = 32;              // the plug-in has 19 parameters
     Face face;
-    Queue queues[16];
+    Queue queues[kQueues];
     int count = 0;
 
     Changes() {
@@ -647,7 +654,10 @@ struct Changes : Counted {
     }
     /// A lane's points in this block (offset, value), in order - a host sends one at each corner of the drawn line too.
     void Line(Steinberg_Vst_ParamID id, const std::vector<std::pair<Steinberg_int32, double>>& line) {
-        if (count < 16 && !line.empty()) {
+        if (count >= kQueues || line.size() > 128) {
+            Report(false, "a check gives the plug-in more than its block holds: %d queues of %d, %zu points of 128", count + 1, kQueues, line.size());
+        }
+        if (count < kQueues && !line.empty()) {
             Queue& queue = queues[count++];
             queue.id = id;
             queue.points = static_cast<int>(std::min<std::size_t>(line.size(), 128));
@@ -5535,7 +5545,8 @@ void CheckUserPatches(Module& module, HostContext& host, const Paths& paths) {
     ClickAt(child, kPreviousX, kTopMiddle);
     Pump(160);
     // The preset before U1 is the last of 91 .. 128 (0.8): Patch stays on U1 under it, and the draft goes as with any other.
-    const int before_u1 = PresentPrograms(true).back();
+    const auto before_the_users = PresentPrograms(true);
+    const int before_u1 = EnoughPrograms(before_the_users, 1, "Recall: U1") ? before_the_users.back() : 0;
     const auto new_shown = [&]() { return controller->lpVtbl->getParamNormalized(controller, kNewPatchParameter); };
     const bool user_away = shown_place() == u1 && new_shown() == NewPatchOf(before_u1) && PresetsIn(plugin.State()).playing == 2000 + before_u1;
     const bool user_undo = undo_user(false) && shown_place() == u1 && new_shown() == 0.0 && plugin.State() == unsaved_user;
@@ -10939,6 +10950,7 @@ Sides SidesOf(Instance& plugin) {
 
 void CheckChoiceSides(Module& module, HostContext& host) {
     const auto present = PresentPrograms();
+    if (!EnoughPrograms(present, 3, "R-38 .. R-45")) return;
     const int first = present.front(), second = present[present.size() / 2], last = present.back();
     float silence[4096] = {}, left[4096], right[4096];
     const auto project = [&](int step, int program) {
@@ -11143,28 +11155,31 @@ void CheckChoiceSides(Module& module, HostContext& host) {
                "preset of Patch's at the end both, too (%d)", first, same.count, quiet, last, told, back);
     }
 
-    // R-40: a lane's point plays from the start of the block it lies in - as Patch's always have -, never earlier, and to the sample
-    // where the host begins a block there. A sound that goes on all the while.
+    // R-40: a lane's point plays from the start of the block it lies in - as Patch's always have -: the same bits as with the point put
+    // there, other bits than with it a block later; and to the sample where the host begins a block at it. A sound that goes on all the while.
     {
         const auto state = project(0, first);
-        constexpr int kPoint = 96000, kLength = 120000;
+        constexpr int kPoint = 96034, kLength = 120000;
         std::vector<float> signal(kLength);
         for (int at = 0; at < kLength; ++at) signal[static_cast<std::size_t>(at)] = static_cast<float>(0.24 * std::sin(at * 0.057) + 0.18 * std::sin(at * 0.102));
-        const auto play = [&](int block, bool split, bool program_first, bool offline, bool change) {
+        enum class Points { None, There, AtTheStart, ABlockLater };
+        const auto play = [&](int block, Points points, bool split = false, bool program_first = false, bool offline = false) {
             Instance plugin;
             plugin.Make(module, host, nullptr);
             plugin.RecallState(state);
             plugin.Start(48000.0, 4096);
             Stereo out;
             out.Resize(kLength);
+            const int start = kPoint / block * block;
+            const int point = points == Points::AtTheStart ? start : points == Points::ABlockLater ? start + block : kPoint;
             for (int at = 0; at < kLength;) {
                 int frames = std::min(block, kLength - at);
                 if (split && at < kPoint && kPoint < at + frames) frames = kPoint - at;
                 Changes changes;
-                if (change && kPoint >= at && kPoint < at + frames) {
-                    if (program_first) changes.Line(kNewPatchParameter, {{kPoint - at, 0.0}});
-                    changes.Line(kPatchParameter, {{kPoint - at, NormalizedOf(44)}});
-                    if (!program_first) changes.Line(kNewPatchParameter, {{kPoint - at, 0.0}});
+                if (points != Points::None && point >= at && point < at + frames) {
+                    if (program_first) changes.Line(kNewPatchParameter, {{point - at, 0.0}});
+                    changes.Line(kPatchParameter, {{point - at, NormalizedOf(44)}});
+                    if (!program_first) changes.Line(kNewPatchParameter, {{point - at, 0.0}});
                 }
                 Steinberg_Vst_ProcessContext context = {};
                 context.sampleRate = 48000.0;
@@ -11173,35 +11188,287 @@ void CheckChoiceSides(Module& module, HostContext& host) {
                 plugin.Play(signal.data() + at, signal.data() + at, out.left.data() + at, out.right.data() + at, frames, &changes, nullptr, &context, offline);
                 at += frames;
             }
-            const bool arrived = PresetsIn(plugin.State()).Playing() == (change ? NumberOf(44) : 2000 + first);
+            const bool arrived = PresetsIn(plugin.State()).Playing() == (points != Points::None ? NumberOf(44) : 2000 + first);
             plugin.Stop();
             plugin.Free();
             return std::pair<Stereo, bool>{out, arrived};
         };
-        int blocks = 0, in_block = 0, exact = 0, alike = 0;
+        const auto first_apart = [&](const Stereo& one, const Stereo& other) {
+            for (int at = 0; at < kLength; ++at) {
+                const auto place = static_cast<std::size_t>(at);
+                if (one.left[place] != other.left[place] || one.right[place] != other.right[place]) return at;
+            }
+            return kLength;
+        };
+        int blocks = 0, at_start = 0, told_apart = 0, exact = 0, alike = 0;
         std::string at_words;
         Stereo exact_sound;
-        for (const int block : {64, 128, 480, 4096}) {
-            const Stereo still = play(block, false, false, false, false).first;
-            const auto live = play(block, false, false, false, true), split = play(block, true, true, true, true);
-            const auto first_apart = [&](const Stereo& one, const Stereo& other) {
-                for (int at = 0; at < kLength; ++at) {
-                    const auto place = static_cast<std::size_t>(at);
-                    if (one.left[place] != other.left[place] || one.right[place] != other.right[place]) return at;
-                }
-                return kLength;
-            };
+        for (const int block : {64, 128, 480, 1024, 4096}) {
+            const Stereo still = play(block, Points::None).first;
+            const auto live = play(block, Points::There);
+            const auto split = play(block, Points::There, true, true, true);
             const int from = first_apart(live.first, still), split_from = first_apart(split.first, still);
             if (exact_sound.size() == 0) exact_sound = split.first;
             ++blocks;
-            in_block += live.second && from >= kPoint / block * block && from <= kPoint + 64 ? 1 : 0;
+            at_start += live.second && from >= kPoint / block * block && Compare(live.first, play(block, Points::AtTheStart).first).samples == 0 ? 1 : 0;
+            told_apart += Compare(live.first, play(block, Points::ABlockLater).first).samples > 0 && Compare(live.first, still).samples > 0 ? 1 : 0;
             exact += split.second && split_from >= kPoint && Compare(split.first, exact_sound).samples == 0 ? 1 : 0;
-            alike += Compare(play(block, false, true, true, true).first, live.first).samples == 0 ? 1 : 0;
+            alike += Compare(play(block, Points::There, false, true, true).first, live.first).samples == 0 ? 1 : 0;
             at_words += " " + std::to_string(block) + ":" + std::to_string(from - kPoint);
         }
-        Report(blocks == in_block && blocks == exact && blocks == alike, "R-40 from %d to Patch 45 and Follow Patch at sample %d under a steady sound: heard from the start of the block the point "
-               "lies in, not before (%d/%d, samples from the point by block:%s); where the host begins a block there, to the sample and the same bits (%d); offline with the lanes the other way "
-               "round the same (%d)", first, kPoint, in_block, blocks, at_words.c_str(), exact, alike);
+        Report(blocks == at_start && blocks == told_apart && blocks == exact && blocks == alike, "R-40 from %d to Patch 45 and Follow Patch at sample %d, inside a block, under a steady "
+               "sound: the bits of the points put at the block's start (%d/%d, first heard, by block:%s samples from the point), not those of a block later (%d); where the host begins a block "
+               "there, to the sample and the same bits (%d); offline with the lanes the other way round the same (%d)", first, kPoint, at_start, blocks, at_words.c_str(), told_apart, exact, alike);
+    }
+
+    // R-51: a day of lanes with nobody looking. However many values the processor has heard - here as many as once made two of them pass for the same time
+    // -, the controller comes to what plays, at the latest with a second of sound.
+    {
+        Instance plugin;
+        plugin.Make(module, host, nullptr);
+        plugin.Start(48000.0);
+        Changes changes;
+        changes.Add(kNewPatchParameter, NewPatchOf(first));
+        Steinberg_Vst_ProcessData data = {};
+        data.symbolicSampleSize = Steinberg_Vst_SymbolicSampleSizes_kSample32;
+        data.inputParameterChanges = changes.AsChanges();
+        for (std::uint32_t turn = 0; turn < 1u << 25; ++turn) {
+            changes.queues[0].values[0] = NewPatchOf((turn & 1u) != 0 ? second : first);
+            plugin.processor->lpVtbl->process(plugin.processor, &data);
+        }
+        for (int block = 0; block < 110; ++block) plugin.Play(silence, silence, left, right, 512);
+        const Sides sides = SidesOf(plugin);
+        plugin.Stop();
+        plugin.Free();
+        Report(sides.playing == 2000 + second && sides.Agree(), "R-51 Patch 91-128 moved %u times and nobody looking, then a second of sound: %d plays, the controller shows it (%d)", 1u << 25,
+               sides.playing - 2000, sides.shown_program);
+    }
+
+    // R-38 again: a host that tells the controller where its lanes stand with every block, seconds long. A program MIDI chose meanwhile is what plays, and
+    // what is shown all the while. And of a lane's two values in one block the first, told the controller late, is an old one.
+    {
+        Instance plugin;
+        plugin.Make(module, host, nullptr);
+        plugin.Start(48000.0);
+        const auto say = [&](Steinberg_Vst_ParamID id, double value) { plugin.controller->lpVtbl->setParamNormalized(plugin.controller, id, value); };
+        const auto block = [&](Steinberg_Vst_ParamID id, const std::vector<std::pair<Steinberg_int32, double>>& points) {
+            Changes changes;
+            changes.Line(id, points);
+            plugin.Play(silence, silence, left, right, 512, &changes);
+        };
+        int steady = 0, blocks = 0;
+        const auto stand = [&](int patch, int program) {
+            for (int turn = 0; turn < 300; ++turn) {
+                say(kPatchParameter, NormalizedOf(44));
+                say(kNewPatchParameter, 0.0);
+                const Sides sides = SidesOf(plugin);
+                ++blocks;
+                steady += sides.Agree() && sides.shown_patch == patch && sides.shown_program == program ? 1 : 0;
+                plugin.Play(silence, silence, left, right, 512);
+            }
+        };
+        block(kPatchParameter, {{0, NormalizedOf(44)}});
+        stand(NumberOf(44), 0);
+        block(kFactoryByCc, {{0, (first - 1) / 127.0}});
+        stand(NumberOf(44), first);
+        block(kFactoryByCc, {{0, 5 / 127.0}});
+        stand(NumberOf(5), 0);
+        block(kPatchParameter, {{3, NormalizedOf(20)}, {47, NormalizedOf(30)}});
+        say(kPatchParameter, NormalizedOf(20));
+        const Sides sides = SidesOf(plugin);
+        plugin.Stop();
+        plugin.Free();
+        Report(blocks == 900 && steady == blocks && sides.Agree() && sides.shown_patch == NumberOf(30),
+               "R-38 a host that says with every block, for 3 s at a time, that its lanes are at Patch 45 and Follow Patch: 45 is shown, then %d and 6, as MIDI chose them (%d/%d blocks); of a "
+               "lane's 21 and 31 in one block the controller is told 21, late: %s", first, steady, blocks, sides.Agree() ? "31 stays" : "21 is shown");
+    }
+}
+
+// ---- checks: MIDI's commands within a block (R-47, the review of b98a90d, 24.12.2026) -------------------------------------------
+// A block brings MIDI's commands with their samples, a queue for each parameter, the queues in any order. What they choose is what they
+// come to one after the other - the program, and the preset of Patch under it -, as it would be in blocks of one sample. At the same
+// sample CC0 is first, then CC70, CC71 and the program change. The lanes of the block come before all of them.
+
+struct MidiCommand {
+    Steinberg_Vst_ParamID id;
+    int at, value;
+};
+constexpr Steinberg_Vst_ParamID kMidiByRank[4] = {kBankByCc0, kFactoryByCc, kUserByCc, kProgramParameter};
+int RankOf(const MidiCommand& command) { return static_cast<int>(std::find(std::begin(kMidiByRank), std::end(kMidiByRank), command.id) - std::begin(kMidiByRank)); }
+
+/// The pair the commands come to from `step` and `program`, worked out here apart from the plug-in.
+struct MidiPair {
+    int step = 0, program = 0, bank = 0;
+    void Hear(const MidiCommand& command) {
+        const int value = command.value;
+        const auto new_one = [&] {
+            if (value >= kFactoryPlaces && programs::Find(value + 1) != nullptr) program = value + 1;
+        };
+        const auto old_one = [&](int place) {
+            step = place;
+            program = 0;
+        };
+        if (command.id == kBankByCc0) {
+            bank = value;
+        } else if (command.id == kFactoryByCc) {
+            if (value < kFactoryPlaces) old_one(value);
+            else new_one();
+        } else if (command.id == kUserByCc) {
+            if (value < kUserPlaces) old_one(kFactoryPlaces + value);
+        } else if (bank == 0) {
+            if (value < kFactoryPlaces) old_one(ud::PlaceOfProgram(ud::kPedalPatches, value));
+            else new_one();
+        } else if (bank == 1 && value < kUserPlaces) {
+            old_one(kFactoryPlaces + value);
+        }
+    }
+};
+
+void CheckMidiOrder(Module& module, HostContext& host) {
+    const auto present = PresentPrograms();
+    if (!EnoughPrograms(present, 2, "R-47")) return;
+    constexpr int kFrames = 256;
+    float silence[kFrames] = {}, left[kFrames], right[kFrames];
+    Instance plugin;
+    plugin.Make(module, host, nullptr);
+    plugin.Start(48000.0);
+    struct Heard {
+        Sides sides;
+        std::vector<unsigned char> state;
+        Reported told;                              // by the first block
+    };
+    // The commands in blocks that begin at `cuts`, the parameters' queues in the order `order`, from Patch at `from` and Follow Patch or a program.
+    const auto play = [&](const std::vector<MidiCommand>& commands, const MidiPair& from, const std::vector<int>& cuts, const std::array<int, 4>& order, bool offline, Heard& heard) {
+        Changes start;
+        start.Set(from.step);
+        start.Add(kNewPatchParameter, NewPatchOf(from.program));
+        start.Add(kBankByCc0, 0.0);
+        plugin.Play(silence, silence, left, right, 64, &start, nullptr, nullptr, offline);
+        for (std::size_t block = 0; block < cuts.size(); ++block) {
+            const int begin = cuts[block], end = block + 1 < cuts.size() ? cuts[block + 1] : kFrames;
+            Changes changes;
+            for (const int rank : order) {
+                std::vector<std::pair<Steinberg_int32, double>> points;
+                for (const MidiCommand& command : commands) {
+                    if (RankOf(command) == rank && command.at >= begin && command.at < end) points.push_back({command.at - begin, command.value / 127.0});
+                }
+                changes.Line(kMidiByRank[rank], points);
+            }
+            plugin.Play(silence, silence, left, right, end - begin, &changes, nullptr, nullptr, offline, nullptr, block == 0 ? &heard.told : nullptr);
+        }
+        heard.sides = SidesOf(plugin);
+        heard.state = plugin.State();
+    };
+    const auto come_to = [](std::vector<MidiCommand>& commands, const MidiPair& from) {
+        std::stable_sort(commands.begin(), commands.end(), [](const MidiCommand& one, const MidiCommand& other) {
+            return one.at != other.at ? one.at < other.at : RankOf(one) < RankOf(other);
+        });
+        MidiPair pair = from;
+        for (const MidiCommand& command : commands) pair.Hear(command);
+        return pair;
+    };
+    const auto is = [](const Heard& heard, const MidiPair& pair) {
+        return heard.sides.kept_patch == NumberOf(pair.step) && heard.sides.kept_program == pair.program && heard.sides.Agree();
+    };
+    const std::array<int, 4> forth = {0, 1, 2, 3}, back = {3, 2, 1, 0};
+
+    // The review's sequences, two commands at samples 3 and 47 of a block of 64 - and CC0 at 1 -: either order of the queues, and cut at 32.
+    {
+        const int first = present[0], second = present[1];
+        struct Named {
+            const char* what;
+            std::vector<MidiCommand> commands;
+            int patch, program;
+        };
+        const Named sequences[] = {
+            {"CC70 then CC71", {{kFactoryByCc, 3, first - 1}, {kUserByCc, 47, 6}}, 1007, 0},
+            {"CC71 then CC70", {{kUserByCc, 3, 6}, {kFactoryByCc, 47, first - 1}}, 1007, first},
+            {"PC then CC70", {{kProgramParameter, 3, second - 1}, {kFactoryByCc, 47, first - 1}}, 11, first},
+            {"CC70 then PC", {{kFactoryByCc, 3, first - 1}, {kProgramParameter, 47, second - 1}}, 11, second},
+            {"CC71, then one that chooses nothing", {{kUserByCc, 3, 6}, {kUserByCc, 47, 127}}, 1007, 0},
+            {"bank 1, PC, then CC70", {{kBankByCc0, 1, 1}, {kProgramParameter, 3, 6}, {kFactoryByCc, 47, first - 1}}, 1007, first},
+            {"CC70 twice", {{kFactoryByCc, 3, 6}, {kFactoryByCc, 47, first - 1}}, NumberOf(6), first},
+            {"bank 1, PC, then one that chooses nothing", {{kBankByCc0, 1, 1}, {kProgramParameter, 3, 6}, {kProgramParameter, 47, 127}}, 1007, 0},
+        };
+        int right_ones = 0, all = 0;
+        std::string wrong;
+        for (const Named& one : sequences) {
+            int good = 0;
+            std::vector<unsigned char> state;
+            for (const bool offline : {false, true}) {
+                for (int variant = 0; variant < 3; ++variant) {
+                    Heard heard;
+                    play(one.commands, MidiPair{}, variant == 2 ? std::vector<int>{0, 32} : std::vector<int>{0}, variant == 1 ? back : forth, offline, heard);
+                    if (state.empty()) state = heard.state;
+                    good += heard.sides.kept_patch == one.patch && heard.sides.kept_program == one.program && heard.state == state ? 1 : 0;
+                    if (variant < 2 && !offline && (heard.sides.kept_patch != one.patch || heard.sides.kept_program != one.program)) {
+                        wrong += std::string(" [") + one.what + (variant == 1 ? ", the queues the other way: " : ": ") + std::to_string(heard.sides.kept_patch) + "/"
+                            + std::to_string(heard.sides.kept_program) + "]";
+                    }
+                }
+            }
+            ++all;
+            right_ones += good == 6 ? 1 : 0;
+        }
+        Report(right_ones == all, "R-47 two commands of MIDI in one block: what they come to one after the other - the preset, and Patch's under it -, the project the same bytes, with the queues in "
+               "either order, the block cut between them, offline (%d/%d)%s", right_ones, all, wrong.c_str());
+    }
+
+    // Any commands: up to eight in a block, some at the same sample; the queues in six orders, the block cut in five ways. The host is told of what
+    // has moved, once, and of nothing else.
+    {
+        std::uint32_t seed = 20261224u;
+        const auto draw = [&](int below) {
+            seed = seed * 1664525u + 1013904223u;
+            return static_cast<int>((seed >> 8) % static_cast<std::uint32_t>(below));
+        };
+        constexpr int kSongs = 500;
+        int right_ones = 0, by_order = 0, by_cut = 0, told = 0, orders = 0, cuts_tried = 0, moved = 0;
+        for (int song = 0; song < kSongs; ++song) {
+            std::vector<MidiCommand> commands;
+            const int many = 1 + draw(8);
+            while (static_cast<int>(commands.size()) < many) {
+                MidiCommand command{kMidiByRank[draw(4)], draw(3) == 0 ? 32 * draw(8) : draw(kFrames), draw(128)};
+                if (command.id == kBankByCc0) command.value = draw(4) == 0 ? draw(128) : draw(2);
+                const bool there = std::any_of(commands.begin(), commands.end(), [&](const MidiCommand& other) { return other.id == command.id && other.at == command.at; });
+                if (!there) commands.push_back(command);
+            }
+            MidiPair from;
+            from.step = draw(kPlaces);
+            from.program = draw(2) == 0 ? 0 : present[static_cast<std::size_t>(draw(static_cast<int>(present.size())))];
+            const MidiPair pair = come_to(commands, from);
+            Heard whole;
+            play(commands, from, {0}, forth, false, whole);
+            right_ones += is(whole, pair) ? 1 : 0;
+            const bool patch_moved = pair.step != from.step, program_moved = pair.program != from.program;
+            moved += patch_moved || program_moved ? 1 : 0;
+            told += whole.told.count == (patch_moved ? 1 : 0) + (program_moved ? 1 : 0) && whole.told.Last(kPatchParameter) == (patch_moved ? NormalizedOf(pair.step) : -1.0)
+                && whole.told.Last(kNewPatchParameter) == (program_moved ? NewPatchOf(pair.program) : -1.0) ? 1 : 0;
+            std::array<int, 4> order = forth;
+            for (int turn = 0; turn < 6; ++turn) {
+                for (int at = 3; at > 0; --at) std::swap(order[static_cast<std::size_t>(at)], order[static_cast<std::size_t>(draw(at + 1))]);
+                Heard heard;
+                play(commands, from, {0}, order, turn % 2 == 1, heard);
+                ++orders;
+                by_order += is(heard, pair) && heard.state == whole.state && heard.told.count == whole.told.count ? 1 : 0;
+            }
+            std::vector<int> eight, sixty_four;
+            for (int at = 0; at < kFrames; at += 8) eight.push_back(at);
+            for (int at = 0; at < kFrames; at += 64) sixty_four.push_back(at);
+            const int one = 1 + draw(kFrames - 1);
+            for (const std::vector<int>& cuts : {std::vector<int>{0, 128}, sixty_four, eight, std::vector<int>{0, one}, std::vector<int>{0, 1, 255}}) {
+                Heard heard;
+                play(commands, from, cuts, order, false, heard);
+                ++cuts_tried;
+                by_cut += is(heard, pair) && heard.state == whole.state ? 1 : 0;
+            }
+        }
+        plugin.Stop();
+        plugin.Free();
+        Report(right_ones == kSongs && by_order == orders && by_cut == cuts_tried && told == kSongs && moved > kSongs / 2,
+               "R-47 %d times up to eight commands of CC0, CC70, CC71 and program changes in one block, some at one sample: what they come to one after the other (%d); the queues in any order the "
+               "same project, byte for byte (%d/%d), and in shorter blocks (%d/%d); the host is told once of what has moved, and of nothing else (%d)",
+               kSongs, right_ones, by_order, orders, by_cut, cuts_tried, told);
     }
 }
 
@@ -14415,7 +14682,9 @@ void SaveStripViews(Module& module, HostContext& host, const Paths& paths) {
 #if defined(_WIN32)
 /// The window between two of its looks (R-38), and a project saved while the host has not yet passed on what was chosen in it (R-43).
 void CheckChoiceWindow(Module& module, HostContext& host) {
-    const int first = PresentPrograms(true).front();
+    const auto listed = PresentPrograms(true);
+    if (!EnoughPrograms(listed, 5, "R-38, R-43, R-48")) return;
+    const int first = listed.front();
     float silence[64] = {}, left[64], right[64];
     const auto clean = StateBytes(NumberOf(0), false, 0, std::vector<ControlBytes>(8));
     const auto play = [&](MorphWindow& window, const std::vector<std::pair<Steinberg_Vst_ParamID, double>>& points, Reported* reported = nullptr) {
@@ -14433,11 +14702,38 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
         return window.Play(music);
     };
     // MIDI chooses a program, a lane then moves Patch to 45 on both sides - with a look of the window between the two or none, the program
-    // told to the controller by the host or not. Home, before the window has looked or after: 1 is shown, told, kept and heard.
+    // told to the controller by the host or not. Home, before the window has looked or after: 1 is shown, told, kept and heard - the bits of a
+    // plug-in given the same blocks and Home's two values by hand, and not those of one that stays at 45.
     {
         int right_one = 0, runs = 0;
         std::string wrong;
-        Stereo reference;
+        const auto by_hand = [&](bool home) {
+            Instance plain;
+            plain.Make(module, host, nullptr);
+            plain.RecallState(clean);
+            plain.Start(48000.0, 512);
+            const auto block = [&](const std::vector<std::pair<Steinberg_Vst_ParamID, double>>& points) {
+                Changes changes;
+                for (const auto& point : points) changes.Add(point.first, point.second);
+                plain.Play(silence, silence, left, right, 64, &changes);
+            };
+            block({{kFactoryByCc, (first - 1) / 127.0}});
+            block({{kPatchParameter, NormalizedOf(44)}});
+            block({{kPatchParameter, NormalizedOf(home ? 0 : 44)}, {kNewPatchParameter, 0.0}});
+            for (int quiet = 0; quiet < 60; ++quiet) block({});
+            const Stereo music = TestSound(48000.0, 1.0);
+            Stereo out;
+            out.Resize(music.size());
+            for (std::size_t at = 0; at < music.size(); at += 512) {
+                const int frames = static_cast<int>(std::min<std::size_t>(512, music.size() - at));
+                plain.Play(music.left.data() + at, music.right.data() + at, out.left.data() + at, out.right.data() + at, frames);
+            }
+            plain.Stop();
+            plain.Free();
+            return out;
+        };
+        const Stereo at_home = by_hand(true), at_45 = by_hand(false);
+        const bool tells = Peak(at_home) > 0.001 && Compare(at_home, at_45).samples > 0;
         for (const bool passes_on : {true, false}) {
             for (const bool look_between : {true, false}) {
                 for (const bool look_after : {true, false}) {
@@ -14463,23 +14759,8 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
                     const Sides sides = SidesOf(window.plugin);
                     const std::string name = ShownName(window.child);
                     const Stereo sound = heard(window);
-                    if (reference.size() == 0) {
-                        Instance plain;
-                        plain.Make(module, host, nullptr);
-                        plain.RecallState(clean);
-                        plain.Start(48000.0, 512);
-                        for (int block = 0; block < 60; ++block) plain.Play(silence, silence, left, right, 64);
-                        const Stereo music = TestSound(48000.0, 1.0);
-                        reference.Resize(music.size());
-                        for (std::size_t at = 0; at < music.size(); at += 512) {
-                            const int frames = static_cast<int>(std::min<std::size_t>(512, music.size() - at));
-                            plain.Play(music.left.data() + at, music.right.data() + at, reference.left.data() + at, reference.right.data() + at, frames);
-                        }
-                        plain.Stop();
-                        plain.Free();
-                    }
                     ++runs;
-                    const bool good = sides.playing == NumberOf(0) && sides.Agree() && name == LabelOf(0) && told.size() == 2 && Peak(sound) > 0.001;
+                    const bool good = sides.playing == NumberOf(0) && sides.Agree() && name == LabelOf(0) && told.size() == 2 && Compare(sound, at_home).samples == 0;
                     right_one += good ? 1 : 0;
                     if (!good) {
                         wrong += std::string(" [") + (passes_on ? "told " : "") + (look_between ? "look " : "") + (look_after ? "look " : "") + "shows " + name + ", plays "
@@ -14489,8 +14770,9 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
                 }
             }
         }
-        Report(runs == 8 && right_one == runs, "R-38 MIDI to %d, a lane of Patch to 45, Home in the window - with and without a look of the window between, the program told the controller or "
-               "not: preset 1 is shown, told to the host by both parameters, kept and played (%d/%d)%s", first, right_one, runs, wrong.c_str());
+        Report(tells && runs == 8 && right_one == runs, "R-38 MIDI to %d, a lane of Patch to 45, Home in the window - with and without a look of the window between, the program told the "
+               "controller or not: preset 1 is shown, told to the host by both parameters, kept and heard, to the bit (%d/%d; 45 would sound otherwise, %d)%s", first, right_one, runs, tells,
+               wrong.c_str());
     }
     // The host stands still: what is chosen in the window reaches the processor with its next block. A project saved before has it
     // already - and what a lane has said since is not lost by it.
@@ -14530,6 +14812,185 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
         Report(opened && next && reopened && passed && back && lane, "R-43 90 and, with the host standing still, Down: the project saved now has %d (%d), opens with it (%d), is the same once the "
                "host has passed it on (%d); Up likewise (%d); a lane's later word counts, not the window's (%d)", first, next, reopened, passed, back, lane);
     }
+
+    // What a project sounds like, opened in a plug-in of its own; and the project saved again.
+    const auto opened_sound = [&](const std::vector<unsigned char>& state, int* plays, bool* same_bytes) {
+        Instance other;
+        other.Make(module, host, nullptr);
+        const bool taken = other.RecallState(state) && other.Start(48000.0, 512);
+        if (plays != nullptr) *plays = SidesOf(other).playing;
+        if (same_bytes != nullptr) *same_bytes = taken && other.State() == state;
+        const Stereo music = TestSound(48000.0, 0.5);
+        Stereo out;
+        out.Resize(music.size());
+        for (std::size_t at = 0; at < music.size(); at += 512) {
+            const int frames = static_cast<int>(std::min<std::size_t>(512, music.size() - at));
+            other.Play(music.left.data() + at, music.right.data() + at, out.left.data() + at, out.right.data() + at, frames);
+        }
+        other.Stop();
+        other.Free();
+        return out;
+    };
+    const auto project_of = [&](int program) {
+        Instance maker;
+        maker.Make(module, host, nullptr);
+        maker.RecallState(StateBytes(NumberOf(89), false, 0, std::vector<ControlBytes>(8)));
+        maker.Start(48000.0);
+        Changes changes;
+        changes.Add(kNewPatchParameter, NewPatchOf(program));
+        maker.Play(silence, silence, left, right, 64, &changes);
+        const auto state = maker.State();
+        maker.Stop();
+        maker.Free();
+        return state;
+    };
+    const auto say = [&](MorphWindow& window, int program) {
+        window.plugin.controller->lpVtbl->setParamNormalized(window.plugin.controller, kNewPatchParameter, NewPatchOf(program));
+    };
+    const auto kept_program = [](MorphWindow& window) { return SidesOf(window.plugin).kept_program; };
+    const auto shows = [&](MorphWindow& window, int program) { return SidesOf(window.plugin).shown_program == program && ShownName(window.child) == NewLabelOf(program); };
+
+    // R-48: two programs by a lane or by MIDI, the host standing still, Down in the window - and only then the host tells the controller of the
+    // two, one of them or both, in either order, the window's own choice among them, or of a value nobody has heard. No sound has been played since and the
+    // processor has heard nothing new: the window's choice is shown and kept, the project opens with it and sounds as it does. It plays once the host
+    // passes it on; a new word of the lane for the processor takes its place.
+    {
+        const int before = listed[1], now = listed[2], chosen = listed[3], other = listed[4];
+        const Stereo as_chosen = opened_sound(project_of(chosen), nullptr, nullptr), as_now = opened_sound(project_of(now), nullptr, nullptr);
+        const bool tells = Peak(as_chosen) > 0.001 && Compare(as_chosen, as_now).samples > 0;
+        const std::vector<std::vector<int>> late_words = {{},         {now},      {before}, {before, now}, {now, before}, {chosen, before, now}, {before, now, chosen}, {before, before, before},
+                                                          {other, now}};
+        int right_one = 0, runs = 0, passed_on = 0, lane_counts = 0;
+        std::string wrong;
+        for (const bool midi : {false, true}) {
+            for (const auto& words : late_words) {
+                for (const bool lane_after : {false, true}) {
+                    MorphWindow window;
+                    if (!window.Open(module, host, StateBytes(NumberOf(89), false, 0, std::vector<ControlBytes>(8)), 3)) {
+                        window.Close();
+                        continue;
+                    }
+                    for (const int program : {before, now}) {
+                        play(window, {midi ? std::pair<Steinberg_Vst_ParamID, double>{kFactoryByCc, (program - 1) / 127.0}
+                                           : std::pair<Steinberg_Vst_ParamID, double>{kNewPatchParameter, NewPatchOf(program)}});
+                    }
+                    Pump(120);
+                    window.handler.Forget();
+                    key(window, kKeyDown);
+                    Pump(60);
+                    const auto told = window.handler.told;
+                    for (const int word : words) say(window, word);
+                    Pump(120);
+                    const auto saved = window.plugin.State();
+                    int plays = 0;
+                    bool same_bytes = false;
+                    const Stereo sound = opened_sound(saved, &plays, &same_bytes);
+                    ++runs;
+                    const bool good = told.size() == 1 && shows(window, chosen) && kept_program(window) == chosen && plays == 2000 + chosen && same_bytes
+                        && Compare(sound, as_chosen).samples == 0;
+                    right_one += good ? 1 : 0;
+                    if (!good && wrong.size() < 300) {
+                        wrong += std::string(" [") + (midi ? "MIDI, late:" : "lane, late:");
+                        for (const int word : words) wrong += " " + std::to_string(word);
+                        wrong += ": shows " + ShownName(window.child) + ", opens with " + std::to_string(plays - 2000) + "]";
+                    }
+                    if (lane_after) {
+                        play(window, {{kNewPatchParameter, NewPatchOf(other)}});
+                        Pump(60);
+                        lane_counts += shows(window, other) && kept_program(window) == other ? 1 : 0;
+                    } else {
+                        play(window, told);
+                        Pump(60);
+                        passed_on += shows(window, chosen) && kept_program(window) == chosen ? 1 : 0;
+                    }
+                    window.Close();
+                }
+            }
+        }
+        Report(tells && runs == 36 && right_one == runs && passed_on == runs / 2 && lane_counts == runs / 2,
+               "R-48 %d and %d by a lane or MIDI, then %d chosen in the window with the host standing still, and the host's old words for the controller after it: %d is shown, kept, opened and "
+               "heard, to the bit (%d/%d; %d would sound otherwise, %d); it plays once passed on (%d), a new word of the lane takes its place (%d)%s",
+               before, now, chosen, chosen, right_one, runs, now, tells, passed_on, lane_counts, wrong.c_str());
+    }
+
+    // Two choices one after the other, and the host has passed on only the first: the second is on its way still, shown and kept. The same value again is a
+    // lane's own, later word.
+    {
+        const int one = listed[0], two = listed[1];
+        MorphWindow window;
+        const bool opened = window.Open(module, host, StateBytes(NumberOf(89), false, 0, std::vector<ControlBytes>(8)), 3);
+        std::string steps;
+        const auto note = [&](bool good) { steps += good ? "1" : "0"; };
+        if (opened) {
+            window.handler.Forget();
+            key(window, kKeyDown);
+            key(window, kKeyDown);
+            Pump(60);
+            const auto told = window.handler.told;
+            note(told.size() == 2 && shows(window, two) && kept_program(window) == two);
+            play(window, {told.front()});
+            Pump(60);
+            note(shows(window, two) && kept_program(window) == two);
+            say(window, one);                       // the host's echo of the first, late
+            Pump(60);
+            note(shows(window, two) && kept_program(window) == two);
+            play(window, {told.front()});
+            Pump(60);
+            note(shows(window, one) && kept_program(window) == one);
+            play(window, {told.back()});
+            Pump(60);
+            note(shows(window, two) && kept_program(window) == two);
+        }
+        window.Close();
+        Report(steps == "11111", "R-48 %d and %d chosen one after the other, the host passes on the first: %d is shown and kept meanwhile, the first's echo changes nothing; %d again is a lane's word and "
+               "counts, then the second plays (%s)", one, two, two, one, steps.c_str());
+    }
+
+    // R-50: Compare's keys play at once, as Undo does, whether the host passes the change on or not - and it is told. A plain choice waits for the host.
+    {
+        const int a = listed[0], b = listed[1];
+        const auto run = [&](bool compare, bool passes_on, std::string& steps) {
+            MorphWindow window;
+            Stereo sound;
+            if (!window.Open(module, host, project_of(a), 1)) {
+                window.Close();
+                return sound;
+            }
+            const auto pass_on = [&] {
+                play(window, window.handler.told);
+                window.handler.Forget();
+                Pump(60);
+            };
+            ClickAt(window.child, 540, 31);         // B, as A so far
+            Pump(60);
+            pass_on();
+            key(window, kKeyDown);
+            pass_on();
+            steps += kept_program(window) == b ? "1" : "0";
+            for (int block = 0; block < 160; ++block) play(window, {});
+            window.handler.Forget();
+            if (compare) ClickAt(window.child, 500, 31);
+            else key(window, kKeyUp);
+            Pump(60);
+            const auto told = window.handler.told;
+            steps += told.size() == 1 && told.front().first == kNewPatchParameter && told.front().second == NewPatchOf(a) && shows(window, a) && kept_program(window) == a ? "1" : "0";
+            play(window, passes_on ? told : std::vector<std::pair<Steinberg_Vst_ParamID, double>>{});
+            for (int block = 0; block < 60; ++block) play(window, {});
+            sound = window.Play(TestSound(48000.0, 1.3));
+            Pump(120);
+            const int plays = compare || passes_on ? a : b;
+            steps += shows(window, plays) && kept_program(window) == plays ? "1" : "0";
+            window.Close();
+            return sound;
+        };
+        std::string steps[4];
+        const Stereo compared = run(true, false, steps[0]), compared_passed = run(true, true, steps[1]), chosen = run(false, false, steps[2]), chosen_passed = run(false, true, steps[3]);
+        const bool at_once = Peak(compared) > 0.001 && Compare(compared, compared_passed).samples == 0, waits = Compare(chosen, chosen_passed).samples > 0;
+        Report(at_once && waits && steps[0] == "111" && steps[1] == "111" && steps[2] == "111" && steps[3] == "111",
+               "R-50 A is %d, B %d; the key A: %d plays at once, told the host, and goes on playing where the host does not pass it on - the same bits as where it does (%d; %s, %s); Up to %d waits for "
+               "the host, and a second of sound later the window is back at what plays (%d; %s, %s)", a, b, a, at_once, steps[0].c_str(), steps[1].c_str(), a, waits, steps[2].c_str(),
+               steps[3].c_str());
+    }
 }
 
 /// The new presets in the window, in each of its five layouts: the arrows and keys go 90, 91 .. 128, U1 and back; the list has them
@@ -14538,6 +14999,7 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
 void CheckNewList(Module& module, HostContext& host, const Paths& paths) {
     const char* names[5] = {"compact", "wide", "matrix", "modern", "vintage"};
     const auto listed = PresentPrograms(true);
+    if (!EnoughPrograms(listed, 3, "NP the window")) return;
     const std::size_t half = (listed.size() - 1) / 2;
     const int first = listed.front(), second = listed[1], middle = listed[half], below = listed[half + 1], last = listed.back();
     int right = 0;
@@ -14827,6 +15289,7 @@ int main(int count, char** arguments) {
         if (count == 4 && std::string(arguments[3]) == "--check-programs") {
             CheckNewPrograms(module, host, paths);
             CheckChoiceSides(module, host);
+            CheckMidiOrder(module, host);
             return module.Unload() && !checks_failed ? 0 : 1;
         }
 #if defined(_WIN32)
@@ -14928,6 +15391,7 @@ int main(int count, char** arguments) {
         CheckProgramChange(module, host, paths);
         CheckNewPrograms(module, host, paths);
         CheckChoiceSides(module, host);
+        CheckMidiOrder(module, host);
         CheckModWheel(module, host, paths);
         CheckMidiSteps(module, host);
         CheckMidiWindow(module, host);
@@ -14959,6 +15423,7 @@ int main(int count, char** arguments) {
         CheckProgramChange(module, host, paths);
         CheckNewPrograms(module, host, paths);
         CheckChoiceSides(module, host);
+        CheckMidiOrder(module, host);
         CheckModWheel(module, host, paths);
         CheckMidiSteps(module, host);
 #if defined(__linux__)
