@@ -12,6 +12,7 @@
 //    with the same bank (and, as documented, not without it).
 // R: 0.6.0 updated to the candidate and rolled back in one profile, the candidate writing the bank by its window
 //    (on Linux, run it on an X server: xvfb-run).
+// NP: the presets of programs 91 .. 128 (0.8) in projects the earlier builds open: they sound there as here.
 // A: the candidate plays the bits of 0.6.0 at every sample rate, block size, in place, bypassed and offline, and - on
 //    Windows, where it is measured - takes no more than 110 % of its processor time.
 //
@@ -548,6 +549,151 @@ int main(int count, char** arguments) {
            "some, motion moved; Modern in its three palettes with the animation off: kept by the candidate %d/%d, back to 0.6.0 unchanged "
            "%d/%d; the candidate's window opens in the layout and at the size saved %d/%d",
            views_kept, view_count, views_back, view_count, views_sized, view_count);
+
+    // ---- NP: the presets of programs 91 .. 128 in the earlier builds (0.8, the author's decision 27 of 23.12.2026) -----------------
+    // They know no such preset and refuse a number they do not know; the project has one they do, with the whole patch (NP01). So each
+    // sounds there as here - at its own tempo - also with every preset of the list edited; a project they saved again comes back as
+    // it sounded; and Patch is what it was: as many steps, the same values, the same texts.
+    {
+        const auto chosen = [&](int program, const std::vector<unsigned char>& from) {
+            Instance plugin;
+            std::vector<unsigned char> state;
+            if (MakeWith(candidate, host, plugin, bank) && plugin.RecallState(from) && plugin.Start(48000.0, 512)) {
+                KnowParameters(plugin);
+                float silence[64] = {}, left[64], right[64];
+                Changes changes;
+                changes.Add(kNewPatchParameter, NewPatchOf(program));
+                plugin.Play(silence, silence, left, right, 64, &changes);
+                state = plugin.State();
+                plugin.Stop();
+            }
+            if (plugin.component != nullptr) plugin.Free();
+            return state;
+        };
+        const auto from_511 = StateBytes(511, false, 0);
+        std::vector<std::pair<int, std::vector<unsigned char>>> presets;
+        for (const programs::Preset& preset : programs::kTable) presets.push_back({preset.program, chosen(preset.program, from_511)});
+
+        // Every preset edited: 931 plays as 91 stands in, 931's own edit is NP01's with the other 37 - written here by hand.
+        std::vector<std::pair<int, ud::Patch>> edits;
+        std::vector<std::pair<int, std::u16string>> names;
+        const auto some_edit = [&](int step) {
+            ud::Patch patch = ud::kPedalPatches.patch[PlaceOfName("422")];
+            patch.band[0].time_ms = 40.0f + static_cast<float>(step);
+            return patch;
+        };
+        for (int place = 0; place < kPlaces; ++place) {     // in the order the plug-in writes them: 91 after the factory's
+            const int number = NumberOf(place);
+            if (number != 931) edits.push_back({number, some_edit(place)});
+            if (place == kFactoryPlaces - 1) edits.push_back({931, programs::PatchOf(*programs::Find(91))});
+            if (place >= kFactoryPlaces) names.push_back({number, u"Slot " + std::u16string(1, static_cast<char16_t>(u'A' + (place % 26)))});
+        }
+        auto crowded = StateBytes(931, false, 0, std::vector<ControlBytes>(8), edits, 6, 404, names);
+        const auto one = PresetsIn(presets.front().second);
+        {
+            // 931's record as the plug-in itself writes it for 91: its tempo and notes with it.
+            const std::size_t first = 28 + 160 + 8;
+            for (std::size_t index = 0; index < edits.size(); ++index) {
+                if (edits[index].first == 931 && one.stand_in_record.size() == 400) {
+                    std::copy(one.stand_in_record.begin(), one.stand_in_record.end(), crowded.begin() + static_cast<std::ptrdiff_t>(first + index * 404 + 4));
+                }
+            }
+        }
+        std::vector<unsigned char> own;
+        int own_count = 0;
+        const auto put_own = [&](int number, const ud::Patch& patch) {
+            PushNumber(own, static_cast<std::uint32_t>(number));
+            const auto bytes = PatchBytes(patch);
+            own.insert(own.end(), bytes.begin(), bytes.end());
+            PushFloat(own, 120.0f);
+            own.insert(own.end(), 24, 0);
+            ++own_count;
+        };
+        put_own(931, some_edit(500));
+        for (const programs::Preset& preset : programs::kTable) {
+            if (preset.program != 91) put_own(2000 + preset.program, some_edit(preset.program));
+        }
+        crowded.insert(crowded.end(), {'N', 'P', '0', '1'});
+        PushNumber(crowded, static_cast<std::uint32_t>(32 + own.size()));
+        for (const int number : {931, 2091, 511, 0, 0, 0, 404, own_count}) PushNumber(crowded, static_cast<std::uint32_t>(number));
+        crowded.insert(crowded.end(), own.begin(), own.end());
+        const auto crowded_again = Resaved(candidate, host, bank, crowded);
+        const Presets in_crowd = PresetsIn(crowded_again);
+        const bool whole = crowded_again == crowded && in_crowd.whole && in_crowd.main_edits == 180 && static_cast<int>(in_crowd.own.size()) == own_count;
+        Report(whole, "NP a project with all 90 factory, 38 new and 90 user presets edited and 91 playing, 931 standing in for it: opened and saved again byte for byte (%d edits "
+               "where 0.7 reads, %zu behind)", in_crowd.main_edits, in_crowd.own.size());
+
+        // 91 and 106 at Morph's ends, 113 on the other side, 97 playing.
+        const auto pinned = [&] {
+            const std::size_t settings_at = 28 + 160 + 8 + 404 + 8;
+            const auto playing = chosen(97, from_511);
+            const auto patch_of = [&](int program) { return programs::PatchOf(*programs::Find(program)); };
+            auto ends = MorphStateBytes(611, patch_of(91), patch_of(106), 0.0f);
+            const Presets said = PresetsIn(playing);
+            std::vector<unsigned char> state(playing.begin(), playing.begin() + static_cast<std::ptrdiff_t>(settings_at));
+            const Presets their = PresetsIn(ends);
+            std::vector<unsigned char> settings;    // the settings of the project with ends, its other side taken as 113's
+            const std::size_t from = 28 + 160 + 8 + static_cast<std::size_t>(their.main_edits) * 404 + 8;
+            settings.assign(ends.begin() + static_cast<std::ptrdiff_t>(from), ends.begin() + static_cast<std::ptrdiff_t>(their.end));
+            const auto put = [&](std::size_t at, std::uint32_t number) {
+                for (int byte = 0; byte < 4; ++byte) settings[at + static_cast<std::size_t>(byte)] = static_cast<unsigned char>(number >> (8 * byte));
+            };
+            const std::size_t morph = 8 + 604 + 16;
+            put(morph + 36, 931);
+            put(morph + 604 + 36, 931);
+            state.insert(state.end(), settings.begin(), settings.end());
+            state.insert(state.end(), {'N', 'P', '0', '1'});
+            PushNumber(state, 32);
+            for (const int number : {931, 2097, 511, 0, 2091, 2106, 404, 0}) PushNumber(state, static_cast<std::uint32_t>(number));
+            return said.playing == 2097 ? state : std::vector<unsigned char>{};
+        }();
+        const bool pins_kept = !pinned.empty() && Resaved(candidate, host, bank, pinned) == pinned && PresetsIn(pinned).pin[1] == 2106;
+
+        for (Build* old : old_builds) {
+            int there = 0, back = 0;
+            std::string wrong;
+            for (const auto& [program, state] : presets) {
+                const Stereo here = Render(candidate, host, bank, state, Run{});
+                const bool same = SameBits(here, Render(*old, host, bank, state, Run{}));
+                const auto saved = Resaved(*old, host, bank, state);
+                const bool returned = !saved.empty() && SameBits(here, Render(candidate, host, bank, saved, Run{}));
+                there += same ? 1 : 0;
+                back += returned ? 1 : 0;
+                if (!same || !returned) wrong += " " + std::to_string(program);
+            }
+            const bool crowd = SameBits(Render(candidate, host, bank, crowded, Run{}), Render(*old, host, bank, crowded, Run{}));
+            const int crowd_edits = PresetsIn(Resaved(*old, host, bank, crowded)).main_edits;
+            const bool ends = SameBits(Render(candidate, host, bank, pinned, Run{}), Render(*old, host, bank, pinned, Run{}));
+            const int all = static_cast<int>(presets.size());
+            Report(there == all && back == all && crowd && crowd_edits == 180 && pins_kept && ends,
+                   "NP in %s: %d/%d of the new presets open and sound as here, to the bit, and saved there come back with that sound (%d); with every preset edited, too "
+                   "(%d, its %d edits kept there); with others at Morph's ends (%d, %d)%s%s",
+                   old->name.c_str(), there, all, back, crowd, crowd_edits, pins_kept, ends, wrong.empty() ? "" : " - not:", wrong.c_str());
+
+            // Patch, the host's: its description, each of its steps, and its text.
+            Instance mine, theirs;
+            int steps = 0, texts = 0;
+            Steinberg_Vst_ParameterInfo my_info = {}, their_info = {};
+            if (MakeWith(candidate, host, mine, bank) && MakeWith(*old, host, theirs, bank)) {
+                mine.controller->lpVtbl->getParameterInfo(mine.controller, 0, &my_info);
+                theirs.controller->lpVtbl->getParameterInfo(theirs.controller, 0, &their_info);
+                for (int step = 0; step < 180; ++step) {
+                    const double value = step / 179.0;
+                    Steinberg_Vst_String128 my_text = {}, their_text = {};
+                    mine.controller->lpVtbl->getParamStringByValue(mine.controller, 0, value, my_text);
+                    theirs.controller->lpVtbl->getParamStringByValue(theirs.controller, 0, value, their_text);
+                    texts += Narrow(my_text) == Narrow(their_text) ? 1 : 0;
+                    steps += mine.controller->lpVtbl->normalizedParamToPlain(mine.controller, 0, value) == theirs.controller->lpVtbl->normalizedParamToPlain(theirs.controller, 0, value)
+                        && mine.controller->lpVtbl->plainParamToNormalized(mine.controller, 0, step) == theirs.controller->lpVtbl->plainParamToNormalized(theirs.controller, 0, step) ? 1 : 0;
+                }
+            }
+            if (mine.component != nullptr) mine.Free();
+            if (theirs.component != nullptr) theirs.Free();
+            const bool described = my_info.id == their_info.id && my_info.stepCount == their_info.stepCount && my_info.flags == their_info.flags
+                && Narrow(my_info.title) == Narrow(their_info.title) && my_info.defaultNormalizedValue == their_info.defaultNormalizedValue;
+            Report(described && steps == 180 && texts == 180, "NP Patch as %s has it: the same description (%d), %d/180 steps and %d/180 texts", old->name.c_str(), described, steps, texts);
+        }
+    }
 
     // ---- S03, S04: Patch automation across user slots -----------------------------------------------------------------
     Run automation;

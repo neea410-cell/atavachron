@@ -42,6 +42,7 @@
 #endif
 #include "../host/png.h"
 #include "platform_mac.h"
+#include "programs_91_128.h"
 
 namespace {
 
@@ -933,6 +934,87 @@ int main(int count, char** arguments) {
                "150 %% and Snap to grid's step 1/8 triplet given to another instance come back byte for byte (%d); a project without the "
                "key, as 0.6 and 0.7 keep one, opens with a new instance's view and the same state (%d)",
                view.size(), made, round_trip, old_right);
+    }
+
+    // ---- NP AU (0.8, the author's decision 27): a preset of programs 91 .. 128 in a project - 97, Patch at 1 under it - in the AU, whose
+    // list of parameters ends before Patch 91-128: it plays, to the bit as the patch that stands in for it would, Patch shows 1, and
+    // the state saved again is the same; Patch moved by the host is the way back ----
+    {
+        Core core;
+        const auto put = [](Bytes& bytes, std::uint32_t number) {
+            for (int byte = 0; byte < 4; ++byte) bytes.push_back(static_cast<std::uint8_t>(number >> (8 * byte)));
+        };
+        const auto put_float = [&](Bytes& bytes, float value) {
+            std::uint32_t bits = 0;
+            std::memcpy(&bits, &value, sizeof(bits));
+            put(bytes, bits);
+        };
+        const programs::Preset* preset = nullptr;
+        for (const programs::Preset& one : programs::kTable) preset = one.program == 97 ? &one : preset;
+        AudioUnit first = OpenUnit(t);
+        const Bytes plist = first != nullptr ? TakeState(t, core, m, first) : Bytes();
+        CloseUnit(t, first);
+        const Bytes plain = StateEntry(core, m, plist, "data");
+        constexpr std::size_t kEditsAt = 24 + 4 + 8 * 20;       // the head, the controls; then the bytes of an edit, how many, each
+        const bool laid_out = preset != nullptr && plain.size() == kEditsAt + 8 + 8 + 4 + 4 && plain[8] == 11;
+        Bytes stand_in, with_tail;
+        if (laid_out) {
+            const ud::Patch patch = programs::PatchOf(*preset);
+            Bytes record;
+            put(record, 931);
+            for (const ud::BandParams& band : patch.band) {
+                for (const int choice : {band.on ? 1 : 0, band.input_on ? 1 : 0, static_cast<int>(band.connect), band.phase_reverse ? 1 : 0,
+                                         static_cast<int>(band.group_first), static_cast<int>(band.group_last), static_cast<int>(band.sync), static_cast<int>(band.wave)}) {
+                    record.push_back(static_cast<std::uint8_t>(choice));
+                }
+                for (const float knob : {band.time_ms, band.low_cut, band.high_cut, band.feedback, band.tap, band.speed, band.depth, band.pan, band.level}) put_float(record, knob);
+            }
+            for (const float level : {patch.effect_level, patch.direct_level, patch.direct_pan}) put_float(record, level);
+            put(record, 1);                         // the dry sound through the engine
+            put_float(record, patch.level_db);
+            put_float(record, preset->bpm);
+            record.insert(record.end(), 24, 0);     // no notes: its milliseconds
+            stand_in = plain;
+            stand_in[8] = static_cast<std::uint8_t>(931 & 0xFF);
+            stand_in[9] = static_cast<std::uint8_t>(931 >> 8);
+            stand_in[kEditsAt + 4] = 1;
+            stand_in.insert(stand_in.begin() + static_cast<std::ptrdiff_t>(kEditsAt + 8), record.begin(), record.end());
+            with_tail = stand_in;
+            with_tail.insert(with_tail.end(), {'N', 'P', '0', '1'});
+            for (const int number : {32, 931, 2097, 11, 0, 0, 0, 404, 0}) put(with_tail, static_cast<std::uint32_t>(number));
+        }
+        const auto play = [&](const Bytes& data, Bytes& saved, float& patch_shown) {
+            Bytes sound;
+            AudioUnit one = OpenUnit(t);
+            const Bytes given = laid_out ? WithData(plist, "data", &data) : Bytes();
+            if (one != nullptr && !given.empty() && GiveState(t, core, m, one, given)) {
+                core.AudioUnitGetParameter(one, 0, 0, 0, &patch_shown);
+                sound = Render(t, one, 40);
+                saved = StateEntry(core, m, TakeState(t, core, m, one), "data");
+            }
+            CloseUnit(t, one);
+            return sound;
+        };
+        Bytes saved_new, saved_stand_in;
+        float shown_new = -1.0f, shown_stand_in = -1.0f;
+        const Bytes as_new = play(with_tail, saved_new, shown_new), as_stand_in = play(stand_in, saved_stand_in, shown_stand_in);
+        const bool plays = Loud(as_new) && as_new == as_stand_in && shown_new == 0.0f && shown_stand_in == 87.0f;
+        const bool kept = !with_tail.empty() && saved_new == with_tail;
+        AudioUnit back = OpenUnit(t);
+        const Bytes given = laid_out ? WithData(plist, "data", &with_tail) : Bytes();
+        bool way_back = false;
+        if (back != nullptr && !given.empty() && GiveState(t, core, m, back, given)) {
+            Render(t, back, 4);
+            core.AudioUnitSetParameter(back, 0, 0, 0, 44.0f, 0);
+            Render(t, back, 4);
+            const Bytes after = StateEntry(core, m, TakeState(t, core, m, back), "data");
+            way_back = after.size() == plain.size() && after[8] != 11 && after[8] != static_cast<std::uint8_t>(931 & 0xFF);
+        }
+        CloseUnit(t, back);
+        Report(laid_out && plays && kept && way_back,
+               "NP AU: a project with program 97 and Patch at 1 (%zu bytes): the patch that stands in for it plays to the bit (%d), Patch shows %.0f, the state saved again the same "
+               "(%d); Patch moved by the host to 45 plays 45, nothing of the new preset left (%d)",
+               with_tail.size(), plays, static_cast<double>(shown_new) + 1.0, kept, way_back);
     }
 
     // ---- its window, as Logic asks for it: the view's bundle and class (CocoaUI), the factory's view ----
