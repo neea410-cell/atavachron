@@ -769,10 +769,9 @@ class ChoiceCell {
     static Choice Unpack(std::uint32_t packed) { return Choice{static_cast<int>(packed & 0xFFFFu), static_cast<int>(packed >> 16)}; }
     std::atomic<std::uint32_t> packed_{0};
 };
-/// What was said of one half of the pair on one side, for the other to hear by way of the host, sooner or later: the last kRoom values in
-/// their order, each with when it was said - by the clock its hearer lives by: the processor hears as sound is played (Plugin::run_), the
-/// controller as time goes by (NowMs). What has not come within the time a host takes (`within`) does not come. Any thread says and
-/// hears; none stands still for it.
+/// What was said of one half of the pair on the controller's side, for the processor to hear by way of the host, sooner or later: the last
+/// kRoom values in their order, each with when it was said, by the sound the processor has played (Plugin::run_). What has not come within
+/// the time a host takes (`within`) does not come. Any thread says and hears; none stands still for it.
 class Words {
   public:
     Words() {
@@ -832,6 +831,17 @@ class Words {
     static_assert(std::atomic<std::uint64_t>::is_always_lock_free, "the audio thread never waits for a word");
     std::atomic<std::uint64_t> word_[kRoom];
     std::atomic<std::uint32_t> count_{0};
+};
+/// Of each value of one half of the pair, till when (NowMs) it is no news for the controller: it plays, or has just played or been chosen here,
+/// and a host tells of it late, or again and again. Any thread notes and asks.
+class Echo {
+  public:
+    void Note(int value, std::uint64_t until) { until_[value].store(until, std::memory_order_relaxed); }
+    bool Has(int value, std::uint64_t now) const { return static_cast<std::int64_t>(until_[value].load(std::memory_order_relaxed) - now) >= 0; }
+
+  private:
+    static_assert(kNewPlaces < kPatchSteps, "there is a place for each value of either half");
+    std::atomic<std::uint64_t> until_[kPatchSteps] = {};
 };
 
 /// The bypass is a parameter of one step: on from the middle up, by the same rule.
@@ -4718,16 +4728,20 @@ class Plugin {
         if (IsNew(place) && step >= 0) next.step = step;
         const bool audio_unit = audio_unit_.load(std::memory_order_relaxed), at_once = handler_ == nullptr || replaying_ || audio_unit;
         const bool moved[2] = {next.step != was.step || (!IsNew(place) && next.step != going.step), next.program != was.program || next.program != going.program};
+        if (audio_unit) {                           // a project's Patch, given again, waits at the wrapper yet: it is from before this choice
+            if (const int waits = ahead_[0].Last(Run(), PassedOn()); waits >= 0) told_[0].Say(waits, Run());
+            ahead_[0].Forget();
+        }
         for (int half = 0; half < 2; ++half) {
             const bool told = moved[half] && handler_ != nullptr && !(half == 1 && audio_unit);
-            // In an Audio Unit the value of Patch that waits at the wrapper, if the host's, is from before this choice (HearHostWord).
-            const bool waits = half == 0 && audio_unit && ahead_[0].Last(Run(), PassedOn()) >= 0;
-            if (told || waits) told_[half].Say(next.Half(half), Run());
-            if (told) MayComeBack(half, next.Half(half));
-            if (audio_unit) ahead_[half].Forget();
-            else if (at_once && !told) ahead_[half].Outdate();
+            if (told) {
+                told_[half].Say(next.Half(half), Run());
+                MayComeBack(half, next.Half(half), audio_unit ? kOwnBackMs : kLateMs);
+            } else if (at_once) {
+                PassOver(half);
+            }
         }
-        if (at_once) wanted_.Set(next);
+        if (at_once) MovePair([&](Choice& now) { now = next; });
         FollowChoice();
         ClearSolo();
         if (handler_ != nullptr) {
@@ -5712,7 +5726,7 @@ class Plugin {
             plugin.ahead_[half].Forget();
             plugin.MayComeBack(half, kept.choice.Half(half));
         }
-        plugin.just_recalled_.store(true, std::memory_order_relaxed);
+        plugin.recalled_.store(kept.choice.step, std::memory_order_relaxed);
         plugin.wanted_bypass_.store(kept.bypassed, std::memory_order_relaxed);
         plugin.wanted_level_.store(kept.level_step, std::memory_order_relaxed);
         for (int control = 0; control < kControls; ++control) {
@@ -6794,7 +6808,7 @@ class Plugin {
     void TakeChanges(Steinberg_Vst_IParameterChanges* changes, bool rolling) {
         morph_queue_ = nullptr;
         expression_queue_ = nullptr;
-        const bool just_recalled = just_recalled_.exchange(false, std::memory_order_relaxed);
+        const int recalled = recalled_.exchange(-1, std::memory_order_relaxed);
         if (changes == nullptr) {
             return;
         }
@@ -6829,7 +6843,7 @@ class Plugin {
                 for (Steinberg_int32 point = 0; point < points; ++point) {
                     if (queue->lpVtbl->getPoint(queue, point, &offset, &value) != Steinberg_kResultOk) continue;
                     const int word = id == kPatchParameter ? StepOf(value) : NewStepOf(value);
-                    if (word != before) HearHostWord(id == kPatchParameter ? 0 : 1, word, id == kPatchParameter && just_recalled && !rolling);
+                    if (word != before) HearHostWord(id == kPatchParameter ? 0 : 1, word, id == kPatchParameter && word == recalled && !rolling);
                     before = word;
                 }
                 continue;
@@ -6854,33 +6868,28 @@ class Plugin {
 
     /// The host's word for one half of the pair, by its queue: it is what plays. It is the window's own choice come from the host, or what
     /// the host told the controller first: then what was said before it is past, what was said after it is on its way still. Or it is
-    /// new - a lane's -: nothing said before it counts any more. The controller may be told the same, sooner or later (echo_).
+    /// new - a lane's -: nothing said before it counts any more. And once the window's last choice plays, none of its choices is waited
+    /// for: of several made since its last block a host may pass on the last alone.
     /// Patch in an Audio Unit (AudioUnitHandler), which has no Patch 91-128 - every VST3 host has, whatever it has asked -: there Patch is
     /// the only way back from a new preset, and what the host says of it plays - a lane, its menu of presets, its present value again,
-    /// too: a lane of Patch then sounds the same from wherever it is started. Two things are not the host's: a value from before the
-    /// window's choice of a new preset - the window's own or the host's, still at the wrapper then (SwitchProgram) -, and `given_again`: the
-    /// value a project brought, given again with the first block after it while the song stands.
+    /// too: a lane of Patch then sounds the same from wherever it is started. Two things are not news: a value from before the window's choice
+    /// of a new preset, which was at the wrapper still (told_), and `given_again`: the value a project brought, given again with the first
+    /// block after it while the song stands.
     void HearHostWord(int half, int value, bool given_again = false) {
         const std::uint64_t run = Run();
         const bool alone = half == 0 && audio_unit_.load(std::memory_order_relaxed);
         const auto chosen = told_[half].Find(value, run, PassedOn());
         const auto shown = chosen ? std::nullopt : ahead_[half].Find(value, run, PassedOn());
-        const Choice before = wanted_.Move([&](Choice& now) {
+        const Choice before = MovePair([&](Choice& now) {
             if (alone && !((chosen || given_again) && value == now.step)) now.program = 0;
             now.Half(half) = value;
         });
         if (!alone || (!chosen && !shown)) MayComeBack(half, value);
-        // What the window chose before a lane's word, and what the host said before the window's choice, is past; so is what plays now. It may
-        // come yet - but not from an Audio Unit's wrapper, which has the last value alone.
-        const auto past = [&](Words& said) {
-            if (alone) said.Forget();
-            else said.Outdate();
-        };
         if (chosen) told_[half].HeardTo(*chosen);
+        if (chosen ? told_[half].Last(run, PassedOn()) == value : !shown) told_[half].Outdate();
+        if (alone) told_[half].Forget();            // an Audio Unit's wrapper has the last value alone
         if (shown) ahead_[half].HeardTo(*shown);
-        if (!chosen && !shown) past(told_[half]);
-        if (!shown || ahead_[half].Last(run, PassedOn()) == value) past(ahead_[half]);
-        if (alone) past(ahead_[1]);
+        if (!shown || ahead_[half].Last(run, PassedOn()) == value) PassOver(half);
         if (before.Place() != wanted_.Get().Place()) {
             ClearSolo();                            // no tap stays soloed in another preset
         }
@@ -6945,12 +6954,12 @@ class Plugin {
             if (patch >= 0) now = now.With(patch);
             if (program >= 0) now = now.With(program);
         };
-        const Choice before = wanted_.Move(choose);
+        const Choice before = MovePair(choose);
         Choice now = before;
         choose(now);
         for (int half = patch >= 0 ? 0 : 1; half < 2; ++half) {     // the later word, for what the window or the host said before it
             told_[half].Outdate();
-            ahead_[half].Outdate();
+            PassOver(half);
             if (now.Half(half) != before.Half(half)) MayComeBack(half, now.Half(half));
         }
         report_patch_ = now.step != before.step;    // what the block has come to, no step between (R-45)
@@ -6980,34 +6989,54 @@ class Plugin {
         }
         return pair;
     }
-    /// What plays or is chosen here the host may tell the controller of for a second yet, more than once (ShowHostWord). Noted twice a second
-    /// at the most, however often a host says it.
-    static constexpr std::uint64_t kLateMs = 1000;
-    void MayComeBack(int half, int value) {
-        const std::uint64_t now = NowMs();
-        if (!echo_[half].Find(value, now, kLateMs / 2)) echo_[half].Say(value, now);
+    /// What was heard or chosen here the host may tell the controller of yet, late or again and again: for a second it is no news there
+    /// (ShowHostWord). An Audio Unit's wrapper never tells the window's own choice back, but a host might, at once.
+    static constexpr std::uint64_t kLateMs = 1000, kOwnBackMs = 250;
+    void MayComeBack(int half, int value, std::uint64_t within = kLateMs) { echo_[half].Note(value, NowMs() + within); }
+    /// The pair moves - by the host's word, by MIDI, by the window where that is at once -, and what it leaves has played till now: it may come
+    /// back, too, but not from an Audio Unit's wrapper, which says a thing once. What the pair was. (A project leaves nothing behind.)
+    template <typename Change>
+    Choice MovePair(Change change) {
+        Choice now;
+        const Choice before = wanted_.Move([&](Choice& pair) {
+            change(pair);
+            now = pair;
+        });
+        for (int half = 0; half < 2 && !audio_unit_.load(std::memory_order_relaxed); ++half) {
+            if (now.Half(half) != before.Half(half)) MayComeBack(half, before.Half(half));
+        }
+        return before;
+    }
+    /// A later word than what the host had told the controller alone: that is an old one from now on.
+    void PassOver(int half) {
+        const int shown = ahead_[half].Last(Run(), PassedOn());
+        if (shown >= 0 && !audio_unit_.load(std::memory_order_relaxed)) MayComeBack(half, shown);
+        ahead_[half].Forget();
     }
     /// The host's word for one half, told to the controller. What plays is no news, nor what played or was chosen a moment ago: a host
     /// tells the controller late, again and again, and what MIDI chose before what a lane said (R-38). And while the window's choice of
     /// the half is on its way no word here undoes it: only the processor can say otherwise (R-48). Else the host is ahead of the
     /// processor, or no sound runs: it is shown until the processor hears of it - once, for a second of sound -, and not kept.
-    /// An Audio Unit's wrapper says a thing once, and the one value of Patch it has to pass on is now the host's: another preset at once.
+    /// In an Audio Unit it is another preset, and at once, as the window's choices are there: the wrapper tells the controller each thing
+    /// once, before the processor or after it, and has one value of Patch to pass on, the last. The project's own, given again before the
+    /// first block, is no news.
     void ShowHostWord(int half, int value) {
         constexpr std::uint64_t kEver = ~std::uint64_t{0} >> 1;
-        const std::uint64_t run = Run();
-        const auto late = echo_[half].Find(value, NowMs(), kLateMs);
-        const bool plays = value == wanted_.Get().Half(half);
+        const std::uint64_t run = Run(), now = NowMs();
+        const bool late = echo_[half].Has(value, now), plays = value == wanted_.Get().Half(half);
         if (half == 0 && audio_unit_.load(std::memory_order_relaxed)) {
-            if (late) {
-                echo_[0].HeardTo(*late);
+            if (plays && value == recalled_.load(std::memory_order_relaxed)) {
+                ahead_[0].Say(value, run);          // the first block brings it (SwitchProgram)
+            } else if (late) {
+                echo_[0].Note(value, 0);
             } else {
-                told_[0].Forget();
-                ahead_[0].Say(value, run);
-                ahead_[1].Say(0, run);
+                ahead_[0].Forget();
+                told_[0].Say(value, run);
+                wanted_.Set(Choice{value, 0});
             }
         } else if (late || plays) {
             MayComeBack(half, value);               // and may be said again
-            if (plays) ahead_[half].Outdate();      // the host is back there
+            if (plays) ahead_[half].Forget();       // the host is back there
         } else if (told_[half].Last(run, PassedOn()) < 0 && ahead_[half].Last(run, kEver) != value) {
             ahead_[half].Say(value, run);
         }
@@ -7934,9 +7963,9 @@ class Plugin {
     // What is said of each half on one side and not yet heard on the other: 0 Patch's, 1 Patch 91-128's.
     Words told_[2];                                 // the window's choices, told the host: for the processor
     Words ahead_[2];                                // the host's words for the controller that the processor has not heard yet
-    Words echo_[2];                                 // what plays or was chosen a moment ago: the host may tell the controller of it yet
+    Echo echo_[2];                                  // what plays or was chosen a moment ago: the host may tell the controller of it yet
     std::atomic<bool> audio_unit_{false};           // made by the Audio Unit's wrapper: a host without Patch 91-128 (HearHostWord)
-    std::atomic<bool> just_recalled_{false};        // a project was given and no block has played since
+    std::atomic<int> recalled_{-1};                 // Patch of the project given last, till a block has played since; -1: none
     std::atomic<bool> wanted_bypass_{false};
     std::atomic<int> wanted_level_{kLevelZeroStep};
     std::atomic<float> wanted_position_[kControls];
