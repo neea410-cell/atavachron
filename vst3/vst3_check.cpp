@@ -14946,6 +14946,138 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
                "counts, then the second plays (%s)", one, two, two, one, steps.c_str());
     }
 
+    // Several choices one after the other since the host's last block, and of what each parameter was told it passes on the last alone, as its value at
+    // one moment: that plays, and nothing else is waited for. A lane's word after it - in the next block, or in the same - is the lane's, though the
+    // host went past the same value a moment ago: shown, kept, the project opened, and heard, the bits of a plug-in that has had the host's blocks alone.
+    {
+        struct Case {
+            std::vector<int> keys;
+            int lane;                               // which of the listed the lane is at
+            bool one_block;
+        };
+        const std::vector<Case> cases = {{{kKeyDown, kKeyDown, kKeyUp}, 1, false},
+                                         {{kKeyDown, kKeyDown, kKeyUp}, 1, true},
+                                         {{kKeyDown, kKeyDown, kKeyDown, kKeyUp, kKeyUp}, 2, false},
+                                         {{kKeyDown, kKeyUp, kKeyDown, kKeyUp}, 0, false}};
+        const auto start = StateBytes(NumberOf(89), false, 0, std::vector<ControlBytes>(8));
+        const auto blocks_of = [&](const Case& one, const std::vector<std::pair<Steinberg_Vst_ParamID, double>>& told) {
+            std::vector<Changes> blocks(one.one_block ? 1 : 2);
+            for (const Steinberg_Vst_ParamID id : {kPatchParameter, kNewPatchParameter}) {
+                std::vector<std::pair<Steinberg_int32, double>> points;
+                for (const auto& edit : told) {
+                    if (edit.first == id) points = {{0, edit.second}};
+                }
+                const std::pair<Steinberg_int32, double> lane = {one.one_block ? 32 : 0, NewPatchOf(listed[static_cast<std::size_t>(one.lane)])};
+                if (id == kNewPatchParameter && one.one_block) points.push_back(lane);
+                if (!points.empty()) blocks.front().Line(id, points);
+                if (id == kNewPatchParameter && !one.one_block) blocks.back().Line(id, {lane});
+            }
+            return blocks;
+        };
+        int right_one = 0;
+        std::string wrong;
+        for (const Case& one : cases) {
+            const int expected = listed[static_cast<std::size_t>(one.lane)];
+            MorphWindow window;
+            if (!window.Open(module, host, start, 3)) {
+                window.Close();
+                continue;
+            }
+            window.handler.Forget();
+            for (const int code : one.keys) key(window, code);
+            Pump(60);
+            auto blocks = blocks_of(one, window.handler.told);
+            for (Changes& changes : blocks) window.plugin.Play(silence, silence, left, right, 64, &changes);
+            Pump(60);
+            const auto saved = window.plugin.State();
+            const bool agreed = shows(window, expected) && kept_program(window) == expected;
+            int opens = 0;
+            const Stereo opened = opened_sound(saved, &opens, nullptr), sound = heard(window);
+            Instance plain;
+            plain.Make(module, host, nullptr);
+            plain.RecallState(start);
+            plain.Start(48000.0, 512);
+            for (Changes& changes : blocks) plain.Play(silence, silence, left, right, 64, &changes);
+            const auto alone = plain.State();
+            for (int block = 0; block < 60; ++block) plain.Play(silence, silence, left, right, 64);
+            const Stereo music = TestSound(48000.0, 1.0);
+            Stereo by_hand;
+            by_hand.Resize(music.size());
+            for (std::size_t at = 0; at < music.size(); at += 512) {
+                const int frames = static_cast<int>(std::min<std::size_t>(512, music.size() - at));
+                plain.Play(music.left.data() + at, music.right.data() + at, by_hand.left.data() + at, by_hand.right.data() + at, frames);
+            }
+            plain.Stop();
+            plain.Free();
+            const bool good = agreed && opens == 2000 + expected && Peak(sound) > 0.001 && Compare(sound, by_hand).samples == 0 && Compare(opened, opened_sound(alone, nullptr, nullptr)).samples == 0;
+            right_one += good ? 1 : 0;
+            if (!good) {
+                wrong += " [" + std::to_string(one.keys.size()) + " keys" + (one.one_block ? ", one block" : "") + ", the lane at " + std::to_string(expected) + ": shows " + ShownName(window.child) + ", opens with "
+                    + std::to_string(opens - 2000) + "]";
+            }
+            window.Close();
+        }
+        Report(right_one == static_cast<int>(cases.size()), "R-48 from 90, by keys of the window, there and back between two blocks of the host's, the last alone passed on, then a lane at one of the others: what "
+               "the lane says is shown, kept, opened and heard, to the bit (%d/%zu)%s", right_one, cases.size(), wrong.c_str());
+    }
+
+    // By the clock: a program a lane has left a moment ago, told the controller late, is an old one for a second from then - it had played for more than a second,
+    // heard once; or had come back a moment before. And a lane through every program of the original's in a moment, the host telling the first of them last. What plays
+    // is shown, and Down goes on from it.
+    {
+        const int before = listed[0], now = listed[1];
+        const auto lane = [&](MorphWindow& window, int program) { play(window, {{kNewPatchParameter, NewPatchOf(program)}}); };
+        std::string steps;
+        for (const bool came_back : {false, true}) {
+            MorphWindow window;
+            if (window.Open(module, host, StateBytes(NumberOf(89), false, 0, std::vector<ControlBytes>(8)), 3)) {
+                lane(window, before);
+                if (came_back) {
+                    Pump(100);
+                    lane(window, listed[3]);
+                    Pump(250);
+                    lane(window, before);
+                }
+                Pump(came_back ? 80 : 1150);
+                lane(window, now);
+                Pump(came_back ? 700 : 200);
+                say(window, before);
+                Pump(60);
+                const bool stays = shows(window, now) && kept_program(window) == now;
+                key(window, kKeyDown);
+                Pump(60);
+                steps += stays && shows(window, listed[2]) ? "1" : "0";
+            }
+            window.Close();
+        }
+        for (const bool one_block : {true, false}) {
+            MorphWindow window;
+            if (window.Open(module, host, clean, 3)) {
+                std::vector<std::pair<Steinberg_int32, double>> points;
+                for (int step = 0; step < kFactoryPlaces; ++step) points.push_back({4 * step, NormalizedOf(step)});
+                if (one_block) {
+                    float quiet[512] = {}, l[512], r[512];
+                    Changes changes;
+                    changes.Line(kPatchParameter, points);
+                    window.plugin.Play(quiet, quiet, l, r, 512, &changes);
+                } else {
+                    for (const auto& point : points) play(window, {{kPatchParameter, point.second}});
+                }
+                Pump(60);
+                window.plugin.controller->lpVtbl->setParamNormalized(window.plugin.controller, kPatchParameter, NormalizedOf(0));
+                Pump(60);
+                const Sides sides = SidesOf(window.plugin);
+                const bool stays = sides.Agree() && sides.playing == NumberOf(kFactoryPlaces - 1) && ShownName(window.child) == LabelOf(kFactoryPlaces - 1);
+                key(window, kKeyDown);
+                Pump(60);
+                steps += stays && shows(window, listed[0]) ? "1" : "0";
+            }
+            window.Close();
+        }
+        Report(steps == "1111", "R-48 a program a lane has left, told the controller late - it had played over a second, or come back a moment before -, and the first of a lane's %d in a moment, in one block or in as many: what "
+               "plays is shown, and Down goes on from it (%s)", kFactoryPlaces, steps.c_str());
+    }
+
     // R-50: Compare's keys play at once, as Undo does, whether the host passes the change on or not - and it is told. A plain choice waits for the host.
     {
         const int a = listed[0], b = listed[1];

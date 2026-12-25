@@ -1488,18 +1488,28 @@ int main(int count, char** arguments) {
                 play(false);
                 arrow(195);
                 arrow(195);
-                c.Pump(1.3);
+                c.Pump(0.4);
                 note(plays() == program && t.AudioUnitSetProperty(shown_unit, 36, 0, 0, &same, sizeof(same)) == 0);
-                c.Pump(0.1);
+                c.Pump(0.15);
+                note(plays() == 933);               // a project saved now has it, no block since
                 play(false);
                 note(plays() == 933);
+                // A project, its own Patch given again by the host, then the next of the new in the window, and only now the song: that is what plays.
+                note(GiveState(t, c, m, shown_unit, project));
+                patch(89);
+                c.Pump(0.15);
+                arrow(195);
+                const int next = plays();
+                play(true);
+                note(next > program && next <= 128 && plays() == next);
             }
             close_view();
             CloseUnit(t, shown_unit);
             shown_unit = nullptr;
-            Report(steps == "1111111111111", "NP/R-42 AU: 90 and %d by the window's arrows with no block between - %d, with 90's value back, too; a lane at 90 plays 90; 90 chosen and not passed on, "
+            Report(steps == "1111111111111111", "NP/R-42 AU: 90 and %d by the window's arrows with no block between - %d, with 90's value back, too; a lane at 90 plays 90; 90 chosen and not passed on, "
                    "a project of %d over 90: a lane at 90 plays 90; the project's own Patch given again with its first block leaves %d, 90 in the host's menu of presets plays 90; 90 by the host "
-                   "and then %d in the window plays %d, and 90 in the menu after both of them 90, with no block between (%s)", program, program, program, program, program, program, steps.c_str());
+                   "and then %d in the window plays %d, and 90 in the menu after both of them 90, kept at once, with no block between; the project's own 90 again, and then the next new one in the window plays that (%s)",
+                   program, program, program, program, program, program, steps.c_str());
         }
         m.Send<void>(host_window, "close");
         if (factory != nullptr) m.Send<void>(factory, "release");
