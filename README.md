@@ -32,6 +32,13 @@ written from the owner's manual and from measurements of a related unit.
 
 Get the latest build from [Releases](https://github.com/neea410-cell/atavachron/releases).
 
+> [!NOTE]
+> **The macOS and Linux versions are alpha.** They are the same plug-in as on Windows, with the same sound and presets, and
+> pass automated checks of sound, projects and window on their own systems, on a Mac Apple's `auval` too. What they lack is
+> real use: we have not tried the Mac version by hand in Logic or any other host, and the Linux one only in REAPER, at
+> version 0.5.0. Keep a copy of the projects you use it in, and please tell us what works and what does not in
+> [Issues](https://github.com/neea410-cell/atavachron/issues): the system, the host and what happened.
+
 - **Windows** (`Atavachron-<version>-win64.zip`): close your host, copy the folder `Atavachron.vst3` to
   `C:\Program Files\Common Files\VST3\` and let the host scan for new plug-ins. Atavachron appears under Arcane
   Harmonics, in the Delay category.
@@ -44,8 +51,6 @@ Get the latest build from [Releases](https://github.com/neea410-cell/atavachron/
   buffer there, as AU hosts give one value per buffer; on a Mac, Cmd does what Ctrl does elsewhere.
 - **Linux, alpha** (`Atavachron-<version>-linux-x86_64-alpha.tar.gz`): x86-64 with glibc 2.29 or later (Ubuntu 20.04,
   Debian 11, Fedora 30 and newer) and the system's libX11 and libcairo. Copy `Atavachron.vst3` to `~/.vst3/` and rescan.
-  The same plug-in, sound and presets; it passes the same automated checks and was tried in REAPER for Linux, but has
-  not been used much on real desktops yet - reports of what works and what does not are welcome.
 
 Each release also carries the user guide in English and Russian.
 
