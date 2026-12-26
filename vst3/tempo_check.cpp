@@ -725,11 +725,7 @@ int main(int count, char** arguments) {
                                                        {220, PlaceOfName("431")}, {300, kFactoryPlaces}, {380, PlaceOfName("922")}};
         const auto program_of_place = [](int place, int* bank_of) {
             *bank_of = place >= kFactoryPlaces ? 1 : 0;
-            if (place >= kFactoryPlaces) return place - kFactoryPlaces;
-            for (int program = 0; program < kFactoryPlaces; ++program) {
-                if (ud::PlaceOfProgram(ud::kPedalPatches, program) == place) return program;
-            }
-            return -1;
+            return place >= kFactoryPlaces ? place - kFactoryPlaces : NumberShown(place) - 1;      // the list's number less one
         };
         const auto play_lane = [&](Build& build, bool by_program) {
             Instance plugin;

@@ -1,8 +1,8 @@
-// The presets of programs 91 .. 128 (0.8, the author's decision 27 of 23.12.2026): one entry a preset, and nothing else to change
-// where one is added, replaced or taken away. A program without an entry is empty: "104 (empty)". Until 0.8 is out any may go;
-// after it a program's number is its preset's for good - projects, lanes and program changes name it.
+// The presets made for 0.8 (the author's decisions 27 of 23.12.2026 and 29 of 26.12.2026): one entry a preset, and nothing else to
+// change where one is added, replaced or taken away. Their numbers in the list are 82 and 88 .. 127; one without an entry is empty:
+// "125 (empty)". Until 0.8 is out any may go; after it a number is its preset's for good - projects, lanes and program changes name it.
 //
-//   program    91 .. 128, in order
+//   program    the number in the list, a program change's plus one: 82, 88 .. 127, in order
 //   name       plain letters, up to 47
 //   kind       what the browser finds it under: Delay, Chorus, Reverb, Mod, Rhythm - several with |
 //   tempo      what its notes were made at; a host's tempo moves them with Host sync
@@ -64,6 +64,29 @@ struct Preset {
 
 inline constexpr Preset kTable[] = {
     // line, group, source, TIME: note, ms, tap, fb, low, high, wave, sync, speed, its note, depth, phase, pan, level
+    {82, "Double Take", Delay, 120.0f, {10.0f, 10.0f, 0.0f, -1.5f}, Listed, {
+        {1, 1, 1, In   , {}     ,   19.0f, 100.0f, 0.0f, 0.0f, 2.7f, Sine    , 0, 2.7f, {}    , 4.3f, Normal ,  -9.0f, 8.5f},
+        {2, 2, 2, In   , {}     ,   28.0f, 100.0f, 0.0f, 0.0f, 2.7f, Sine    , 0, 2.3f, {}    , 4.0f, Normal ,   9.0f, 8.5f},
+    }},
+    {88, "Drum Room", Reverb, 104.0f, {10.0f, 10.0f, 0.0f, 0.0f}, Listed, {
+        {1, 1, 8, In   , {}     ,   61.0f,  11.5f, 4.0f, 2.8f, 3.5f, Sine    , 0, 0.0f, {}    , 0.0f, Normal ,  -5.0f, 6.5f},
+        {2, 1, 8, In   , {}     ,   61.0f,  21.3f, 4.0f, 2.8f, 3.5f, Sine    , 0, 0.0f, {}    , 0.0f, Normal ,   8.0f, 6.3f},
+        {3, 1, 8, In   , {}     ,   61.0f,  33.6f, 4.0f, 2.8f, 3.5f, Sine    , 0, 0.0f, {}    , 0.0f, Normal ,  -5.0f, 6.3f},
+        {4, 1, 8, In   , {}     ,   61.0f,  45.1f, 4.0f, 2.8f, 3.5f, Sine    , 0, 0.0f, {}    , 0.0f, Normal ,  10.0f, 6.0f},
+        {5, 1, 8, In   , {}     ,   61.0f,  57.4f, 4.0f, 2.8f, 3.5f, Sine    , 0, 0.0f, {}    , 0.0f, Normal , -10.0f, 5.8f},
+        {6, 1, 8, In   , {}     ,   61.0f,  72.1f, 4.0f, 2.8f, 3.5f, Sine    , 0, 0.0f, {}    , 0.0f, Normal ,   4.0f, 5.5f},
+        {7, 1, 8, In   , {}     ,   61.0f,  86.9f, 4.0f, 2.8f, 3.5f, Sine    , 0, 0.0f, {}    , 0.0f, Normal ,   7.0f, 5.3f},
+        {8, 1, 8, In   , {}     ,   61.0f, 100.0f, 4.0f, 2.8f, 3.5f, Sine    , 0, 0.0f, {}    , 0.0f, Normal ,  -7.0f, 5.8f},
+    }},
+    {89, "Bass Harmonized", Chorus, 132.0f, {10.0f, 10.0f, 0.0f, -1.0f}, Listed, {
+        {1, 1, 1, In   , {}     ,   13.0f, 100.0f, 0.0f, 6.6f, 0.0f, Triangle, 0, 3.4f, {}    , 5.6f, Normal ,  -9.0f, 8.0f},
+        {2, 2, 2, In   , {}     ,   18.0f, 100.0f, 0.0f, 6.6f, 0.0f, Triangle, 1, 5.0f, {}    , 4.9f, Normal ,   9.0f, 8.0f},
+        {3, 3, 3, In   , {}     ,   31.0f, 100.0f, 0.0f, 8.2f, 0.0f, Triangle, 0, 2.7f, {}    , 3.1f, Normal ,   0.0f, 6.0f},
+    }},
+    {90, "Bass Motion", Mod, 132.0f, {10.0f, 10.0f, 0.0f, -1.5f}, Listed, {
+        {1, 1, 1, In   , {}     ,    1.7f, 100.0f, 6.6f, 7.5f, 4.0f, Sine    , 0, 6.0f, {1, 4}, 9.0f, Normal ,  -6.0f, 8.5f},
+        {2, 2, 2, In   , {}     ,    2.1f, 100.0f, 6.6f, 7.5f, 4.0f, Sine    , 1, 1.5f, {}    , 9.0f, Normal ,   6.0f, 8.5f},
+    }},
     {91, "AT Aura Dual Echo", Delay, 125.0f, {7.8f, 10.0f, 0.0f, 0.0f}, Listed, {
         {1, 1, 2, In   , {3, 16},  360.0f, 100.0f, 4.3f, 1.8f, 5.9f, Sine    , 0, 2.5f, {}    , 3.2f, Normal , -10.0f, 7.5f},
         {3, 3, 4, In   , {3, 16},  360.0f, 100.0f, 4.3f, 1.8f, 5.9f, Sine    , 1, 7.5f, {}    , 3.2f, Normal ,  10.0f, 7.5f},
@@ -274,35 +297,18 @@ inline constexpr Preset kTable[] = {
         {7, 7, 7, From3, {}     ,   97.1f, 100.0f, 7.4f, 6.6f, 3.1f, Sine    , 1, 7.5f, {}    , 1.2f, Normal ,  10.0f, 7.5f},
         {8, 8, 8, From4, {}     ,  109.7f, 100.0f, 7.4f, 6.6f, 3.1f, Sine    , 1, 8.8f, {}    , 1.2f, Normal , -10.0f, 7.5f},
     }},
-    {125, "Double Take", Delay, 120.0f, {10.0f, 10.0f, 0.0f, -1.5f}, Listed, {
-        {1, 1, 1, In   , {}     ,   19.0f, 100.0f, 0.0f, 0.0f, 2.7f, Sine    , 0, 2.7f, {}    , 4.3f, Normal ,  -9.0f, 8.5f},
-        {2, 2, 2, In   , {}     ,   28.0f, 100.0f, 0.0f, 0.0f, 2.7f, Sine    , 0, 2.3f, {}    , 4.0f, Normal ,   9.0f, 8.5f},
-    }},
-    {126, "Drum Room", Reverb, 104.0f, {10.0f, 10.0f, 0.0f, 0.0f}, Listed, {
-        {1, 1, 8, In   , {}     ,   61.0f,  11.5f, 4.0f, 2.8f, 3.5f, Sine    , 0, 0.0f, {}    , 0.0f, Normal ,  -5.0f, 6.5f},
-        {2, 1, 8, In   , {}     ,   61.0f,  21.3f, 4.0f, 2.8f, 3.5f, Sine    , 0, 0.0f, {}    , 0.0f, Normal ,   8.0f, 6.3f},
-        {3, 1, 8, In   , {}     ,   61.0f,  33.6f, 4.0f, 2.8f, 3.5f, Sine    , 0, 0.0f, {}    , 0.0f, Normal ,  -5.0f, 6.3f},
-        {4, 1, 8, In   , {}     ,   61.0f,  45.1f, 4.0f, 2.8f, 3.5f, Sine    , 0, 0.0f, {}    , 0.0f, Normal ,  10.0f, 6.0f},
-        {5, 1, 8, In   , {}     ,   61.0f,  57.4f, 4.0f, 2.8f, 3.5f, Sine    , 0, 0.0f, {}    , 0.0f, Normal , -10.0f, 5.8f},
-        {6, 1, 8, In   , {}     ,   61.0f,  72.1f, 4.0f, 2.8f, 3.5f, Sine    , 0, 0.0f, {}    , 0.0f, Normal ,   4.0f, 5.5f},
-        {7, 1, 8, In   , {}     ,   61.0f,  86.9f, 4.0f, 2.8f, 3.5f, Sine    , 0, 0.0f, {}    , 0.0f, Normal ,   7.0f, 5.3f},
-        {8, 1, 8, In   , {}     ,   61.0f, 100.0f, 4.0f, 2.8f, 3.5f, Sine    , 0, 0.0f, {}    , 0.0f, Normal ,  -7.0f, 5.8f},
-    }},
-    {127, "Bass Harmonized", Chorus, 132.0f, {10.0f, 10.0f, 0.0f, -1.0f}, Listed, {
-        {1, 1, 1, In   , {}     ,   13.0f, 100.0f, 0.0f, 6.6f, 0.0f, Triangle, 0, 3.4f, {}    , 5.6f, Normal ,  -9.0f, 8.0f},
-        {2, 2, 2, In   , {}     ,   18.0f, 100.0f, 0.0f, 6.6f, 0.0f, Triangle, 1, 5.0f, {}    , 4.9f, Normal ,   9.0f, 8.0f},
-        {3, 3, 3, In   , {}     ,   31.0f, 100.0f, 0.0f, 8.2f, 0.0f, Triangle, 0, 2.7f, {}    , 3.1f, Normal ,   0.0f, 6.0f},
-    }},
-    {128, "Bass Motion", Mod, 132.0f, {10.0f, 10.0f, 0.0f, -1.5f}, Listed, {
-        {1, 1, 1, In   , {}     ,    1.7f, 100.0f, 6.6f, 7.5f, 4.0f, Sine    , 0, 6.0f, {1, 4}, 9.0f, Normal ,  -6.0f, 8.5f},
-        {2, 2, 2, In   , {}     ,    2.1f, 100.0f, 6.6f, 7.5f, 4.0f, Sine    , 1, 1.5f, {}    , 9.0f, Normal ,   6.0f, 8.5f},
-    }},
 };
 
-constexpr int kFirst = 91, kLast = 128;
-constexpr int kCount = kLast - kFirst + 1;
+/// The numbers that are these presets': 82, where the original has Blank, and from 88 on, where it has Loop Sampling 1 .. 3 and ends.
+/// Each has a step of its own in the host's parameter, in this order and the empty ones too: one filled later moves no lane.
+constexpr int kAlone = 82, kRunFirst = 88, kRunLast = 127;
+constexpr int kCount = 1 + kRunLast - kRunFirst + 1;
+constexpr int NumberAt(int index) { return index == 0 ? kAlone : kRunFirst + index - 1; }           // 0 .. kCount - 1
+constexpr int IndexOf(int number) {                 // -1: no number of theirs
+    return number == kAlone ? 0 : number >= kRunFirst && number <= kRunLast ? number - kRunFirst + 1 : -1;
+}
 
-/// The entry of a program; null: the program is empty.
+/// The entry of a number; null: it is empty, or none of these presets'.
 constexpr const Preset* Find(int program) {
     for (const Preset& preset : kTable) {
         if (preset.program == program) return &preset;
@@ -353,7 +359,7 @@ constexpr bool Right(const Preset& preset) {
     for (; preset.name[length] != '\0'; ++length) {
         if (preset.name[length] < ' ' || preset.name[length] > '~') return false;
     }
-    if (preset.program < kFirst || preset.program > kLast || length == 0 || length > 47 || (preset.kind & ~(Delay | Chorus | Reverb | Mod | Rhythm)) != 0
+    if (IndexOf(preset.program) < 0 || length == 0 || length > 47 || (preset.kind & ~(Delay | Chorus | Reverb | Mod | Rhythm)) != 0
         || preset.kind == 0 || !within(preset.bpm, 30.0f, 300.0f) || !within(preset.mix.effect, 0.0f, 10.0f) || !within(preset.mix.direct, 0.0f, 10.0f)
         || !within(preset.mix.direct_pan, -10.0f, 10.0f) || !within(preset.mix.level_db, ud::kLevelLowestDb, ud::kLevelHighestDb)) {
         return false;
@@ -409,6 +415,6 @@ constexpr int FirstWrong() {
     }
     return kNoneWrong;
 }
-static_assert(FirstWrong() == kNoneWrong, "an entry of programs 91 .. 128 is wrong: the program is the first number");
+static_assert(FirstWrong() == kNoneWrong, "an entry of the new presets is wrong: the program is the first number");
 
 }  // namespace programs

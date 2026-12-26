@@ -34,7 +34,7 @@
 #include "../host/wav.h"
 #include "factory_tempo.h"
 #include "graph_spread.h"
-#include "programs_91_128.h"
+#include "new_presets.h"
 
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -118,33 +118,73 @@ constexpr Steinberg_Vst_ParamID kFirstControlParameter = 3;     // "Control 1" .
 constexpr int kControls = 8;
 constexpr Steinberg_Vst_ParamID kExpressionParameter = kFirstControlParameter + kControls;     // "Expression" (0.3.1)
 constexpr int kParameters = 5 + kControls;           // Patch, Bypass, Level, the controls, Expression and Morph (0.7)
-constexpr int kMidiParameters = 6;                   // 0.8: CC70's and CC71's, Program, CC0's and CC32's, not automated; Patch 91-128 ...
+constexpr int kMidiParameters = 6;                   // 0.8: CC70's and CC71's, Program, CC0's and CC32's, not automated; New Patch ...
 constexpr Steinberg_Vst_ParamID kFactoryByCc = 14, kUserByCc = 15;    // ... their IDs (CheckMidi) ...
 constexpr Steinberg_Vst_ParamID kProgramParameter = 13, kBankByCc0 = 16, kBankLowByCc32 = 17;  // ... (CheckProgramChange, M11)
-constexpr int kPrograms = 128;                       // a program change's 0..127: the factory's 90, then the presets of 91 .. 128 (0.8)
+constexpr int kPrograms = 128;                       // a program change's 0..127: the list's 1 .. 128 (0.8)
 constexpr double kNoCcYet = 0.5;                     // CC70's parameter at first: between 63 and 64, no CC's value
-constexpr int kFactoryPlaces = ud::kPedalPatchCount;   // 1 .. 90, the factory's ...
+constexpr int kFactoryPlaces = ud::kPedalPatchCount;   // Patch's first 90 steps, the original's presets ...
 constexpr int kUserPlaces = 90;                          // ... and U1 .. U90, the user's (0.5.0)
 constexpr int kPlaces = kFactoryPlaces + kUserPlaces;    // Patch's steps: the new presets are none of them (CheckNewPrograms)
-constexpr Steinberg_Vst_ParamID kNewPatchParameter = 18;    // "Patch 91-128": Follow Patch, then programs 91 .. 128
-constexpr int kNewPrograms = kPrograms - kFactoryPlaces;
-double NewPatchOf(int program) { return static_cast<double>(program == 0 ? 0 : program - kFactoryPlaces) / static_cast<double>(kNewPrograms); }
-/// The programs of 91 .. 128 that have a preset, in order; `listed`: those the browser and its arrows have. Which go before 0.8 is
+constexpr Steinberg_Vst_ParamID kNewPatchParameter = 18;    // "New Patch": Follow Patch, then the new presets' numbers in the list
+
+// The list, 1 .. 128, as the window shows it and MIDI counts it (0.8, the author's decision 29 of 26.12.2026) - put together here from the
+// decision, not by the plug-in's code: the original's presets at the numbers they had, but its Blank at 128 and its Loop Sampling 1 .. 3 at
+// none; 82, where Blank was, and 88 .. 127 are the new presets'.
+constexpr int kNewPrograms = 41;
+const std::vector<int>& NewNumbers() {
+    static const std::vector<int> numbers = [] {
+        std::vector<int> all = {82};
+        for (int number = 88; number <= 127; ++number) all.push_back(number);
+        return all;
+    }();
+    return numbers;
+}
+/// The step of "New Patch" for a number of the list: 1 .. 41; 0: Follow Patch.
+int NewStepOf(int program) {
+    if (program == 0) return 0;
+    const auto& all = NewNumbers();
+    const auto at = std::find(all.begin(), all.end(), program);
+    if (at == all.end()) Report(false, "a check asks New Patch for %d, which is no new preset's number", program);
+    return static_cast<int>(at - all.begin()) + 1;
+}
+double NewPatchOf(int program) { return static_cast<double>(NewStepOf(program)) / static_cast<double>(kNewPrograms); }
+/// The number in the list of a preset of Patch's, by its place 0 .. 89; 0: the list leaves it out.
+int NumberShown(int place) {
+    const int original = static_cast<int>(ud::kPedalPatches.number[place]);
+    return original == 911 ? 128 : original >= 931 ? 0 : place + 1;
+}
+/// ... and back: Patch's place 0 .. 89; -1: the number is a new preset's, or empty.
+int PlaceShownAt(int number) {
+    for (int place = 0; number > 0 && place < kFactoryPlaces; ++place) {
+        if (NumberShown(place) == number) return place;
+    }
+    return -1;
+}
+const int kBlankPlace = PlaceShownAt(128);
+[[maybe_unused]] constexpr int kBeforeTheRun = 86;    // the place of 87, the last of the original's before the new ones from 88 on
+/// The numbers of the new presets' that have one, in order; `listed`: those the browser and its arrows have. Which go before 0.8 is
 /// out is the author's to say: no check may need one of them in particular (R-44).
 std::vector<int> PresentPrograms(bool listed = false) {
     std::vector<int> present;
-    for (int program = kFactoryPlaces + 1; program <= kPrograms; ++program) {
+    for (const int program : NewNumbers()) {
         const programs::Preset* preset = programs::Find(program);
         if (preset != nullptr && (!listed || preset->browser == programs::Listed)) present.push_back(program);
     }
     return present;
 }
+/// Those that stand one after the other in the list: from 88 on.
+[[maybe_unused]] std::vector<int> PresentRun(bool listed = false) {
+    std::vector<int> run = PresentPrograms(listed);
+    run.erase(run.begin(), std::lower_bound(run.begin(), run.end(), 88));
+    return run;
+}
 /// A check that wants a few of them says so where the table has fewer; it is never read past its end (R-52).
 bool EnoughPrograms(const std::vector<int>& programs, std::size_t least, const char* check) {
-    if (programs.size() < least) Report(false, "%s wants %zu of the presets of 91 .. 128, there are %zu", check, least, programs.size());
+    if (programs.size() < least) Report(false, "%s wants %zu of the new presets, there are %zu", check, least, programs.size());
     return programs.size() >= least;
 }
-/// A program's name, 91 .. 128, as its table has it.
+/// A new preset's label, as its table has it.
 std::string NewLabelOf(int program) {
     const programs::Preset* preset = programs::Find(program);
     return std::to_string(program) + " " + (preset != nullptr ? preset->name : "(empty)");
@@ -355,7 +395,8 @@ int EditedIn(const std::vector<unsigned char>& state, std::vector<std::pair<int,
     return read;
 }
 
-/// The label of a place, as the plug-in names it - the user's slots empty, as the check's own bank leaves them.
+/// The label of a place, as the plug-in names it - the user's slots empty, as the check's own bank leaves them; a preset the list
+/// leaves out has no number in it.
 std::string LabelOf(int place) {
     char label[160];
     if (place >= kFactoryPlaces) {
@@ -374,9 +415,15 @@ std::string LabelOf(int place) {
         if (mark != std::string::npos) {
             name.resize(mark);
         }
-        std::snprintf(label, sizeof(label), "%d %s", place + 1, name.c_str());
+        if (NumberShown(place) == 0) return name;
+        std::snprintf(label, sizeof(label), "%d %s", NumberShown(place), name.c_str());
     }
     return label;
+}
+/// The label of a number of the list, 1 .. 128.
+std::string ListLabelOf(int number) {
+    const int place = PlaceShownAt(number);
+    return place >= 0 ? LabelOf(place) : NewLabelOf(number);
 }
 
 /// "011" to the place in the pedal's list.
@@ -1727,6 +1774,23 @@ void CheckInterfaces(Module& module, HostContext& host) {
             == Steinberg_kResultOk && restored == NormalizedOf(place);
     }
     Report(legacy_count == 27 && legacy_ok, "Names: %d Legacy names, 90 original program labels still resolve", legacy_count);
+    // The four whose number has changed (decision 29): Blank by 128, by the text it had and by its name; Loop Sampling by its old text and its
+    // name; the numbers 82 and 88 .. 90 alone, or with their new presets' names, are none of Patch's.
+    const auto place_typed = [&](const std::string& words) {
+        auto wide = Wide(words);
+        double value = -1.0;
+        return controller->lpVtbl->getParamValueByString(controller, kPatchParameter, wide.data(), &value) == Steinberg_kResultOk
+            ? static_cast<int>(std::lround(value * (kPlaces - 1))) : -1;
+    };
+    std::string moved_texts;
+    const auto note_text = [&](bool good) { moved_texts += good ? "1" : "0"; };
+    note_text(LabelOf(kBlankPlace) == "128 Blank" && LabelOf(PlaceOfName("932")) == "Loop Sampling 2");
+    note_text(place_typed("128 Blank") == kBlankPlace && place_typed("128") == kBlankPlace && place_typed("82 Blank") == kBlankPlace && place_typed(" blank") == kBlankPlace);
+    note_text(place_typed("89 Loop Sampling 2") == PlaceOfName("932") && place_typed("loop sampling 2") == PlaceOfName("932") && place_typed("932") == PlaceOfName("932"));
+    note_text(place_typed("82") < 0 && place_typed("88") < 0 && place_typed("90") < 0 && place_typed(ListLabelOf(88)) < 0 && place_typed("127") < 0);
+    note_text(place_typed("88 Loop Sampling 2") < 0 && place_typed("Loop Sampling") < 0 && place_typed("Loop Sampling 22") < 0 && place_typed("83") == 82);
+    Report(moved_texts == "11111", "Names: Blank is 128, Loop Sampling 1 - 3 have no number; the texts earlier versions gave them are read still, 82 and 88 .. 90 alone are none of Patch's (%s)",
+           moved_texts.c_str());
     const bool moves = controller->lpVtbl->setParamNormalized(controller, kPatchParameter, 0.5) == Steinberg_kResultOk
         && controller->lpVtbl->getParamNormalized(controller, kPatchParameter) == NormalizedOf(kPlaces / 2)
         && controller->lpVtbl->setParamNormalized(controller, kPatchParameter, 1.0) == Steinberg_kResultOk
@@ -2591,7 +2655,7 @@ struct Presets {
     int main_edits = 0;
     std::vector<unsigned char> stand_in_record;     // the patch and tempo of the main list's record of the first number
     std::vector<std::pair<int, std::vector<unsigned char>>> own;    // the edits kept in NP01
-    /// The one that is heard: of 91 .. 128 where the one that stands in for it is at the head - else Patch 91-128 is on an empty program.
+    /// The one that is heard: a new one where the one that stands in for it is at the head - else New Patch is on an empty number.
     int Playing() const { return playing != 0 && head == stand_in ? playing : head; }
     int Patch() const { return playing != 0 ? patch : head; }
 };
@@ -5544,13 +5608,11 @@ void CheckUserPatches(Module& module, HostContext& host, const Paths& paths) {
     };
     ClickAt(child, kPreviousX, kTopMiddle);
     Pump(160);
-    // The preset before U1 is the last of 91 .. 128 (0.8): Patch stays on U1 under it, and the draft goes as with any other.
-    const auto before_the_users = PresentPrograms(true);
-    const int before_u1 = EnoughPrograms(before_the_users, 1, "Recall: U1") ? before_the_users.back() : 0;
+    // The preset before U1 is the list's last, 128 Blank (decision 29): one of Patch's, and the draft goes as with any other.
     const auto new_shown = [&]() { return controller->lpVtbl->getParamNormalized(controller, kNewPatchParameter); };
-    const bool user_away = shown_place() == u1 && new_shown() == NewPatchOf(before_u1) && PresetsIn(plugin.State()).playing == 2000 + before_u1;
+    const bool user_away = shown_place() == kBlankPlace && new_shown() == 0.0 && PresetsIn(plugin.State()).Playing() == 911;
     const bool user_undo = undo_user(false) && shown_place() == u1 && new_shown() == 0.0 && plugin.State() == unsaved_user;
-    const bool user_redo = undo_user(true) && new_shown() == NewPatchOf(before_u1);
+    const bool user_redo = undo_user(true) && shown_place() == kBlankPlace && new_shown() == 0.0;
     ClickAt(child, kNextX, kTopMiddle);
     Pump(160);
     const bool user_stored = shown_place() == u1 && new_shown() == 0.0 && plugin.State() == project && unsaved_user != project;
@@ -8852,8 +8914,8 @@ void CheckMidiWindow(Module& module, HostContext& host) {
     Pump(50);
     const std::string after = ShownName(child);
     const double patch = controller->lpVtbl->getParamNormalized(controller, kPatchParameter);
-    // M11: a program change in bank 0 to program 20 - the factory's PlaceOfProgram(20) - is shown the same way.
-    const int program_place = ud::PlaceOfProgram(ud::kPedalPatches, 20);
+    // M11: a program change in bank 0 to program 20 - the list's 21 - is shown the same way.
+    const int program_place = PlaceShownAt(21);
     Changes program;
     program.Add(kBankByCc0, 0.0);
     program.Add(kProgramParameter, 20.0 / static_cast<double>(kPrograms - 1));
@@ -10011,7 +10073,7 @@ void CheckMorphLanes(Module& module, HostContext& host) {
 // ---- checks: MIDI in (0.8; Atavachron-MIDI-Input-Spec-RU.md: M02, M03, M07, M13) -------------------------------------------
 // One event bus in, "MIDI In", 16 channels. IMidiMapping maps a fixed table on every channel of it: CC11 and CC4 to
 // Expression, CC1 to Morph, CC20-27 to Control 1-8, and CC70 and CC71 to parameters of their own - 14 and 15 - whose
-// value n = round(127 v) chooses a preset: 0..89 the factory's n+1 (CC70) or U(n+1) (CC71), 90..127 nothing; CC0 and CC32,
+// value n = round(127 v) chooses a preset: the list's n+1 (CC70) or U(n+1) (CC71), of which 90..127 are nothing; CC0 and CC32,
 // the bank of a program change, to 16 and 17 (M11, CheckProgramChange; 13 is the program change's own). No other CC is
 // mapped: not 7 and 10 (a MIDI track's volume and pan), 64, 120-127, aftertouch, pitch bend. Those two parameters are not automated and not hidden - as JUCE's for MIDI CC, so that
 // a host may set them -, 127 steps, 1.0 (nothing) at first. A preset they choose is chosen as Patch's automation chooses
@@ -10113,7 +10175,7 @@ void CheckMidi(Module& module, HostContext& host, const Paths& paths) {
         && controller->lpVtbl->normalizedParamToPlain(controller, kFactoryByCc, 44.0 / 127.0) == 44.0
         && controller->lpVtbl->plainParamToNormalized(controller, kUserByCc, 6.0) == 6.0 / 127.0
         && text_of(kFactoryByCc, 44.0 / 127.0) == LabelOf(44) && text_of(kUserByCc, 6.0 / 127.0) == LabelOf(kFactoryPlaces + 6)
-        && text_of(kFactoryByCc, kNoCcYet) == "None" && text_of(kFactoryByCc, 1.0) == (programs::Find(128) != nullptr ? NewLabelOf(128) : "None")
+        && text_of(kFactoryByCc, kNoCcYet) == "None" && text_of(kFactoryByCc, 1.0) == ListLabelOf(128)
         && text_of(kUserByCc, 90.0 / 127.0) == "None"
         && controller->lpVtbl->setParamNormalized(controller, kFactoryByCc, 44.0 / 127.0) == Steinberg_kResultOk
         && controller->lpVtbl->getParamNormalized(controller, kFactoryByCc) == 44.0 / 127.0
@@ -10125,7 +10187,7 @@ void CheckMidi(Module& module, HostContext& host, const Paths& paths) {
            "controller they move nothing else",
            Narrow(factory_info.title).c_str(), Narrow(user_info.title).c_str());
 
-    // M13: every value of CC70 and CC71 chooses its preset, told to the host as Patch - CC70's 90..127 the new ones (CheckNewPrograms) -;
+    // M13: every value of CC70 and CC71 chooses its preset, told to the host as Patch - CC70's of the new ones as New Patch (CheckNewPrograms) -;
     // CC71's 90..127 nothing, nor what the two stand at first, handed over with everything else; the same again nothing.
     float silence[64] = {}, left[64], right_out[64];
     const auto number = [&]() {
@@ -10140,12 +10202,15 @@ void CheckMidi(Module& module, HostContext& host, const Paths& paths) {
             && changes.holds == 1 && (reported == nullptr || reported->holds == 1);
     };
     send(kUserByCc, 5, nullptr);                    // from U6: every factory preset after it is a change
-    int factory_right = 0, user_right = 0, told_right = 0;
-    for (int n = 0; n < 90; ++n) {
+    int factory_right = 0, user_right = 0, told_right = 0, of_the_original = 0;
+    for (int n = 0; n < 128; ++n) {
+        const int place = PlaceShownAt(n + 1);
+        if (place < 0) continue;                    // a new one's number, or an empty one
+        ++of_the_original;
         Reported reported;
         send(kFactoryByCc, n, &reported);
-        factory_right += number() == NumberOf(n) ? 1 : 0;
-        told_right += reported.count == 1 && reported.Last(kPatchParameter) == NormalizedOf(n) ? 1 : 0;
+        factory_right += number() == NumberOf(place) ? 1 : 0;
+        told_right += reported.count == 1 && reported.Last(kPatchParameter) == NormalizedOf(place) ? 1 : 0;
     }
     for (int n = 0; n < 90; ++n) {
         Reported reported;
@@ -10171,10 +10236,10 @@ void CheckMidi(Module& module, HostContext& host, const Paths& paths) {
     Reported again;
     send(kFactoryByCc, 44, &again);
     const bool same_quiet = again.count == 0 && number() == NumberOf(44);
-    Report(played && factory_right == 90 && user_right == 90 && told_right == 180 && beyond_right == 39 && same_quiet,
-           "M13 CC70 0..89: the factory's presets 1..90 (%d/90); CC71 0..89: U1..U90 (%d/90); each told to the host as Patch with "
-           "the block (%d/180); 90..127 of CC71, and what the two parameters are at first: nothing, nothing told (%d/39); the same value again: nothing (%d)",
-           factory_right, user_right, told_right, beyond_right, same_quiet);
+    Report(played && of_the_original == 87 && factory_right == 87 && user_right == 90 && told_right == 177 && beyond_right == 39 && same_quiet,
+           "M13 CC70 n: the list's preset n+1, the original's 87 in it - Blank by 127 - (%d/%d); CC71 0..89: U1..U90 (%d/90); each told to the host as Patch with "
+           "the block (%d/177); 90..127 of CC71, and what the two parameters are at first: nothing, nothing told (%d/39); the same value again: nothing (%d)",
+           factory_right, of_the_original, user_right, told_right, beyond_right, same_quiet);
     plugin.Stop();
 
     // M07: none of it is an edit.
@@ -10252,11 +10317,11 @@ void CheckMidi(Module& module, HostContext& host, const Paths& paths) {
 
 // ---- checks: Program Change (0.8, M11; Atavachron-MIDI-Input-Spec-RU.md 3.1, the author's decision of 22.12.2026) ---------
 // VST3 hands a program change to an effect only as a parameter flagged kIsProgramChange whose unit has a program list
-// (IUnitInfo): here "Program", 13 - not automated, 127 steps, in the root unit, whose one list has MIDI's 128 programs:
-// the factory's 90 in Yamaha's order, then 38 empty for presets to come (the author's decision of 22.12.2026). Its value
-// p/127 chooses a preset as Patch's automation chooses it - the same again reloads nothing, the host is told Patch with
-// the block: in bank 0 (CC0 = 0, as at first) program p is the factory's place PlaceOfProgram(p), in bank 1 U(p+1), in
-// any other bank nothing; programs 90..127 nothing in any bank. CC0 is the bank, a parameter of its own (16) as CC70's is; it holds until
+// (IUnitInfo): here "Program", 13 - not automated, 127 steps, in the root unit, whose one list has MIDI's 128 programs,
+// the list's 1 .. 128 as the window shows it (the author's decisions of 22.12.2026 and 29 of 26.12.2026). Its value
+// p/127 chooses a preset as Patch's automation chooses it - the same again reloads nothing, the host is told with
+// the block: in bank 0 (CC0 = 0, as at first) program p is the list's p+1, in bank 1 U(p+1), programs 90..127 there nothing, in
+// any other bank nothing. CC0 is the bank, a parameter of its own (16) as CC70's is; it holds until
 // the next CC0, and one in the same block counts for a program at its sample or after it. CC32 is taken (17) and heard by
 // nothing: there is one bank of each kind, as the pedal has it. Patch keeps its ID, flags and steps, and no other
 // parameter is a program change. A program change sounds as Patch's automation to the same place; none of it is an edit
@@ -10272,9 +10337,9 @@ void CheckProgramChange(Module& module, HostContext& host, const Paths& paths) {
     }
     Steinberg_Vst_IEditController* controller = plugin.controller;
     const auto program_of = [](int program) { return static_cast<double>(program) / static_cast<double>(kPrograms - 1); };
-    const auto place_of_program = [](int program) { return ud::PlaceOfProgram(ud::kPedalPatches, program); };
-    // A program's name in the list and its value's text: the preset as Patch names it, or as the table of 91 .. 128 does.
-    const auto program_name = [&](int program) { return program < kFactoryPlaces ? LabelOf(place_of_program(program)) : NewLabelOf(program + 1); };
+    const auto place_of_program = [](int program) { return PlaceShownAt(program + 1); };       // -1: a new one's
+    // A program's name in the list and its value's text: the preset as Patch names it, or as the new ones' table does.
+    const auto program_name = [&](int program) { return ListLabelOf(program + 1); };
 
     // The parameters: Program, CC0's and CC32's after CC70's and CC71's; Patch as it was; one program change of them all.
     Steinberg_Vst_ParameterInfo program_info = {}, high_info = {}, low_info = {}, patch_info = {};
@@ -10308,7 +10373,7 @@ void CheckProgramChange(Module& module, HostContext& host, const Paths& paths) {
            program_right, Narrow(high_info.title).c_str(), Narrow(low_info.title).c_str(), banks_right,
            static_cast<int>(patch_info.stepCount), patch_right, kParameters + kMidiParameters, flagged);
 
-    // The program list: one unit, the root, and its one list - the factory's 90 by their names, in Yamaha's order.
+    // The program list: one unit, the root, and its one list - the list's 128 by their names.
     void* object = nullptr;
     Steinberg_Vst_IUnitInfo* units = nullptr;
     if (controller->lpVtbl->queryInterface(controller, Steinberg_Vst_IUnitInfo_iid, &object) == Steinberg_kResultOk && object != nullptr) {
@@ -10339,8 +10404,8 @@ void CheckProgramChange(Module& module, HostContext& host, const Paths& paths) {
         units->lpVtbl->release(units);
     }
     Report(units != nullptr && unit_right && list_right && names_right == kPrograms && beyond_none,
-           "M11 IUnitInfo (%d): one unit, the root, with a program list (%d); one list of %d programs (%d); program p < 90 named as "
-           "Patch names the factory's place PlaceOfProgram(p), 90..127 the presets 91..128 (%d/128); no program 128, -1 or of another "
+           "M11 IUnitInfo (%d): one unit, the root, with a program list (%d); one list of %d programs (%d); program p named as the "
+           "list's preset p+1, by Patch or by the new ones' table (%d/128); no program 128, -1 or of another "
            "list (%d)",
            units != nullptr, unit_right, static_cast<int>(list.programCount), list_right, names_right, beyond_none);
 
@@ -10406,36 +10471,38 @@ void CheckProgramChange(Module& module, HostContext& host, const Paths& paths) {
     };
     const auto nothing = [&](const Reported& reported, int place) { return number() == NumberOf(place) && reported.count == 0; };
 
-    // Bank 0, as at first: programs 0..89 the factory's places in Yamaha's order. Bank 1: U1..U90. CC0 alone chooses nothing.
+    // Bank 0, as at first: the original's presets by their numbers in the list. Bank 1: U1..U90. CC0 alone chooses nothing.
     play({{kPatchParameter, 0, NormalizedOf(kFactoryPlaces + 5)}}, nullptr);      // from U6: every factory preset is a change
-    int factory_right = 0, user_right = 0;
-    for (int program = 0; program < kFactoryPlaces; ++program) {
+    int factory_right = 0, user_right = 0, of_the_original = 0;
+    for (int program = 0; program < kPrograms; ++program) {
+        if (place_of_program(program) < 0) continue;
+        ++of_the_original;
         Reported reported;
         play({{kProgramParameter, 0, program_of(program)}}, &reported);
         factory_right += chose(reported, place_of_program(program)) ? 1 : 0;
     }
     Reported bank_alone;
     play({{kBankByCc0, 0, 1.0 / 127.0}}, &bank_alone);
-    const bool bank_quiet = nothing(bank_alone, place_of_program(kFactoryPlaces - 1));
-    for (int program = 0; program < kFactoryPlaces; ++program) {
+    const bool bank_quiet = nothing(bank_alone, kBlankPlace);
+    for (int program = 0; program < kUserPlaces; ++program) {
         Reported reported;
         play({{kProgramParameter, 0, program_of(program)}}, &reported);
         user_right += chose(reported, kFactoryPlaces + program) ? 1 : 0;
     }
-    // Programs 90..127 in bank 1: nothing. In bank 0 presets 91..128, told to the host as Patch 91-128, Patch left at U90 - in a
-    // project 931 stands in for them (CheckNewPrograms).
+    // Programs 90..127 in bank 1: nothing. In bank 0 the new presets by their numbers, told to the host as New Patch, Patch left at U90 - in a
+    // project 931 stands in for them (CheckNewPrograms) -; an empty number nothing.
     int empty_right = 0, new_right = 0;
-    for (int program = kFactoryPlaces; program < kPrograms; ++program) {
+    for (int program = kUserPlaces; program < kPrograms; ++program) {
         Reported reported;
         play({{kProgramParameter, 0, program_of(program)}}, &reported);
         empty_right += nothing(reported, kPlaces - 1) ? 1 : 0;
     }
     play({{kBankByCc0, 0, 0.0}}, nullptr);
-    for (int program = kFactoryPlaces; program < kPrograms; ++program) {
+    for (const int shown : NewNumbers()) {
         Reported reported;
-        play({{kProgramParameter, 0, program_of(program)}}, &reported);
-        const bool there = programs::Find(program + 1) != nullptr;
-        new_right += there ? number() == 931 && reported.count == 1 && reported.Last(kNewPatchParameter) == NewPatchOf(program + 1) : reported.count == 0;
+        play({{kProgramParameter, 0, program_of(shown - 1)}}, &reported);
+        const bool there = programs::Find(shown) != nullptr;
+        new_right += there ? number() == 931 && reported.count == 1 && reported.Last(kNewPatchParameter) == NewPatchOf(shown) : reported.count == 0;
     }
     play({{kNewPatchParameter, 0, 0.0}}, nullptr);  // Follow Patch: U90 again
     // Banks 2, 3, 64 and 127: nothing.
@@ -10485,13 +10552,13 @@ void CheckProgramChange(Module& module, HostContext& host, const Paths& paths) {
     play({{kBankByCc0, 0, 1.0 / 127.0}, {kProgramParameter, 0, program_of(14)}}, &other_bank);
     const bool same_quiet = again_quiet && chose(other_bank, kFactoryPlaces + 14);
     plugin.Stop();
-    Report(played && factory_right == kFactoryPlaces && user_right == kFactoryPlaces && bank_quiet && empty_right == kNewPrograms && new_right == kNewPrograms
-               && other_right == 4,
-           "M11 programs 0..89 in bank 0 (CC0 = 0, as at first): the factory's presets in Yamaha's order, PlaceOfProgram (%d/90); "
+    Report(played && of_the_original == 87 && factory_right == 87 && user_right == kUserPlaces && bank_quiet && empty_right == kPrograms - kUserPlaces
+               && new_right == kNewPrograms && other_right == 4,
+           "M11 programs in bank 0 (CC0 = 0, as at first): the original's 87 presets of the list by its numbers, Blank by 127 (%d/%d); "
            "CC0 = 1 alone chooses nothing (%d), then programs 0..89: U1..U90 (%d/90); each told to the host as Patch with the "
-           "block; programs 90..127 in bank 1: nothing (%d/38), in bank 0: 91..128, told as Patch 91-128 (%d/38); banks 2, 3, 64 and 127: "
+           "block; programs 90..127 in bank 1: nothing (%d/38), in bank 0 the new ones' 81 and 87..126, told as New Patch (%d/41); banks 2, 3, 64 and 127: "
            "nothing chosen, nothing told (%d/4)",
-           factory_right, bank_quiet, user_right, empty_right, new_right, other_right);
+           factory_right, of_the_original, bank_quiet, user_right, empty_right, new_right, other_right);
     Report(played && low_unheard && same_block && same_quiet,
            "M11 CC32 heard by nothing: bank 1 with CC32 = 5 gives U4, bank 0 with CC32 = 1 the factory's 4th (%d); CC0 and a program "
            "in one block, either queue first: the program in the bank named, a CC0 later in the block for the next program, of "
@@ -10549,9 +10616,9 @@ void CheckProgramChange(Module& module, HostContext& host, const Paths& paths) {
            factory_program, factory_apart.samples, user_apart.samples, unchanged.samples);
 }
 
-// ---- checks: the presets of programs 91 .. 128 (0.8, the author's decision 27 and his answer to the design, 24.12.2026) --------
-// Patch stays as it was - 180 steps, the same values. A second parameter, "Patch 91-128" (18), has 39: "Follow Patch", then
-// programs 91 .. 128. What plays is a function of the two and of nothing else: Follow Patch - the preset of Patch; a program
+// ---- checks: the new presets (0.8, the author's decision 27, his answer to the design of 24.12.2026 and decision 29) -----------
+// Patch stays as it was - 180 steps, the same values. A second parameter, "New Patch" (18), has 42: "Follow Patch", then the new presets'
+// numbers in the list, 82 and 88 .. 127. What plays is a function of the two and of nothing else: Follow Patch - the preset of Patch; a program
 // - that program, Patch being remembered meanwhile and heard again with Follow Patch. No event wins over another, so that a
 // song sounds the same from wherever it is started, looped or exported. A preset chosen in the window or by MIDI sets
 // both: a program its own parameter, any other preset Patch and Follow Patch.
@@ -10587,7 +10654,7 @@ void CheckNewPrograms(Module& module, HostContext& host, const Paths& paths) {
         const int count = controller->lpVtbl->getParameterCount(controller);
         controller->lpVtbl->getParameterInfo(controller, 0, &patch);
         const bool there = count == kParameters + kMidiParameters && controller->lpVtbl->getParameterInfo(controller, count - 1, &info) == Steinberg_kResultOk;
-        const bool described = there && info.id == kNewPatchParameter && Narrow(info.title) == "Patch 91-128" && info.stepCount == kNewPrograms
+        const bool described = there && info.id == kNewPatchParameter && Narrow(info.title) == "New Patch" && info.stepCount == kNewPrograms
             && info.defaultNormalizedValue == 0.0 && info.unitId == Steinberg_Vst_kRootUnitId
             && info.flags == (Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate | Steinberg_Vst_ParameterInfo_ParameterFlags_kIsList);
         const bool patch_kept = patch.id == kPatchParameter && patch.stepCount == kPlaces - 1 && Narrow(patch.title) == "Patch";
@@ -10602,7 +10669,7 @@ void CheckNewPrograms(Module& module, HostContext& host, const Paths& paths) {
         controller->lpVtbl->queryInterface(controller, Steinberg_Vst_IUnitInfo_iid, &object);
         auto* units = static_cast<Steinberg_Vst_IUnitInfo*>(object);
         int alike = 0, back_right = 0, plain_right = 0;
-        for (int program = kFactoryPlaces + 1; program <= kPrograms; ++program) {
+        for (const int program : NewNumbers()) {
             Steinberg_Vst_String128 listed = {};
             if (units != nullptr) units->lpVtbl->getProgramName(units, 1, program - 1, listed);
             const std::string name = Narrow(listed);
@@ -10623,19 +10690,27 @@ void CheckNewPrograms(Module& module, HostContext& host, const Paths& paths) {
                     && static_cast<int>(std::lround(value * 127.0)) == program - 1 ? 1 : 0;
             }
             back_right += read == 4 ? 1 : 0;
-            plain_right += controller->lpVtbl->normalizedParamToPlain(controller, kNewPatchParameter, NewPatchOf(program)) == program - kFactoryPlaces
-                && controller->lpVtbl->plainParamToNormalized(controller, kNewPatchParameter, program - kFactoryPlaces) == NewPatchOf(program) ? 1 : 0;
+            plain_right += controller->lpVtbl->normalizedParamToPlain(controller, kNewPatchParameter, NewPatchOf(program)) == NewStepOf(program)
+                && controller->lpVtbl->plainParamToNormalized(controller, kNewPatchParameter, NewStepOf(program)) == NewPatchOf(program) ? 1 : 0;
         }
         if (units != nullptr) units->lpVtbl->release(units);
-        auto follow = Wide("follow patch"), old_name = Wide("45"), new_name = Wide("91");
+        auto follow = Wide("follow patch"), old_name = Wide("45"), new_name = Wide("91"), blank = Wide("128"), left_out = Wide("Loop Sampling 1");
         double value = -1.0, refused = -1.0;
         const bool follows = text_of(kNewPatchParameter, 0.0) == "Follow Patch"
             && controller->lpVtbl->getParamValueByString(controller, kNewPatchParameter, follow.data(), &value) == Steinberg_kResultOk && value == 0.0
             && controller->lpVtbl->getParamValueByString(controller, kNewPatchParameter, old_name.data(), &refused) != Steinberg_kResultOk
+            && controller->lpVtbl->getParamValueByString(controller, kNewPatchParameter, blank.data(), &refused) != Steinberg_kResultOk
+            && controller->lpVtbl->getParamValueByString(controller, kProgramParameter, left_out.data(), &refused) != Steinberg_kResultOk
+            && controller->lpVtbl->getParamValueByString(controller, kFactoryByCc, left_out.data(), &refused) != Steinberg_kResultOk
             && controller->lpVtbl->getParamValueByString(controller, kPatchParameter, new_name.data(), &refused) != Steinberg_kResultOk;
-        Report(filled > 0 && alike == kNewPrograms && back_right == kNewPrograms && plain_right == kNewPrograms && follows,
-               "NP programs 91..128, %d of them presets: the program list, Program, CC70's and the parameter's text name them alike (%d/38), read back (%d/38), "
-               "plain values 1..38 (%d/38); 0 is \"Follow Patch\", 45 no value of it nor 91 one of Patch (%d)", filled, alike, back_right, plain_right, follows);
+        // Blank is a program by its new number, and CC70's too: 127.
+        double by_program = -1.0, by_cc = -1.0;
+        const bool blank_there = controller->lpVtbl->getParamValueByString(controller, kProgramParameter, blank.data(), &by_program) == Steinberg_kResultOk && by_program == 1.0
+            && controller->lpVtbl->getParamValueByString(controller, kFactoryByCc, blank.data(), &by_cc) == Steinberg_kResultOk && by_cc == 1.0;
+        Report(filled > 0 && alike == kNewPrograms && back_right == kNewPrograms && plain_right == kNewPrograms && follows && blank_there,
+               "NP the numbers 82 and 88..127, %d of them presets: the program list, Program, CC70's and the parameter's text name them alike (%d/41), read back (%d/41), "
+               "plain values 1..41 (%d/41); 0 is \"Follow Patch\", 45 and 128 no values of it, 91 none of Patch, Loop Sampling no program (%d); 128 is Blank's (%d)", filled, alike,
+               back_right, plain_right, follows, blank_there);
         plugin.Stop();
         plugin.Free();
     }
@@ -10667,7 +10742,7 @@ void CheckNewPrograms(Module& module, HostContext& host, const Paths& paths) {
             const int which = draw(3);              // Patch, the other, both
             const bool patch_first = draw(2) == 0;
             if (which != 1) place = draw(kPlaces);
-            if (which != 0) program = draw(3) == 0 ? 0 : kFactoryPlaces + 1 + draw(kNewPrograms);
+            if (which != 0) program = draw(3) == 0 ? 0 : NewNumbers()[static_cast<std::size_t>(draw(kNewPrograms))];
             Changes changes;
             if (which != 1 && patch_first) changes.Set(place);
             if (which != 0) changes.Add(kNewPatchParameter, NewPatchOf(program));
@@ -10687,7 +10762,7 @@ void CheckNewPrograms(Module& module, HostContext& host, const Paths& paths) {
         plugin.Stop();
         plugin.Free();
         Report(right_after == kMoves && remembered == kMoves && shown == kMoves && untagged == kMoves,
-               "NP the rule, 3000 moves of Patch and Patch 91-128 by the host, in any order: what plays is the program, or with Follow Patch the preset of Patch "
+               "NP the rule, 3000 moves of Patch and New Patch by the host, in any order: what plays is the program, or with Follow Patch the preset of Patch "
                "(%d); Patch remembered meanwhile (%d), both values as the host set them (%d), NP01 only with a program chosen (%d)", right_after, remembered, shown, untagged);
     }
 
@@ -10799,7 +10874,7 @@ void CheckNewPrograms(Module& module, HostContext& host, const Paths& paths) {
         };
         int by_program = 0, by_cc = 0, back = 0, nothing = 0, user = 0;
         const int origin = PlaceOfName("611");
-        for (int program = kFactoryPlaces + 1; program <= kPrograms; ++program) {
+        for (const int program : NewNumbers()) {
             for (const bool cc : {false, true}) {
                 Reported set_up, chosen, returned;
                 send({{kPatchParameter, NormalizedOf(origin)}, {kNewPatchParameter, 0.0}}, set_up);
@@ -10817,9 +10892,11 @@ void CheckNewPrograms(Module& module, HostContext& host, const Paths& paths) {
                     && (!is_preset(program) || (returned.count == 1 && returned.Last(kNewPatchParameter) == 0.0 && other.count == 2
                                                 && other.Last(kPatchParameter) == NormalizedOf(3) && other.Last(kNewPatchParameter) == 0.0)) ? 1 : 0;
             }
+        }
+        for (int n = kUserPlaces; n < kPrograms; ++n) {
             Reported bank, none, by_user;
-            const Presets quiet = send({{kBankByCc0, 1 / 127.0}, {kProgramParameter, (program - 1) / 127.0}}, none);
-            const Presets still = send({{kUserByCc, (program - 1) / 127.0}}, by_user);
+            const Presets quiet = send({{kBankByCc0, 1 / 127.0}, {kProgramParameter, n / 127.0}}, none);
+            const Presets still = send({{kUserByCc, n / 127.0}}, by_user);
             send({{kBankByCc0, 0.0}}, bank);
             nothing += quiet.head == NumberOf(3) && still.head == NumberOf(3) && none.count == 0 && by_user.count == 0 ? 1 : 0;
         }
@@ -10837,10 +10914,10 @@ void CheckNewPrograms(Module& module, HostContext& host, const Paths& paths) {
         const bool foot_wins = foot.playing == 2000 + first && foot.patch == NumberOf(20) && toe.playing == 2000 + middle && toe.patch == NumberOf(21);
         plugin.Stop();
         plugin.Free();
-        Report(by_program == kNewPrograms && by_cc == kNewPrograms && back == 2 * kNewPrograms && nothing == kNewPrograms && user == 3 && foot_wins && handler.dirty == 0
+        Report(by_program == kNewPrograms && by_cc == kNewPrograms && back == 2 * kNewPrograms && nothing == kPrograms - kUserPlaces && user == 3 && foot_wins && handler.dirty == 0
                    && FileBytes(paths.bank) == bank_before,
-               "NP MIDI: programs 90..127 in bank 0 (%d/38) and CC70 90..127 (%d/38) choose 91..128 and tell the host that parameter alone; a preset of Patch's tells Patch and "
-               "Follow Patch, or Follow Patch alone (%d/76); bank 1 and CC71 there nothing (%d/38), U1, U46 and U90 by CC71 (%d/3); over lanes in the same block (%d); no edit, the "
+               "NP MIDI: programs 81 and 87..126 in bank 0 (%d/41) and the same of CC70 (%d/41) choose 82 and 88..127 and tell the host that parameter alone; a preset of Patch's tells Patch and "
+               "Follow Patch, or Follow Patch alone (%d/82); 90..127 of bank 1 and CC71 nothing (%d/38), U1, U46 and U90 by CC71 (%d/3); over lanes in the same block (%d); no edit, the "
                "bank as it was (%d)", by_program, by_cc, back, nothing, user, foot_wins, handler.dirty == 0 && FileBytes(paths.bank) == bank_before);
     }
 
@@ -10867,7 +10944,7 @@ void CheckNewPrograms(Module& module, HostContext& host, const Paths& paths) {
             plugin.Free();
             return out;
         };
-        for (int program = kFactoryPlaces + 1; program <= kPrograms; ++program) {
+        for (const int program : NewNumbers()) {
             if (!is_preset(program)) continue;
             ++presets;
             Instance plugin;
@@ -10924,7 +11001,7 @@ void CheckNewPrograms(Module& module, HostContext& host, const Paths& paths) {
 }
 
 // ---- checks: the two sides of the choice (the review of def1169..1e712f4, 24.12.2026: R-38 .. R-41, R-43, R-45) -----------------
-// The processor has Patch and Patch 91-128, the controller - the window's side - has them too, and nobody says when a host tells
+// The processor has Patch and New Patch, the controller - the window's side - has them too, and nobody says when a host tells
 // the one and when the other. What plays, what is kept and what is shown have to come to the same pair, and only the two values
 // decide it: not what the host has asked before, nor in which order it speaks to the two sides.
 
@@ -10944,7 +11021,7 @@ Sides SidesOf(Instance& plugin) {
     sides.kept_program = kept.playing != 0 ? kept.playing - 2000 : 0;
     sides.shown_patch = NumberOf(shown(kPatchParameter, kPlaces - 1));
     const int step = shown(kNewPatchParameter, kNewPrograms);
-    sides.shown_program = step == 0 ? 0 : kFactoryPlaces + step;
+    sides.shown_program = step == 0 ? 0 : NewNumbers()[static_cast<std::size_t>(step - 1)];
     return sides;
 }
 
@@ -11065,12 +11142,15 @@ void CheckChoiceSides(Module& module, HostContext& host) {
                     to_controller.push_back({block + late, kNewPatchParameter, NewPatchOf(program)});
                 }
                 if (what >= 3 && what <= 4) {
-                    const int n = draw(2) == 0 ? draw(kFactoryPlaces) : present[static_cast<std::size_t>(draw(static_cast<int>(present.size())))] - 1;
-                    changes.Add(kFactoryByCc, n / 127.0);
-                    if (n >= kFactoryPlaces) {
-                        program = n + 1;
-                    } else if (program != 0 || patch != n) {
-                        patch = n;
+                    const bool of_patch = draw(2) == 0;
+                    int number = present[static_cast<std::size_t>(draw(static_cast<int>(present.size())))], place = -1;
+                    while (of_patch && (place < 0 || NumberShown(place) == 0)) place = draw(kFactoryPlaces);
+                    if (of_patch) number = NumberShown(place);
+                    changes.Add(kFactoryByCc, (number - 1) / 127.0);
+                    if (!of_patch) {
+                        program = number;
+                    } else {
+                        patch = place;
                         program = 0;
                     }
                 }
@@ -11149,7 +11229,7 @@ void CheckChoiceSides(Module& module, HostContext& host) {
         plugin.Free();
         const bool quiet = same.count == 0 && stayed.playing == 2000 + first;
         const bool told = both.count == 2 && both.Last(kPatchParameter) == NormalizedOf(7) && both.Last(kNewPatchParameter) == NewPatchOf(last) && moved.playing == 2000 + last;
-        const bool back = old.count == 2 && old.Last(kPatchParameter) == NormalizedOf(ud::PlaceOfProgram(ud::kPedalPatches, 9)) && old.Last(kNewPatchParameter) == 0.0
+        const bool back = old.count == 2 && old.Last(kPatchParameter) == NormalizedOf(PlaceShownAt(10)) && old.Last(kNewPatchParameter) == 0.0
             && settled.kept_program == 0;
         Report(quiet && told && back, "R-45 CC70 and a program change in one block: away from %d and back again tells the host nothing (%d told, %d); %d over preset 8 both parameters (%d), a "
                "preset of Patch's at the end both, too (%d)", first, same.count, quiet, last, told, back);
@@ -11240,7 +11320,7 @@ void CheckChoiceSides(Module& module, HostContext& host) {
         const Sides sides = SidesOf(plugin);
         plugin.Stop();
         plugin.Free();
-        Report(sides.playing == 2000 + second && sides.Agree(), "R-51 Patch 91-128 moved %u times and nobody looking, then a second of sound: %d plays, the controller shows it (%d)", 1u << 25,
+        Report(sides.playing == 2000 + second && sides.Agree(), "R-51 New Patch moved %u times and nobody looking, then a second of sound: %d plays, the controller shows it (%d)", 1u << 25,
                sides.playing - 2000, sides.shown_program);
     }
 
@@ -11301,23 +11381,22 @@ struct MidiPair {
     int step = 0, program = 0, bank = 0;
     void Hear(const MidiCommand& command) {
         const int value = command.value;
-        const auto new_one = [&] {
-            if (value >= kFactoryPlaces && programs::Find(value + 1) != nullptr) program = value + 1;
-        };
         const auto old_one = [&](int place) {
             step = place;
             program = 0;
         };
+        const auto of_the_list = [&](int number) {
+            if (PlaceShownAt(number) >= 0) old_one(PlaceShownAt(number));
+            else if (programs::Find(number) != nullptr) program = number;
+        };
         if (command.id == kBankByCc0) {
             bank = value;
         } else if (command.id == kFactoryByCc) {
-            if (value < kFactoryPlaces) old_one(value);
-            else new_one();
+            of_the_list(value + 1);
         } else if (command.id == kUserByCc) {
             if (value < kUserPlaces) old_one(kFactoryPlaces + value);
         } else if (bank == 0) {
-            if (value < kFactoryPlaces) old_one(ud::PlaceOfProgram(ud::kPedalPatches, value));
-            else new_one();
+            of_the_list(value + 1);
         } else if (bank == 1 && value < kUserPlaces) {
             old_one(kFactoryPlaces + value);
         }
@@ -14682,7 +14761,7 @@ void SaveStripViews(Module& module, HostContext& host, const Paths& paths) {
 #if defined(_WIN32)
 /// The window between two of its looks (R-38), and a project saved while the host has not yet passed on what was chosen in it (R-43).
 void CheckChoiceWindow(Module& module, HostContext& host) {
-    const auto listed = PresentPrograms(true);
+    const auto listed = PresentRun(true);           // one after the other in the list, from 88 on; before them stands 87
     if (!EnoughPrograms(listed, 5, "R-38, R-43, R-48")) return;
     const int first = listed.front();
     float silence[64] = {}, left[64], right[64];
@@ -14778,7 +14857,7 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
     // already - and what a lane has said since is not lost by it.
     {
         MorphWindow window;
-        const bool opened = window.Open(module, host, StateBytes(NumberOf(89), false, 0, std::vector<ControlBytes>(8)), 3);
+        const bool opened = window.Open(module, host, StateBytes(NumberOf(kBeforeTheRun), false, 0, std::vector<ControlBytes>(8)), 3);
         bool next = false, reopened = false, passed = false, back = false, lane = false;
         if (opened) {
             KnowParameters(window.plugin);
@@ -14788,7 +14867,7 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
             Pump(120);
             const auto saved = window.plugin.State();
             const Presets kept = PresetsIn(saved);
-            next = window.handler.told.size() == 1 && kept.playing == 2000 + first && kept.patch == NumberOf(89) && ShownName(window.child) == NewLabelOf(first);
+            next = window.handler.told.size() == 1 && kept.playing == 2000 + first && kept.patch == NumberOf(kBeforeTheRun) && ShownName(window.child) == NewLabelOf(first);
             Instance other;
             other.Make(module, host, nullptr);
             reopened = other.RecallState(saved) && SidesOf(other).playing == 2000 + first && other.State() == saved;
@@ -14800,7 +14879,7 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
             passed = still && window.plugin.State() == saved;
             window.handler.Forget();
             key(window, kKeyUp);
-            back = PresetsIn(window.plugin.State()).Playing() == NumberOf(89) && !PresetsIn(window.plugin.State()).tagged;
+            back = PresetsIn(window.plugin.State()).Playing() == NumberOf(kBeforeTheRun) && !PresetsIn(window.plugin.State()).tagged;
             play(window, window.handler.told);
             // The lanes play on and have the last word: chosen in the window, not passed on, then another value from the host.
             window.handler.Forget();
@@ -14809,7 +14888,7 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
             lane = PresetsIn(window.plugin.State()).Playing() == NumberOf(20);
         }
         window.Close();
-        Report(opened && next && reopened && passed && back && lane, "R-43 90 and, with the host standing still, Down: the project saved now has %d (%d), opens with it (%d), is the same once the "
+        Report(opened && next && reopened && passed && back && lane, "R-43 87 and, with the host standing still, Down: the project saved now has %d (%d), opens with it (%d), is the same once the "
                "host has passed it on (%d); Up likewise (%d); a lane's later word counts, not the window's (%d)", first, next, reopened, passed, back, lane);
     }
 
@@ -14834,7 +14913,7 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
     const auto project_of = [&](int program) {
         Instance maker;
         maker.Make(module, host, nullptr);
-        maker.RecallState(StateBytes(NumberOf(89), false, 0, std::vector<ControlBytes>(8)));
+        maker.RecallState(StateBytes(NumberOf(kBeforeTheRun), false, 0, std::vector<ControlBytes>(8)));
         maker.Start(48000.0);
         Changes changes;
         changes.Add(kNewPatchParameter, NewPatchOf(program));
@@ -14849,6 +14928,13 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
     };
     const auto kept_program = [](MorphWindow& window) { return SidesOf(window.plugin).kept_program; };
     const auto shows = [&](MorphWindow& window, int program) { return SidesOf(window.plugin).shown_program == program && ShownName(window.child) == NewLabelOf(program); };
+    // What the window comes to by its timer, which looks every 40 ms and later on a busy machine, and what it stays at: up to 0.6 s for it, then a look more.
+    const auto comes_to = [&](MorphWindow& window, int program) {
+        const auto there = [&] { return shows(window, program) && kept_program(window) == program; };
+        for (int waited = 0; waited < 600 && !there(); waited += 20) Pump(20);
+        Pump(60);
+        return there();
+    };
 
     // R-48: two programs by a lane or by MIDI, the host standing still, Down in the window - and only then the host tells the controller of the
     // two, one of them or both, in either order, the window's own choice among them, or of a value nobody has heard. No sound has been played since and the
@@ -14866,7 +14952,7 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
             for (const auto& words : late_words) {
                 for (const bool lane_after : {false, true}) {
                     MorphWindow window;
-                    if (!window.Open(module, host, StateBytes(NumberOf(89), false, 0, std::vector<ControlBytes>(8)), 3)) {
+                    if (!window.Open(module, host, StateBytes(NumberOf(kBeforeTheRun), false, 0, std::vector<ControlBytes>(8)), 3)) {
                         window.Close();
                         continue;
                     }
@@ -14896,12 +14982,10 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
                     }
                     if (lane_after) {
                         play(window, {{kNewPatchParameter, NewPatchOf(other)}});
-                        Pump(60);
-                        lane_counts += shows(window, other) && kept_program(window) == other ? 1 : 0;
+                        lane_counts += comes_to(window, other) ? 1 : 0;
                     } else {
                         play(window, told);
-                        Pump(60);
-                        passed_on += shows(window, chosen) && kept_program(window) == chosen ? 1 : 0;
+                        passed_on += comes_to(window, chosen) ? 1 : 0;
                     }
                     window.Close();
                 }
@@ -14918,7 +15002,7 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
     {
         const int one = listed[0], two = listed[1];
         MorphWindow window;
-        const bool opened = window.Open(module, host, StateBytes(NumberOf(89), false, 0, std::vector<ControlBytes>(8)), 3);
+        const bool opened = window.Open(module, host, StateBytes(NumberOf(kBeforeTheRun), false, 0, std::vector<ControlBytes>(8)), 3);
         std::string steps;
         const auto note = [&](bool good) { steps += good ? "1" : "0"; };
         if (opened) {
@@ -14935,11 +15019,9 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
             Pump(60);
             note(shows(window, two) && kept_program(window) == two);
             play(window, {told.front()});
-            Pump(60);
-            note(shows(window, one) && kept_program(window) == one);
+            note(comes_to(window, one));
             play(window, {told.back()});
-            Pump(60);
-            note(shows(window, two) && kept_program(window) == two);
+            note(comes_to(window, two));
         }
         window.Close();
         Report(steps == "11111", "R-48 %d and %d chosen one after the other, the host passes on the first: %d is shown and kept meanwhile, the first's echo changes nothing; %d again is a lane's word and "
@@ -14959,7 +15041,7 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
                                          {{kKeyDown, kKeyDown, kKeyUp}, 1, true},
                                          {{kKeyDown, kKeyDown, kKeyDown, kKeyUp, kKeyUp}, 2, false},
                                          {{kKeyDown, kKeyUp, kKeyDown, kKeyUp}, 0, false}};
-        const auto start = StateBytes(NumberOf(89), false, 0, std::vector<ControlBytes>(8));
+        const auto start = StateBytes(NumberOf(kBeforeTheRun), false, 0, std::vector<ControlBytes>(8));
         const auto blocks_of = [&](const Case& one, const std::vector<std::pair<Steinberg_Vst_ParamID, double>>& told) {
             std::vector<Changes> blocks(one.one_block ? 1 : 2);
             for (const Steinberg_Vst_ParamID id : {kPatchParameter, kNewPatchParameter}) {
@@ -14988,9 +15070,8 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
             Pump(60);
             auto blocks = blocks_of(one, window.handler.told);
             for (Changes& changes : blocks) window.plugin.Play(silence, silence, left, right, 64, &changes);
-            Pump(60);
+            const bool agreed = comes_to(window, expected);
             const auto saved = window.plugin.State();
-            const bool agreed = shows(window, expected) && kept_program(window) == expected;
             int opens = 0;
             const Stereo opened = opened_sound(saved, &opens, nullptr), sound = heard(window);
             Instance plain;
@@ -15017,20 +15098,20 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
             }
             window.Close();
         }
-        Report(right_one == static_cast<int>(cases.size()), "R-48 from 90, by keys of the window, there and back between two blocks of the host's, the last alone passed on, then a lane at one of the others: what "
+        Report(right_one == static_cast<int>(cases.size()), "R-48 from 87, by keys of the window, there and back between two blocks of the host's, the last alone passed on, then a lane at one of the others: what "
                "the lane says is shown, kept, opened and heard, to the bit (%d/%zu)%s", right_one, cases.size(), wrong.c_str());
     }
 
     // By the clock: a program a lane has left a moment ago, told the controller late, is an old one for a second from then - it had played for more than a second,
     // heard once; or had come back a moment before. And a lane through every program of the original's in a moment, the host telling the first of them last. What plays
-    // is shown, and Down goes on from it.
+    // is shown - the lane's last, Loop Sampling 3, has no number in the list -, and Down goes on from it: to 88, before which it stood.
     {
         const int before = listed[0], now = listed[1];
         const auto lane = [&](MorphWindow& window, int program) { play(window, {{kNewPatchParameter, NewPatchOf(program)}}); };
         std::string steps;
         for (const bool came_back : {false, true}) {
             MorphWindow window;
-            if (window.Open(module, host, StateBytes(NumberOf(89), false, 0, std::vector<ControlBytes>(8)), 3)) {
+            if (window.Open(module, host, StateBytes(NumberOf(kBeforeTheRun), false, 0, std::vector<ControlBytes>(8)), 3)) {
                 lane(window, before);
                 if (came_back) {
                     Pump(100);
@@ -15125,13 +15206,16 @@ void CheckChoiceWindow(Module& module, HostContext& host) {
     }
 }
 
-/// The new presets in the window, in each of its five layouts: the arrows and keys go 90, 91 .. 128, U1 and back; the list has them
-/// after 90, the one that plays marked in the middle; a row clicked; Undo. The host is told each preset by its own parameter, in
-/// whole gestures, and what it hands to the processor plays.
+/// The new presets in the window, in each of its five layouts: the arrows and keys go 87, 88 .., the last of them, 128 Blank, U1 and
+/// back, and 81, 82, 83; the list has them where their numbers are, the one that plays marked in the middle; a row clicked; Undo. The host
+/// is told each preset by its own parameter, in whole gestures, and what it hands to the processor plays. Loop Sampling, which the list
+/// leaves out, is there while a project plays it, between 87 and 88, and gone with the next preset.
 void CheckNewList(Module& module, HostContext& host, const Paths& paths) {
     const char* names[5] = {"compact", "wide", "matrix", "modern", "vintage"};
-    const auto listed = PresentPrograms(true);
+    const auto listed = PresentRun(true);
     if (!EnoughPrograms(listed, 5, "NP the window")) return;
+    const auto all_listed = PresentPrograms(true);
+    const bool has_82 = std::find(all_listed.begin(), all_listed.end(), 82) != all_listed.end();
     const std::size_t half = (listed.size() - 1) / 2;
     const int first = listed.front(), second = listed[1], middle = listed[half], below = listed[half + 1], last = listed.back();
     int right = 0;
@@ -15144,7 +15228,7 @@ void CheckNewList(Module& module, HostContext& host, const Paths& paths) {
         const int rows_top = vintage ? 318 : wide ? 162 : 131, row_height = wide ? 27 : 19, rows = vintage ? 13 : wide ? 18 : 21;
         const int list_left = vintage ? 40 : wide ? 215 : 60;
         MorphWindow window;
-        if (!window.Open(module, host, StateBytes(NumberOf(89), false, 0, std::vector<ControlBytes>(8)), mode)) {
+        if (!window.Open(module, host, StateBytes(NumberOf(kBeforeTheRun), false, 0, std::vector<ControlBytes>(8)), mode)) {
             window.Close();
             wrong += std::string(" ") + names[mode] + ":closed";
             continue;
@@ -15175,14 +15259,14 @@ void CheckNewList(Module& module, HostContext& host, const Paths& paths) {
         const auto note = [&](bool good) { steps += good ? "1" : "0"; };
         window.handler.Forget();
         ClickAt(window.child, next);
-        note(is({program(first)}, 89, first));
+        note(is({program(first)}, kBeforeTheRun, first));
         ClickAt(window.child, previous);
-        note(is({follow}, 89, 0));
-        note(key(kKeyDown) && is({program(first)}, 89, first));
-        note(key(kKeyDown) && is({program(second)}, 89, second));
+        note(is({follow}, kBeforeTheRun, 0));
+        note(key(kKeyDown) && is({program(first)}, kBeforeTheRun, first));
+        note(key(kKeyDown) && is({program(second)}, kBeforeTheRun, second));
         note(key(kKeyEnd) && is({patch(kPlaces - 1), follow}, kPlaces - 1, 0));
         note(key(kKeyHome) && is({patch(0)}, 0, 0));
-        // The host's lane sets the last one: the window follows and tells nobody; the arrow after it is U1's, the one before U1 the last's.
+        // The host's lane sets the last one: the window follows and tells nobody; after it come 128 Blank and U1.
         controller->lpVtbl->setParamNormalized(controller, kNewPatchParameter, NewPatchOf(last));
         Changes lane;
         lane.Add(kNewPatchParameter, NewPatchOf(last));
@@ -15190,9 +15274,13 @@ void CheckNewList(Module& module, HostContext& host, const Paths& paths) {
         window.plugin.Play(silence, silence, left, out_right, 64, &lane);
         note(is({}, 0, last));
         ClickAt(window.child, next);
-        note(is({patch(kFactoryPlaces), follow}, kFactoryPlaces, 0));
+        note(is({patch(kBlankPlace), follow}, kBlankPlace, 0));
+        ClickAt(window.child, next);
+        note(is({patch(kFactoryPlaces)}, kFactoryPlaces, 0));
         ClickAt(window.child, previous);
-        note(is({program(last)}, kFactoryPlaces, last));
+        note(is({patch(kBlankPlace)}, kBlankPlace, 0));
+        ClickAt(window.child, previous);
+        note(is({program(last)}, kBlankPlace, last));
         // The list: one in its middle, the row below it clicked; then Undo.
         controller->lpVtbl->setParamNormalized(controller, kNewPatchParameter, NewPatchOf(middle));
         Pump(120);
@@ -15204,22 +15292,77 @@ void CheckNewList(Module& module, HostContext& host, const Paths& paths) {
         note(ColourAt(list, list_left + 1, marked_y) != ColourAt(list, list_left + 1, marked_y + row_height));
         window.handler.Forget();
         ClickAt(window.child, list_left + 150, marked_y + row_height);
-        note(is({program(below)}, kFactoryPlaces, below));
-        note(window.Undo() && is({program(middle)}, kFactoryPlaces, middle));
-        // The rows around 90 with the lines between the kinds, for the eye.
+        note(is({program(below)}, kBlankPlace, below));
+        note(window.Undo() && is({program(middle)}, kBlankPlace, middle));
+        // The rows around 88 with the lines between the kinds, for the eye.
         controller->lpVtbl->setParamNormalized(controller, kNewPatchParameter, NewPatchOf(first));
         Pump(120);
         ClickAt(window.child, name);
         Pump(150);
         const Picture border = PictureOf(window.child, false);
         png::WriteRgb(paths.folder + "\\new_border_" + names[mode] + ".png", border.rgb.data(), border.width, border.height);
+        // The row above the first of the run is 87's.
+        window.handler.Forget();
+        ClickAt(window.child, list_left + 150, marked_y - row_height);
+        note(is({patch(kBeforeTheRun), follow}, kBeforeTheRun, 0));
+        // The end of the numbers: the last new one, 128 Blank, U1 - the row below Blank's.
+        Changes blank;
+        blank.Add(kPatchParameter, NormalizedOf(kBlankPlace));
+        window.plugin.Play(silence, silence, left, out_right, 64, &blank);
+        Pump(120);
+        note(ShownName(window.child) == LabelOf(kBlankPlace));
+        ClickAt(window.child, name);
+        Pump(150);
+        const Picture end = PictureOf(window.child, false);
+        png::WriteRgb(paths.folder + "\\new_end_" + names[mode] + ".png", end.rgb.data(), end.width, end.height);
+        window.handler.Forget();
+        ClickAt(window.child, list_left + 150, marked_y + row_height);
+        note(is({patch(kFactoryPlaces)}, kFactoryPlaces, 0));
         window.Close();
+        // 81, 82, 83: a new one alone among the original's.
+        MorphWindow alone;
+        const bool opened = alone.Open(module, host, StateBytes(NumberOf(80), false, 0, std::vector<ControlBytes>(8)), mode);
+        const auto stands = [&](MorphWindow& one, const std::string& label, int playing) {
+            one.plugin.Play(silence, silence, left, out_right, 64);
+            Pump(60);
+            return ShownName(one.child) == label && PresetsIn(one.plugin.State()).Playing() == playing;
+        };
+        const auto press = [&](MorphWindow& one, int code) { one.view->lpVtbl->onKeyDown(one.view, 0, static_cast<Steinberg_int16>(code), 0); };
+        note(opened && stands(alone, LabelOf(80), NumberOf(80)));
+        press(alone, kKeyDown);
+        if (has_82) {
+            note(stands(alone, NewLabelOf(82), 2082));
+            press(alone, kKeyDown);
+        } else {
+            note(true);
+        }
+        note(stands(alone, LabelOf(82), NumberOf(82)));
+        alone.Close();
+        // An old project that plays Loop Sampling 2: its name without a number; it is a row of the list, 88 the next one below; Up is 87, Down 88.
+        const int left_out = PlaceOfName("932");
+        for (const bool down : {false, true}) {
+            MorphWindow old;
+            const bool old_opened = old.Open(module, host, StateBytes(932, false, 0, std::vector<ControlBytes>(8)), mode);
+            const bool shown = old_opened && stands(old, "Loop Sampling 2", 932) && LabelOf(left_out) == "Loop Sampling 2";
+            if (!down && old_opened) {
+                ClickAt(old.child, name);
+                Pump(150);
+                const Picture out = PictureOf(old.child, false);
+                png::WriteRgb(paths.folder + "\\left_out_" + names[mode] + ".png", out.rgb.data(), out.width, out.height);
+                press(old, kKeyEscape);
+                Pump(60);
+            }
+            press(old, down ? kKeyDown : kKeyUp);
+            note(shown && (down ? stands(old, NewLabelOf(first), 2000 + first) : stands(old, LabelOf(kBeforeTheRun), NumberOf(kBeforeTheRun))));
+            old.Close();
+        }
         const bool good = steps.find('0') == std::string::npos;
         right += good ? 1 : 0;
         if (!good) wrong += std::string(" ") + names[mode] + ":" + steps;
     }
-    Report(right == 5, "NP the window, five layouts: arrows, Down, End and Home, a lane of the host's, a row of the list below the one that plays, Undo - each preset told as it is, "
-           "Patch 91-128 alone for a new one, Patch and Follow Patch for the way back, and the processor plays it (%d/5)%s", right, wrong.c_str());
+    Report(right == 5, "NP the window, five layouts: arrows, Down, End and Home, a lane of the host's, Blank before U1, a row of the list below the one that plays, the one above 88 and the one below Blank, Undo - each preset told as it "
+           "is, New Patch alone for a new one, Patch and Follow Patch for the way back, and the processor plays it; 81, 82, 83; an old project's Loop Sampling 2 between 87 and 88 (%d/5)%s",
+           right, wrong.c_str());
 }
 #endif
 

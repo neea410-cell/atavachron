@@ -10,8 +10,9 @@
 //                   active by the host. That is the pedal's power coming on, and its modulation runs from then - so
 //                   in a project the same bars do not sound the same twice, as they would not through the pedal.)
 //   Parameters      "Patch": the 90 places of the pedal's list (pedal_patches.h), Yamaha's patches in Yamaha's
-//                   order, then the user's 90, U1 .. U90 (a bank of their own, shared by every project). "Level": the output, -20..+6 dB in steps of 0.5 - the pedal's LEVEL, on the same scale,
-//                   while the effect is on. "Bypass", the host's: the pedal's effect off, as footswitch 1 switches
+//                   order, then the user's 90, U1 .. U90 (a bank of their own, shared by every project). "New Patch":
+//                   a preset made for 0.8 (new_presets.h), or Follow Patch - then Patch's plays. "Level": the output,
+//                   -20..+6 dB in steps of 0.5 - the pedal's LEVEL, on the same scale, while the effect is on. "Bypass", the host's: the pedal's effect off, as footswitch 1 switches
 //                   it - the input passes as it came. "Control 1" .. "Control 8": the original's assignable
 //                   controllers - each can be given one parameter of the patch in the window (ChowMatrix's
 //                   "Assign"), and moves it as the firmware's MoveControl does. All can be automated; all are what
@@ -57,7 +58,7 @@
 #include "../host/pedal_on_board.h"
 #include "factory_tempo.h"
 #include "graph_spread.h"
-#include "programs_91_128.h"
+#include "new_presets.h"
 
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -613,20 +614,78 @@ const Steinberg_TUID kClassId = SMTG_INLINE_UID(0xFBD469FD, 0xB2D44613, 0x8B3FD4
 constexpr Steinberg_Vst_ParamID kPatchParameter = 0;
 constexpr Steinberg_Vst_ParamID kBypassParameter = 1;
 constexpr Steinberg_Vst_ParamID kLevelParameter = 2;
-/// The list: the factory's patches (1 .. 90), the presets of programs 91 .. 128 (0.8, programs_91_128.h), then the user's (U1 ..
-/// U90) - kept in a file of their own that every project and every copy of the plug-in shares (UserBank, below).
+/// The presets by their places: the original's 90, the new ones (0.8, new_presets.h), then the user's (U1 .. U90) - kept in a file
+/// of their own that every project and every copy of the plug-in shares (UserBank, below). A place is the plug-in's own affair: the
+/// number the window shows and MIDI counts is the list's (kList).
 constexpr int kFactoryPlaces = ud::kPedalPatchCount;
 constexpr int kNewPlaces = programs::kCount;
 constexpr int kUserPlaces = 90;
 constexpr int kUserFirst = kFactoryPlaces + kNewPlaces;
 constexpr int kPlaces = kUserFirst + kUserPlaces;
-static_assert(programs::kFirst == kFactoryPlaces + 1, "program 91 is the place after the factory's 90");
 constexpr int kUserNumberBase = 1000;           // a user patch's number in a project: 1001 is U1
-constexpr int kNewNumberBase = 2000;            // ... and a new preset's: 2091 is program 91
+constexpr int kNewNumberBase = 2000;            // ... and a new preset's: 2091 is the list's 91
 constexpr int kNameRoom = 48;                   // a user patch's name, with the zero that ends it
 constexpr bool IsUser(int place) { return place >= kUserFirst; }
 constexpr bool IsNew(int place) { return place >= kFactoryPlaces && place < kUserFirst; }
 constexpr int UserIndex(int place) { return place - kUserFirst; }
+
+/// The list as the window shows it and MIDI counts it (0.8, the author's decision 29 of 26.12.2026): 1 .. 128, then U1 .. U90. The
+/// original's presets have the numbers they had, but four: Blank is 128 instead of 82, and Loop Sampling 1 .. 3, once 88 .. 90, have
+/// none and are left out - Patch, the projects and the lanes of earlier versions play all of them as ever. 82 and 88 .. 127 are the
+/// new presets'.
+constexpr int kListed = 128;
+constexpr int kLastListed = 911;                // Blank, by the original's number
+constexpr int kLeftOut[] = {931, 932, 933};     // Loop Sampling 1 .. 3
+/// A place's number in the list, 1 .. 128; 0: it has none - one left out, or a user's.
+constexpr int CountAt(int place) {
+    if (place < 0 || place >= kUserFirst) return 0;
+    if (IsNew(place)) return programs::NumberAt(place - kFactoryPlaces);
+    const int number = static_cast<int>(ud::kPedalPatches.number[place]);
+    if (number == kLastListed) return kListed;
+    for (const int left_out : kLeftOut) {
+        if (number == left_out) return 0;
+    }
+    return place + 1;
+}
+struct ListOrder {
+    int place[kPlaces] = {};                    // every place in the order of the list, those left out where they were: before 88
+    int at[kPlaces] = {};                       // where in that order a place is
+    int of_count[kListed + 1] = {};             // the place of a number 1 .. 128; -1: none has it
+};
+constexpr ListOrder MakeListOrder() {
+    ListOrder list{};
+    int at = 0;
+    const auto put = [&](int place) {
+        list.place[at] = place;
+        list.at[place] = at++;
+    };
+    list.of_count[0] = -1;
+    for (int count = 1; count <= kListed; ++count) {
+        list.of_count[count] = -1;
+        for (int place = 0; count == programs::kRunFirst && place < kUserFirst; ++place) {
+            if (CountAt(place) == 0) put(place);
+        }
+        for (int place = 0; place < kUserFirst; ++place) {
+            if (CountAt(place) != count) continue;
+            list.of_count[count] = place;
+            put(place);
+        }
+    }
+    for (int place = kUserFirst; place < kPlaces; ++place) put(place);
+    return list;
+}
+constexpr ListOrder kList = MakeListOrder();
+constexpr bool ListIsWhole() {
+    for (int count = 1; count <= kListed; ++count) {
+        if (kList.of_count[count] < 0 || CountAt(kList.of_count[count]) != count) return false;
+    }
+    for (int at = 0; at < kPlaces; ++at) {
+        if (kList.at[kList.place[at]] != at) return false;
+    }
+    return true;
+}
+static_assert(ListIsWhole(), "every number 1 .. 128 has one place, and every place is in the list's order once");
+
 #ifdef ATAVACHRON_BANK_CHECK
 bool hidden_for_check[kPlaces] = {}, empty_for_check[kPlaces] = {};      // as if the tables said so
 const void* audio_unit_for_check = nullptr;     // the functions of a handler that is to pass for the Audio Unit's wrapper's
@@ -636,13 +695,12 @@ const programs::Preset* NewPreset(int place) {
 #ifdef ATAVACHRON_BANK_CHECK
     if (IsNew(place) && empty_for_check[place]) return nullptr;
 #endif
-    return IsNew(place) ? programs::Find(place + 1) : nullptr;
+    return IsNew(place) ? programs::Find(CountAt(place)) : nullptr;
 }
-/// Whether a place can play: all but the empty programs.
+/// Whether a place can play: all but the empty numbers.
 bool HasPreset(int place) { return place >= 0 && place < kPlaces && (!IsNew(place) || NewPreset(place) != nullptr); }
-/// The factory's presets the browser leaves out, by the original's number - none as yet; a new preset says it in its table. They
-/// are where they were for projects, lanes, MIDI and a search by star: only the list and its arrows go past them.
-constexpr int kHiddenNumbers[] = {0};
+/// The presets the browser and its arrows go past: those the list leaves out, and a new one that says so in its table. Projects and
+/// lanes call them as ever, and the browser has them while they play or for a star.
 bool IsHidden(int place) {
 #ifdef ATAVACHRON_BANK_CHECK
     if (place >= 0 && place < kPlaces && hidden_for_check[place]) return true;
@@ -651,17 +709,15 @@ bool IsHidden(int place) {
         const programs::Preset* preset = NewPreset(place);
         return preset != nullptr && preset->browser == programs::Hidden;
     }
-    for (const int number : kHiddenNumbers) {
-        if (place >= 0 && place < kFactoryPlaces && static_cast<int>(ud::kPedalPatches.number[place]) == number) return true;
-    }
-    return false;
+    return place >= 0 && place < kFactoryPlaces && CountAt(place) == 0;
 }
-/// The place `steps` presets on in the list (back when below 0), past the empty programs and the hidden - as far as it goes.
+/// The place `steps` presets on in the list (back when below 0), past the empty numbers and the hidden - as far as it goes.
 int StepPlace(int place, int steps) {
     const int way = steps < 0 ? -1 : 1;
-    for (int at = place + way; steps != 0 && at >= 0 && at < kPlaces; at += way) {
-        if (HasPreset(at) && !IsHidden(at)) {
-            place = at;
+    for (int at = kList.at[place] + way; steps != 0 && at >= 0 && at < kPlaces; at += way) {
+        const int there = kList.place[at];
+        if (HasPreset(there) && !IsHidden(there)) {
+            place = there;
             steps -= way;
         }
     }
@@ -725,16 +781,16 @@ int StepOfList(double normalized, int count) {
 /// Patch's step, and its value.
 int StepOf(double normalized) { return StepOfList(normalized, kPatchSteps); }
 double NormalizedOf(int step) { return static_cast<double>(step) / static_cast<double>(kPatchSteps - 1); }
-/// "Patch 91-128": 0 is Follow Patch, n the program 90 + n.
+/// "New Patch": 0 is Follow Patch, n the n-th of the new presets' numbers (programs::NumberAt), empty or not.
 int NewStepOf(double normalized) { return StepOfList(normalized, kNewPlaces + 1); }
 double NormalizedOfNewStep(int step) { return static_cast<double>(step) / static_cast<double>(kNewPlaces); }
 
-/// What the host's two parameters choose (the author, 24.12.2026): with Follow Patch the preset of Patch, else the program -
+/// What the host's two parameters choose (the author, 24.12.2026): with Follow Patch the preset of Patch, else the new one -
 /// Patch then is remembered and not heard. What plays follows from the two values alone, never from which moved last: a song
 /// sounds the same from wherever it is started, looped or exported. An empty program is as Follow Patch.
 struct Choice {
     int step = 0;                                   // Patch's
-    int program = 0;                                // Patch 91-128's: 0 Follow Patch, n the program 90 + n
+    int program = 0;                                // New Patch's: 0 Follow Patch, n the n-th of the new presets' numbers
     int Place() const {
         const int place = kFactoryPlaces + program - 1;
         return program > 0 && HasPreset(place) ? place : PlaceOfStep(step);
@@ -948,49 +1004,61 @@ bool LevelStepOfText(const Steinberg_Vst_TChar* text, int& step) {
     return true;
 }
 
-/// The number a project keeps a patch by: the original's as displayed (11 is 0.1.1), 1001 .. 1090 for U1 .. U90, 2091 .. 2128 for
-/// programs 91 .. 128 (only where 0.7 and before never read: NP01).
+/// The number a project keeps a patch by: the original's as displayed (11 is 0.1.1), 1001 .. 1090 for U1 .. U90, and for a new one 2000
+/// and its number in the list, 2082 and 2088 .. 2127 (only where 0.7 and before never read: NP01).
 int NumberOf(int place) {
     if (IsUser(place)) {
         return kUserNumberBase + UserIndex(place) + 1;
     }
-    return IsNew(place) ? kNewNumberBase + place + 1 : static_cast<int>(ud::kPedalPatches.number[place]);
+    return IsNew(place) ? kNewNumberBase + CountAt(place) : static_cast<int>(ud::kPedalPatches.number[place]);
 }
 
-/// The place of such a number; -1: the list has none, or the program is empty.
+/// The place of such a number; -1: there is none, or it is a new preset's and empty.
+bool IsNewNumber(int number) { return programs::IndexOf(number - kNewNumberBase) >= 0; }
 int PlaceOfNumber(int number) {
     if (number > kUserNumberBase && number <= kUserNumberBase + kUserPlaces) {
         return kUserFirst + number - kUserNumberBase - 1;
     }
-    if (number >= kNewNumberBase + programs::kFirst && number <= kNewNumberBase + programs::kLast) {
-        const int place = number - kNewNumberBase - 1;
+    if (IsNewNumber(number)) {
+        const int place = kFactoryPlaces + programs::IndexOf(number - kNewNumberBase);
         return HasPreset(place) ? place : -1;
     }
     return ud::PedalPlace(ud::kPedalPatches, number);
 }
-bool IsNewNumber(int number) { return number >= kNewNumberBase + programs::kFirst && number <= kNewNumberBase + programs::kLast; }
 
-/// The patch counted in the list as the window shows it: "45", "111", "U12".
+/// The patch counted in the list as the window shows it: "45", "111", "U12"; a dash for one the list leaves out.
 void CountOf(int place, wchar_t* to, std::size_t room) {
     if (IsUser(place)) {
         WideFormat(to, room, L"U%d", UserIndex(place) + 1);
+    } else if (CountAt(place) != 0) {
+        WideFormat(to, room, L"%d", CountAt(place));
     } else {
-        WideFormat(to, room, L"%d", place + 1);
+        WideFormat(to, room, L"\u2013");
     }
+}
+const char* NameOf(int place);
+/// What a line of words calls it: its number, or the name of one that has none - "Loop Sampling 1".
+std::wstring CalledIn(int place) {
+    wchar_t text[kNameRoom];
+    if (IsUser(place) || CountAt(place) != 0) {
+        CountOf(place, text, kNameRoom);
+    } else {
+        PutText(text, NameOf(place));
+    }
+    return text;
 }
 
 /// Revert's item (3.9): a factory preset goes back to the factory - its values, tempo and notes: "Revert to factory"
 /// ("Revert 71 to factory" in a row of the list, which names its preset); a user preset to what the bank keeps, as
 /// before.
 std::wstring RevertWords(int place, bool row) {
-    wchar_t count[16], line[64];
-    CountOf(place, count, 16);
+    wchar_t line[80];
     if (IsUser(place)) {
-        WideFormat(line, 64, L"%ls back to the saved", count);
+        WideFormat(line, 80, L"%ls back to the saved", CalledIn(place).c_str());
     } else if (row) {
-        WideFormat(line, 64, L"Revert %ls to factory", count);
+        WideFormat(line, 80, L"Revert %ls to factory", CalledIn(place).c_str());
     } else {
-        WideFormat(line, 64, L"Revert to factory");
+        WideFormat(line, 80, L"Revert to factory");
     }
     return line;
 }
@@ -1488,8 +1556,8 @@ constexpr Steinberg_Vst_ParamID kExpressionParameter = kFirstControlParameter + 
 /// The thirteenth (0.7): Morph, from the sound captured as A (0) to the one captured as B (1). The audio thread blends.
 constexpr Steinberg_Vst_ParamID kMorphParameter = kExpressionParameter + 1;                    // 12
 constexpr int kParameterCount = 3 + kControls + 2;
-/// MIDI in (0.8, Atavachron-MIDI-Input-Spec-RU.md): CC70 and CC71 choose a preset by their value n = round(127 v) - preset n+1,
-/// 1 .. 128, and U(n+1), 90..127 nothing. Each is given to a parameter of its own by IMidiMapping: not automated and not
+/// MIDI in (0.8, Atavachron-MIDI-Input-Spec-RU.md): CC70 and CC71 choose a preset by their value n = round(127 v) - the list's n+1,
+/// 1 .. 128 (kList), and U(n+1), 90..127 nothing. Each is given to a parameter of its own by IMidiMapping: not automated and not
 /// hidden (as JUCE's MIDI CC parameters, so that a host may set it). CC71's has 127 steps, 1.0 - nothing - at first; each of
 /// CC70's 128 values is a preset, so its parameter has no steps and stands between two of them at first (kNoCcYet): a host
 /// that hands over every value a parameter has at the start chooses nothing (R-41). The AU has none of the MIDI parameters: it
@@ -1498,8 +1566,7 @@ constexpr Steinberg_Vst_ParamID kFactoryByCcParameter = 14;
 constexpr Steinberg_Vst_ParamID kUserByCcParameter = 15;
 /// A program change (3.1, the author's decisions of 22.12.2026). VST3 hands it to an effect only as a parameter flagged
 /// kIsProgramChange whose unit has a program list (IUnitInfo): "Program", 13 - not automated, 127 steps, the root unit's one
-/// list MIDI's 128 programs: the factory's 90 in Yamaha's order, then the presets of 91 .. 128 (programs_91_128.h). Program p in
-/// bank 0 is the factory's PlaceOfProgram(p) and, from 90 on, preset p+1 - nothing where it is empty -, in bank 1 U(p+1), 90..127
+/// list MIDI's 128 programs. Program p in bank 0 is the list's p+1 (kList) - nothing where it is empty -, in bank 1 U(p+1), 90..127
 /// nothing, in any other bank nothing; it chooses as CC70 does. The bank is CC0's, a parameter of its own (16) as CC70's is; CC32
 /// is taken (17) and heard by nothing - one bank of each kind, as the pedal has it. Cubase 16 sends PC n as n/stepCount, CC0
 /// before it (the reconnaissance of 22.12.2026). Patch stays as it was: its lanes play as they did.
@@ -1507,17 +1574,18 @@ constexpr Steinberg_Vst_ParamID kProgramParameter = 13;
 constexpr int kPrograms = 128;
 constexpr Steinberg_Vst_ParamID kBankByCc0Parameter = 16;
 constexpr Steinberg_Vst_ParamID kBankLowByCc32Parameter = 17;
-/// "Patch 91-128" (0.8, the author's decision 27 of 23.12.2026 and his answer of 24.12.2026): the presets of programs 91 .. 128 for
-/// a host's lane - a list of 39, Follow Patch first (Choice). The last: no parameter before it has moved; the AU has none of it.
+/// "New Patch" (0.8, the author's decision 27 of 23.12.2026, his answer of 24.12.2026 and decision 29): the new presets, 82 and
+/// 88 .. 127, for a host's lane - a list of 42, Follow Patch first (Choice). The last: no parameter before it has moved; the AU has none
+/// of it.
 constexpr Steinberg_Vst_ParamID kNewPatchParameter = 18;
 constexpr int kHostParameterCount = kParameterCount + 6;
 constexpr Steinberg_Vst_ParamID kNoParameter = 0xFFFFFFFFu;
 constexpr Steinberg_Vst_ProgramListID kProgramList = 1;
-static_assert(programs::kLast == kPrograms && kUserFirst == kPrograms, "the new presets are the programs after the factory's");
+static_assert(kListed == kPrograms, "the list has a preset for every program of MIDI");
 constexpr bool IsPresetByCc(Steinberg_Vst_ParamID id) { return id == kFactoryByCcParameter || id == kUserByCcParameter; }
 constexpr double kNoCcYet = 0.5;                    // CC70's parameter at first: between 63 and 64 - no CC, exact in float and rounded
 constexpr bool IsBankByCc(Steinberg_Vst_ParamID id) { return id == kBankByCc0Parameter || id == kBankLowByCc32Parameter; }
-/// A value 0..1 of a MIDI parameter as its number: a CC's 0..127, a program's 0..89.
+/// A value 0..1 of a MIDI parameter as its number: a CC's 0..127, a program's 0..127.
 int CcOf(double normalized) { return static_cast<int>(std::lround((normalized < 0.0 ? 0.0 : (normalized > 1.0 ? 1.0 : normalized)) * 127.0)); }
 int ProgramOf(double normalized) {
     return static_cast<int>(std::lround((normalized < 0.0 ? 0.0 : (normalized > 1.0 ? 1.0 : normalized)) * (kPrograms - 1)));
@@ -1528,7 +1596,8 @@ int PlaceOfProgramChange(int bank, int program) {
         return -1;
     }
     if (bank == 0) {
-        return program < kFactoryPlaces ? ud::PlaceOfProgram(ud::kPedalPatches, program) : (HasPreset(program) ? program : -1);
+        const int place = kList.of_count[program + 1];
+        return HasPreset(place) ? place : -1;
     }
     return bank == 1 && program < kUserPlaces ? kUserFirst + program : -1;
 }
@@ -1543,7 +1612,8 @@ int PlaceOfPresetCc(Steinberg_Vst_ParamID id, double normalized) {
     if (id == kUserByCcParameter) {
         return n < kUserPlaces ? kUserFirst + n : -1;
     }
-    return HasPreset(n) ? n : -1;
+    const int place = kList.of_count[n + 1];
+    return HasPreset(place) ? place : -1;
 }
 /// The parameter a MIDI CC moves, on every channel of the MIDI input - a fixed table (the spec's 3; the author's decision of
 /// 22.12.2026): CC11 and CC4 Expression, CC1 Morph, CC20-27 Control 1-8, CC70 and CC71 a preset, CC0 and CC32 the bank of a
@@ -1683,7 +1753,7 @@ struct NewPatches {
 constexpr NewPatches MakeNewPatches() {
     NewPatches list{};
     for (int index = 0; index < kNewPlaces; ++index) {
-        const programs::Preset* preset = programs::Find(programs::kFirst + index);
+        const programs::Preset* preset = programs::Find(programs::NumberAt(index));
         list.patch[index] = preset != nullptr ? programs::PatchOf(*preset) : ud::BlankPatch();
     }
     return list;
@@ -1963,7 +2033,7 @@ constexpr int FirstUnknownNote() {
     }
     return programs::kNoneWrong;
 }
-static_assert(FirstUnknownNote() == programs::kNoneWrong, "a note of programs 91 .. 128 is not in the list of notes: the program is the first number");
+static_assert(FirstUnknownNote() == programs::kNoneWrong, "a note of a new preset is not in the list of notes: the program is the first number");
 
 /// The tempo and notes a factory patch keeps (0.8, factory_tempo.h): the tempo its rhythmic patches were made at and
 /// the notes of their loops; for the others 120 and no notes - their milliseconds as the pedal has them. A new preset's: its own.
@@ -2776,7 +2846,7 @@ struct Kept {
     CompareState compare;
     int scene = 0;
     int place = 0;                                  // what plays: the choice's
-    Choice choice;                                  // Patch, and Patch 91-128
+    Choice choice;                                  // Patch, and New Patch
     bool bypassed = false;
     int level_step = kLevelZeroStep;
     float position[kControls] = {};
@@ -3036,11 +3106,11 @@ bool TakeMorph(const unsigned char* at, MorphMemory& m) {
 // number they do not know. So where one plays, stands on the other side of Compare or at an end of Morph, a factory number they do
 // know stands in for it - with the whole patch and tempo, so that it sounds there as here; the list of edits has them for the one
 // that plays. What it truly is follows behind the settings, where those versions never read: "NP01", its length, and as numbers
-// the one that stands in, the preset that plays (2091 .. 2128) and Patch's under it, the other side's, Morph's two ends' - 0 where
+// the one that stands in, the preset that plays (2082, 2088 .. 2127) and Patch's under it, the other side's, Morph's two ends' - 0 where
 // that is none of the new -, the bytes of a record and how many: the edits that are the new presets' own - not of the one that
 // plays - and, should every factory preset have been edited, the stand-in's own, each as in the list of edits. So that list never
 // has more than its 180, all that the earlier versions read, and nothing edited is lost. A project without a new preset has no
-// NP01: it is byte for byte as before. "Patch 91-128" on an empty program is kept, too: a preset that plays with none to stand in.
+// NP01: it is byte for byte as before. "New Patch" on an empty number is kept, too: a preset that plays with none to stand in.
 constexpr int kNewHeadBytes = 32;
 constexpr int kStandIns[] = {931, 932, 933, 922, 923, 921, 912, 913};   // those a player misses least; none has a pedal or a tail
 struct NewPresets {
@@ -3379,7 +3449,7 @@ void TakeNewPresets(Steinberg_IBStream* stream, Kept& kept) {
         if (!IsNewNumber(playing) || under < 0 || IsNew(under)) {
             return;
         }
-        const int program = playing - kNewNumberBase - kFactoryPlaces;
+        const int program = programs::IndexOf(playing - kNewNumberBase) + 1;
         if (stand >= 0 && stand == kept.place) {
             const auto edit = std::find(read.edited_places.begin(), read.edited_places.end(), stand);
             if (edit == read.edited_places.end()) {
@@ -4103,10 +4173,10 @@ class Plugin {
 
     // ---- for the window (the user-interface thread) -----------------------------------------------------------------------
     int shown_place() const { return shown_.Get().Place(); }
-    /// Patch, and Patch 91-128, as the controller has them.
+    /// Patch, and New Patch, as the controller has them.
     Choice shown_choice() const { return shown_.Get(); }
     /// What the controller and the window show, as of now (the spec, section 9, "who moves the pair"; R-38, R-48): what the processor has
-    /// heard of Patch and of Patch 91-128 - by the host's lanes, by MIDI, from a project -, but where something is on its way to it: what
+    /// heard of Patch and of New Patch - by the host's lanes, by MIDI, from a project -, but where something is on its way to it: what
     /// the window has chosen, else what the host has told the controller first. It is looked up, never remembered from before: whenever
     /// this is asked, and however rarely.
     void FollowChoice() {
@@ -4501,9 +4571,10 @@ class Plugin {
         PutText(wide, NameOf(place));
         return wide;
     }
-    /// "1 Legacy Chorus 01", "U3 My Chorus", "U4 (empty)": the patch counted in the list, and its name.
-    /// (The original's number, 011 for the first, is what a project keeps; the window and the host show this one.)
+    /// "1 Legacy Chorus 01", "U3 My Chorus", "U4 (empty)": the patch counted in the list, and its name; the name alone of one that has
+    /// no number there. (The original's number, 011 for the first, is what a project keeps; the window and the host show this one.)
     std::wstring Label(int place) const {
+        if (!IsUser(place) && CountAt(place) == 0) return Name(place);
         wchar_t count[16];
         CountOf(place, count, 16);
         const std::wstring name = Name(place);
@@ -4719,7 +4790,7 @@ class Plugin {
     // Patch and, where a new one was on, Follow Patch. Patch first on the way back and last on the way there: told in two blocks,
     // no third preset sounds between. `step`: Patch's under a new preset, put back by Undo. The processor hears of it by the host -
     // until then it is on its way, and a project saved has it (told_, Pair) -, but at once where there is no host, in an Audio Unit, which
-    // has no Patch 91-128 (HearHostWord), and when Undo, Redo or A/B puts a sound back (RestorePoint).
+    // has no New Patch (HearHostWord), and when Undo, Redo or A/B puts a sound back (RestorePoint).
     void SwitchProgram(int place, int step = -1) {
         FollowChoice();
         const int from = shown_place();
@@ -5983,15 +6054,15 @@ class Plugin {
             info->defaultNormalizedValue = NormalizedOfLevelStep(kLevelZeroStep);
             info->flags = Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate;
         } else if (index == kHostParameterCount - 1) {
-            // The new presets (0.8): Follow Patch, then 91 .. 128. That a host asks, or never does, changes nothing (R-39).
+            // The new presets (0.8): Follow Patch, then 82, 88 .. 127. That a host asks, or never does, changes nothing (R-39).
             info->id = kNewPatchParameter;
-            PutText(info->title, "Patch 91-128");
-            PutText(info->shortTitle, "91-128");
+            PutText(info->title, "New Patch");
+            PutText(info->shortTitle, "New");
             info->stepCount = kNewPlaces;
             info->flags = Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate | Steinberg_Vst_ParameterInfo_ParameterFlags_kIsList;
         } else if (index >= kParameterCount + 2) {
             // A program change and its bank (0.8, 3.1): Program a program change, not automated, in the root unit - whose
-            // program list is MIDI's 128, the factory's 90 first; CC0's and CC32's as CC71's, 0 at first.
+            // program list is MIDI's 128, the list's 1 .. 128; CC0's and CC32's as CC71's, 0 at first.
             const int which = index - kParameterCount - 2;
             info->id = which == 0 ? kProgramParameter : (which == 1 ? kBankByCc0Parameter : kBankLowByCc32Parameter);
             PutText(info->title, which == 0 ? "Program" : (which == 1 ? "Bank by CC0" : "Bank LSB by CC32"));
@@ -6135,18 +6206,18 @@ class Plugin {
                                                                         Steinberg_Vst_ParamValue* normalized) {
         const bool control = IsControlParameter(id);
         if (id == kNewPatchParameter && text != nullptr && normalized != nullptr) {
-            // "Follow Patch"; or a program by its number, with its name or alone.
-            const int program = NewProgramOfText(text);
-            if (program == 0) {
+            // "Follow Patch"; or a new preset by its number, with its name or alone.
+            const int number = NewNumberOfText(text);
+            if (number == 0) {
                 return Steinberg_kResultFalse;
             }
-            *normalized = NormalizedOfNewStep(program < 0 ? 0 : program - kFactoryPlaces);
+            *normalized = NormalizedOfNewStep(number < 0 ? 0 : programs::IndexOf(number) + 1);
             return Steinberg_kResultOk;
         }
         if (id == kProgramParameter && text != nullptr && normalized != nullptr) {
-            // 91 .. 128 by its number, with its name or alone; any other text a preset read as Patch reads it: if it is the
-            // factory's, the program that chooses it in bank 0.
-            const int number = NewProgramOfText(text);
+            // A new preset by its number, with its name or alone; any other text a preset read as Patch reads it: if the list
+            // has a number for it, the program that chooses it in bank 0.
+            const int number = NewNumberOfText(text);
             if (number > 0) {
                 *normalized = static_cast<double>(number - 1) / (kPrograms - 1);
                 return Steinberg_kResultOk;
@@ -6155,13 +6226,12 @@ class Plugin {
             if (GetParamValueByString(face, kPatchParameter, text, &patch) != Steinberg_kResultOk) {
                 return Steinberg_kResultFalse;
             }
-            for (int program = 0; program < kFactoryPlaces; ++program) {
-                if (PlaceOfProgramChange(0, program) == PlaceOfStep(StepOf(patch))) {
-                    *normalized = static_cast<double>(program) / (kPrograms - 1);
-                    return Steinberg_kResultOk;
-                }
+            const int count = CountAt(PlaceOfStep(StepOf(patch)));
+            if (count == 0) {                       // a user's, or one the list leaves out
+                return Steinberg_kResultFalse;
             }
-            return Steinberg_kResultFalse;
+            *normalized = static_cast<double>(count - 1) / (kPrograms - 1);
+            return Steinberg_kResultOk;
         }
         if (IsBankByCc(id) && text != nullptr && normalized != nullptr) {
             // A bank: a number 0..127.
@@ -6201,9 +6271,9 @@ class Plugin {
                 *normalized = id == kUserByCcParameter ? 1.0 : kNoCcYet;
                 return Steinberg_kResultOk;
             }
-            const int program = id == kFactoryByCcParameter ? NewProgramOfText(text) : 0;
-            if (program > 0) {
-                *normalized = static_cast<double>(program - 1) / 127.0;
+            const int number = id == kFactoryByCcParameter ? NewNumberOfText(text) : 0;
+            if (number > 0) {
+                *normalized = static_cast<double>(number - 1) / 127.0;
                 return Steinberg_kResultOk;
             }
             Steinberg_Vst_ParamValue patch = 0.0;
@@ -6211,10 +6281,10 @@ class Plugin {
                 return Steinberg_kResultFalse;
             }
             const int place = PlaceOfStep(StepOf(patch));
-            if (IsUser(place) != (id == kUserByCcParameter)) {
+            if (IsUser(place) != (id == kUserByCcParameter) || (!IsUser(place) && CountAt(place) == 0)) {
                 return Steinberg_kResultFalse;
             }
-            *normalized = static_cast<double>(IsUser(place) ? UserIndex(place) : place) / 127.0;
+            *normalized = static_cast<double>(IsUser(place) ? UserIndex(place) : CountAt(place) - 1) / 127.0;
             return Steinberg_kResultOk;
         }
         if (id == kMorphParameter) {                // "A" and "B" too; any other text as Expression's: a percentage
@@ -6291,15 +6361,20 @@ class Plugin {
         for (; text[at] >= u'0' && text[at] <= u'9' && digits < 4; ++at, ++digits) {
             number = number * 10 + (text[at] - u'0');
         }
-        // 1..90: the patch counted in the list, as the window shows it; with a leading zero or three figures, the
-        // original's number (011, 533 - and "011d", a name of 0.2.0's).
+        // The patch counted in the list, as the window shows it - one of the original's: 1 .. 81, 83 .. 87, 128; with a leading zero
+        // or three figures, the original's number (011, 533 - and "011d", a name of 0.2.0's), of which none is 128.
         // U1 .. U90: the user's patches.
-        const bool original = !user && (digits >= 3 || (digits > 0 && text[at - digits] == u'0'));
+        const bool zero = digits > 0 && text[at - digits] == u'0';
         int place = -1;
         if (digits > 0 && user) {
             place = number >= 1 && number <= kUserPlaces ? kUserFirst + number - 1 : -1;
         } else if (digits > 0) {
-            place = original ? ud::PedalPlace(ud::kPedalPatches, number) : (number >= 1 && number <= kFactoryPlaces ? number - 1 : -1);
+            place = digits >= 3 || zero ? ud::PedalPlace(ud::kPedalPatches, number) : -1;
+            if (place < 0 && !zero && number >= 1 && number <= kListed) place = kList.of_count[number];
+            if (IsNew(place)) place = -1;           // New Patch's, not Patch's
+        }
+        if (place < 0 && !user) {
+            place = PlaceOfFormerText(text);
         }
         if (place < 0) {
             return Steinberg_kResultFalse;
@@ -6465,10 +6540,35 @@ class Plugin {
         PutWide(name, 128, Of<Plugin>(face).ProgramName(index).c_str());
         return Steinberg_kResultOk;
     }
-    /// Program p's name: the preset it chooses in bank 0, as the list names it; "104 (empty)" where there is none.
-    std::wstring ProgramName(int program) const { return Label(program < kFactoryPlaces ? PlaceOfProgramChange(0, program) : program); }
-    /// "Follow Patch": -1; a text that begins with a number 91 .. 128 and has nothing or a name behind it: that number; else 0.
-    static int NewProgramOfText(const Steinberg_Vst_TChar* text) {
+    /// Program p's name: the preset it chooses in bank 0, as the list names it; "125 (empty)" where there is none.
+    std::wstring ProgramName(int program) const { return Label(kList.of_count[program + 1]); }
+    /// One of the original's presets whose number is not the one versions before 0.8 gave it, by their text for it - "82 Blank",
+    /// "88 Loop Sampling 1" - or by its name alone; -1: the text says none of them.
+    static int PlaceOfFormerText(const Steinberg_Vst_TChar* text) {
+        int at = 0, number = 0, digits = 0;
+        while (text[at] == u' ') {
+            ++at;
+        }
+        for (; text[at] >= u'0' && text[at] <= u'9' && digits < 4; ++at, ++digits) {
+            number = number * 10 + static_cast<int>(text[at] - u'0');
+        }
+        while (text[at] == u' ') {
+            ++at;
+        }
+        const auto low = [](int letter) { return letter >= 'A' && letter <= 'Z' ? letter + 32 : letter; };
+        for (int place = 0; place < kFactoryPlaces; ++place) {
+            if (CountAt(place) == place + 1 || (digits > 0 && number != place + 1)) continue;
+            const char* const name = NameOf(place);
+            int alike = 0;
+            while (name[alike] != 0 && low(text[at + alike]) == low(name[alike])) {
+                ++alike;
+            }
+            if (name[alike] == 0 && text[at + alike] == 0) return place;
+        }
+        return -1;
+    }
+    /// "Follow Patch": -1; a text that begins with a number of a new preset and has nothing or a name behind it: that number; else 0.
+    static int NewNumberOfText(const Steinberg_Vst_TChar* text) {
         int at = 0;
         while (text[at] == u' ') {
             ++at;
@@ -6487,7 +6587,7 @@ class Plugin {
             number = number * 10 + static_cast<int>(text[at] - u'0');
         }
         const bool ends = digits > 0 && (text[at] == 0 || text[at] == u' ') && text[at - digits] != u'0';
-        return ends && number >= programs::kFirst && number <= programs::kLast ? number : 0;
+        return ends && programs::IndexOf(number) >= 0 ? number : 0;
     }
     static Steinberg_tresult SMTG_STDMETHODCALLTYPE GetProgramInfo(void*, Steinberg_Vst_ProgramListID, Steinberg_int32, Steinberg_Vst_CString,
                                                                  Steinberg_Vst_String128) {
@@ -6804,7 +6904,7 @@ class Plugin {
     /// block based").
     /// Morph's and Expression's queues are kept as they are (they live until process() returns): which of them moves
     /// Morph is known only once the window's mail is in (KeepMorphLane). What MIDI chooses comes after the lanes of Patch and
-    /// Patch 91-128 in the block, whatever the order of the queues: the player's foot wins there. `rolling`: the song does.
+    /// New Patch in the block, whatever the order of the queues: the player's foot wins there. `rolling`: the song does.
     void TakeChanges(Steinberg_Vst_IParameterChanges* changes, bool rolling) {
         morph_queue_ = nullptr;
         expression_queue_ = nullptr;
@@ -6870,7 +6970,7 @@ class Plugin {
     /// the host told the controller first: then what was said before it is past, what was said after it is on its way still. Or it is
     /// new - a lane's -: nothing said before it counts any more. And once the window's last choice plays, none of its choices is waited
     /// for: of several made since its last block a host may pass on the last alone.
-    /// Patch in an Audio Unit (AudioUnitHandler), which has no Patch 91-128 - every VST3 host has, whatever it has asked -: there Patch is
+    /// Patch in an Audio Unit (AudioUnitHandler), which has no New Patch - every VST3 host has, whatever it has asked -: there Patch is
     /// the only way back from a new preset, and what the host says of it plays - a lane, its menu of presets, its present value again,
     /// too: a lane of Patch then sounds the same from wherever it is started. Two things are not news: a value from before the window's choice
     /// of a new preset, which was at the wrapper still (told_), and `given_again`: the value a project brought, given again with the first
@@ -7043,7 +7143,7 @@ class Plugin {
         FollowChoice();
     }
 
-    /// A preset chosen by MIDI is told to the host as the value of Patch, of Patch 91-128 or of both - of what has moved -, at the
+    /// A preset chosen by MIDI is told to the host as the value of Patch, of New Patch or of both - of what has moved -, at the
     /// block's start (outputParameterChanges): the lanes and the controller follow, as they do a preset chosen in the window.
     void ReportPatch(Steinberg_Vst_IParameterChanges* reported) {
         const auto report = [&](Steinberg_Vst_ParamID id, double value) {
@@ -7957,14 +8057,14 @@ class Plugin {
     std::atomic<double> by_cc_shown_[2] = {{kNoCcYet}, {1.0}};  // where the host's CC70 and CC71 stand, as told the controller
     std::atomic<double> program_shown_[3] = {{0.0}, {0.0}, {0.0}};    // ... and Program, CC0 and CC32
     int midi_bank_ = 0;                             // the audio thread's: the bank CC0 named last (3.1), 0 the factory's
-    bool report_patch_ = false, report_new_ = false;    // the audio thread's: MIDI moved Patch, Patch 91-128: for the host this block
+    bool report_patch_ = false, report_new_ = false;    // the audio thread's: MIDI moved Patch, New Patch: for the host this block
     ChoiceCell wanted_;                             // ... and as the processor has them: what the pedal is to do
     std::atomic<std::uint64_t> run_{0};             // how far the processor has played, in samples
-    // What is said of each half on one side and not yet heard on the other: 0 Patch's, 1 Patch 91-128's.
+    // What is said of each half on one side and not yet heard on the other: 0 Patch's, 1 New Patch's.
     Words told_[2];                                 // the window's choices, told the host: for the processor
     Words ahead_[2];                                // the host's words for the controller that the processor has not heard yet
     Echo echo_[2];                                  // what plays or was chosen a moment ago: the host may tell the controller of it yet
-    std::atomic<bool> audio_unit_{false};           // made by the Audio Unit's wrapper: a host without Patch 91-128 (HearHostWord)
+    std::atomic<bool> audio_unit_{false};           // made by the Audio Unit's wrapper: a host without New Patch (HearHostWord)
     std::atomic<int> recalled_{-1};                 // Patch of the project given last, till a block has played since; -1: none
     std::atomic<bool> wanted_bypass_{false};
     std::atomic<int> wanted_level_{kLevelZeroStep};
@@ -8534,12 +8634,12 @@ struct PresetLibrary {
         const auto filter = Lower(query);
         const bool slot_query = !filter.empty() && filter.find_first_not_of(L"0123456789") == std::wstring::npos;
         const bool user_query = filter.size() > 1 && filter[0] == L'u' && filter.find_first_not_of(L"0123456789", 1) == std::wstring::npos;
-        for (int p = 0; p < kPlaces; ++p) {
+        for (const int p : kList.place) {
             if (saving) {
                 if (IsUser(p)) places[count++] = p;
                 continue;
             }
-            // No empty program; a hidden preset only while it plays or has a star.
+            // No empty number; a hidden preset only while it plays or has a star.
             if (!HasPreset(p) || (IsHidden(p) && p != plugin.shown_place() && !star[p])) continue;
             const bool user = IsUser(p), legacy = !user && NumberOf(p) <= 233;
             if ((only_stars && !star[p]) || (bank == User && !user) || (bank == Factory && user) || (bank == Legacy && !legacy)) continue;
@@ -8548,17 +8648,22 @@ struct PresetLibrary {
             tags[p] = Types(p, name);
             if (family != Any && !(tags[p] & Mask(family))) continue;
             if (slot_query || user_query) {
-                // The displayed index wins over an incidental number in a name. Three digits recall original IDs - and a
-                // new preset's own: "111" finds the original's 1.1.1 and program 111.
+                // The displayed index wins over an incidental number in a name. Three digits recall original IDs - and what the
+                // list counts so high: "111" finds the original's 1.1.1 and the list's 111, "128" Blank.
                 wchar_t slot[16];
                 CountOf(p, slot, 16);
-                if (slot_query && filter.size() == 3 && !user && !IsNew(p)) WideFormat(slot, 16, L"%03d", NumberOf(p));
-                if (Lower(slot) != filter) continue;
+                bool found = Lower(slot) == filter;
+                if (!found && slot_query && filter.size() == 3 && !user && !IsNew(p)) {
+                    WideFormat(slot, 16, L"%03d", NumberOf(p));
+                    found = filter == slot;
+                }
+                if (!found) continue;
             } else if (!filter.empty()) {
                 wchar_t number[40];
                 if (user) WideFormat(number, 40, L" u%d user", UserIndex(p) + 1);
-                else if (IsNew(p)) WideFormat(number, 40, L" %d factory", p + 1);
-                else WideFormat(number, 40, L" %d %03d factory", p + 1, NumberOf(p));
+                else if (IsNew(p)) WideFormat(number, 40, L" %d factory", CountAt(p));
+                else if (CountAt(p) == 0) WideFormat(number, 40, L" %03d factory", NumberOf(p));
+                else WideFormat(number, 40, L" %d %03d factory", CountAt(p), NumberOf(p));
                 name += number;
                 bool match = true;
                 for (auto at = filter.find_first_not_of(L' '); at != std::wstring::npos;) {
@@ -8618,7 +8723,7 @@ struct PresetLibrary {
 
 static_assert(programs::Delay == 1u << PresetLibrary::Delay && programs::Chorus == 1u << PresetLibrary::Chorus
                   && programs::Reverb == 1u << PresetLibrary::Reverb && programs::Mod == 1u << PresetLibrary::Mod
-                  && programs::Rhythm == 1u << PresetLibrary::Rhythm, "the kinds in the table of programs 91 .. 128 are the browser's");
+                  && programs::Rhythm == 1u << PresetLibrary::Rhythm, "the kinds in the table of the new presets are the browser's");
 
 /// Per editor, not per patch. Switching surfaces must preserve the selected tap, never focus, hover or drag.
 struct EditorState {
@@ -10241,7 +10346,7 @@ namespace expert {
 //   +---------------------------------------------------------------------------------+
 //   EFFECT LEVEL [8.5] DIRECT LEVEL [5.0] DIRECT PAN [C] LEVEL [0.0] TEMPO [120.0] [Sync to host]
 //
-// The patch (the parameter "Patch"): its number - 1 .. 90 the factory's, U1 .. U90 the user's -, a star after it when
+// The patch ("Patch", "New Patch"): its number in the list - 1 .. 128, U1 .. U90 the user's -, a star after it when
 // the window has changed it, and its name. A click drops its list down; there a click chooses, and the wheel, the bar
 // and the keys move it; the right button on a row takes that patch back to how it is kept (the factory's, the saved).
 // A click beside the list, Escape or Return closes it. Along the list's top: Save (a user patch into its slot; any
@@ -14136,15 +14241,14 @@ class TapView final : public EditorSurface {
         const int place = plugin_.shown_place();
         menu_.place = place;
         if (IsUser(place)) menu_.slot_at_open = plugin_.SavedSlot(place);
-        wchar_t count[16], line[64];
-        CountOf(place, count, 16);
+        wchar_t line[80];
         if (!only_clear) {
             Add(plugin_.user_used(place) ? L"Save" : L"Save (as a user patch)", plugin_.user_used(place) ? Action::Save : Action::SaveAs, place);
             Add(L"Save as ...", Action::SaveAs, place);
             Add(L"Rename ...", Action::Rename, place, plugin_.user_used(place));
             Add(RevertWords(place, false).c_str(), Action::Revert, place, plugin_.edited(place));
         }
-        WideFormat(line, 64, L"Empty %ls - its patch is gone", count);
+        WideFormat(line, 80, L"Empty %ls - its patch is gone", CalledIn(place).c_str());
         Add(line, Action::Clear, place, plugin_.user_used(place));
         ShowMenu(x, y);
     }
@@ -17074,9 +17178,8 @@ class TapView final : public EditorSurface {
         VFill(RECT{bar.left, bar.bottom - 1, bar.right, bar.bottom}, EdgeColour());
         face_ = V::UiCell;
         if (picking_) {
-            wchar_t line[96], count[16];
-            CountOf(pick_from_, count, 16);
-            WideFormat(line, 96, L"Save %ls as: click a user slot (U1 .. U90)", count);
+            wchar_t line[96];
+            WideFormat(line, 96, L"Save %ls as: click a user slot (U1 .. U90)", CalledIn(pick_from_).c_str());
             const RECT cancel = ActionBox(kActionCount - 1);
             VWrite(line, RECT{bar.left + Px(8), bar.top, cancel.left - Px(4), bar.bottom}, AmberInkColour(), kLeft);
             const bool under = hover_.spot == Spot::ListAction && hover_.action == kActionCount - 1;
@@ -17121,15 +17224,19 @@ class TapView final : public EditorSurface {
     }
 
     /// One row: the number in the list in the display's colour, a star when the window has changed the patch, the name;
-    /// a line where the original's next hundred - its next kind of patch - begins, and before 91 and U1.
-    static int ListGroup(int place) { return place < kFactoryPlaces ? NumberOf(place) / 100 : (IsNew(place) ? 100 : 101); }
+    /// a line where the original's next hundred - its next kind of patch - begins, and before 88 and U1.
+    static int ListGroup(int place) {
+        if (IsUser(place)) return 101;
+        if (CountAt(place) >= programs::kRunFirst) return 100;
+        return IsNew(place) ? ListGroup(kList.of_count[CountAt(place) + 1]) : NumberOf(place) / 100;    // 82 is with 83
+    }
     void PaintRow(int place, const RECT& box, bool chosen, bool under_mouse) {
         if (chosen || under_mouse) {
             VFill(box, chosen ? ChosenPaperColour() : UnderMousePaperColour());
         }
         if (chosen) {
             VFill(RECT{box.left, box.top, box.left + Px(3), box.bottom}, BlueInkColour());
-        } else if (place > 0 && ListGroup(place) != ListGroup(place - 1)) {
+        } else if (kList.at[place] > 0 && ListGroup(place) != ListGroup(kList.place[kList.at[place] - 1])) {
             VFill(RECT{box.left, box.top, box.right, box.top + 1}, EdgeColour());
         }
         wchar_t wide[128];

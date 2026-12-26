@@ -2,8 +2,8 @@
 // through, its window asked for - and compared with the VST3 of the same file: the same sound, to the bit. Then a new
 // instance's window as the VST3's new instance draws it (U01), and in one instance the five layouts by the View menu,
 // four sizes by the corner's menu and the window closed and opened ten times (U03); a project's user patch keeps the
-// project's name through ClassInfo (G18); the window's view, Snap to grid's step with it, is kept in ClassInfo (R-24); a preset of
-// programs 91 .. 128 in a project, and which preset plays when the window, a project and the host's Patch have spoken (NP, R-42).
+// project's name through ClassInfo (G18); the window's view, Snap to grid's step with it, is kept in ClassInfo (R-24); one of the new
+// presets in a project, and which preset plays when the window, a project and the host's Patch have spoken (NP, R-42).
 //   au_check <the VST3's binary (Atavachron.vst3/Contents/MacOS/Atavachron)> <folder for its pictures>
 // Between versions (S06, U01, R03), with whichever AU is installed, through files in <exchange folder>:
 //   au_check --step old1 <exchange folder>   0.6.0 installed: a new instance and a project's state (ClassInfo) recorded
@@ -43,7 +43,7 @@
 #endif
 #include "../host/png.h"
 #include "platform_mac.h"
-#include "programs_91_128.h"
+#include "new_presets.h"
 
 namespace {
 
@@ -937,8 +937,8 @@ int main(int count, char** arguments) {
                view.size(), made, round_trip, old_right);
     }
 
-    // ---- NP AU (0.8, the author's decision 27): a preset of programs 91 .. 128 in a project - one in the middle of the table, Patch at 1
-    // under it - in the AU, whose list of parameters ends before Patch 91-128: it plays, to the bit as the patch that stands in for it
+    // ---- NP AU (0.8, the author's decision 27): one of the new presets in a project - from the middle of the table, Patch at 1
+    // under it - in the AU, whose list of parameters ends before New Patch: it plays, to the bit as the patch that stands in for it
     // would, Patch shows 1, and the state saved again is the same; Patch moved by the host is the way back ----
     {
         Core core;
@@ -1017,7 +1017,7 @@ int main(int count, char** arguments) {
         }
         CloseUnit(t, back);
         Report(laid_out && plays && kept && way_back,
-               "NP AU: a project with program %d and Patch at 1 (%zu bytes): the patch that stands in for it plays to the bit (%d), Patch shows %.0f, the state saved again the same "
+               "NP AU: a project with the new preset %d and Patch at 1 (%zu bytes): the patch that stands in for it plays to the bit (%d), Patch shows %.0f, the state saved again the same "
                "(%d); Patch moved by the host to 45 plays 45, the edit of %d kept behind the settings (%d)",
                preset->program, with_tail.size(), plays, static_cast<double>(shown_new) + 1.0, kept, preset->program, way_back);
     }
@@ -1401,12 +1401,16 @@ int main(int count, char** arguments) {
         }
         // NP/R-42 AU: the window, a project and the host's Patch one after the other, the unit played or not in between - a channel that is
         // not played passes nothing on. Patch is the host's only word here, so it plays, in the song and standing; but the window's own value
-        // on its way back does not take away a preset of 91 .. 128 chosen after it, nor does the project's own, given again with the first
-        // block while the song stands. A project that comes ends the waiting for what was chosen before it.
+        // on its way back does not take away a new preset chosen after it, nor does the project's own, given again with the first
+        // block while the song stands. A project that comes ends the waiting for what was chosen before it. 86 and 87 of the list are the
+        // original's 922 and 923, the last before the new ones from 88 on; the arrows go 86, 87 and the first of those the browser has.
         {
             const programs::Preset* first_new = nullptr;
-            for (const programs::Preset& one : programs::kTable) first_new = first_new == nullptr && one.browser == programs::Listed ? &one : first_new;
+            for (const programs::Preset& one : programs::kTable) {
+                if (first_new == nullptr && one.program >= programs::kRunFirst && one.browser == programs::Listed) first_new = &one;
+            }
             const int program = first_new != nullptr ? first_new->program : -1;
+            constexpr int k86 = 85, k87 = 86, k87Number = 923;
             struct HostCallbacks {
                 void* data;
                 void* beat_and_tempo;
@@ -1432,7 +1436,7 @@ int main(int count, char** arguments) {
                 Render(t, shown_unit, 4);
                 c.Pump(0.1);
             };
-            // What a project saved now has: 91 .. 128, or the original's number.
+            // What a project saved now has: a new preset's number in the list, or the original's number.
             const auto plays = [&]() {
                 const Bytes data = StateEntry(c, m, TakeState(t, c, m, shown_unit), "data");
                 const char mark[] = {'N', 'P', '0', '1'};
@@ -1446,69 +1450,69 @@ int main(int count, char** arguments) {
             const auto note = [&](bool good) { steps += good ? "1" : "0"; };
             Bytes project;
             if (ready) {
-                patch(88);                          // "89", the original's 932
+                patch(k86);
                 play(false);
-                arrow(195);                         // 90, told the host ...
+                arrow(195);                         // 87, told the host ...
                 arrow(195);                         // ... and the first of the new, of which it knows nothing; not a block between
                 note(plays() == program);
                 play(true);
-                note(plays() == program);           // 90's own value came back with the first block of the song
+                note(plays() == program);           // 87's own value came back with the first block of the song
                 project = TakeState(t, c, m, shown_unit);
-                patch(89);
+                patch(k87);
                 play(true);
-                note(plays() == 933);               // a lane at 90
-                patch(88);
+                note(plays() == k87Number);         // a lane at 87
+                patch(k86);
                 play(false);
-                arrow(195);                         // 90 again, on its way when the project comes
+                arrow(195);                         // 87 again, on its way when the project comes
                 note(GiveState(t, c, m, shown_unit, project) && plays() == program);
-                patch(89);
+                patch(k87);
                 play(true);
-                note(plays() == 933);               // and the lane's first value there is the lane's
+                note(plays() == k87Number);         // and the lane's first value there is the lane's
                 note(GiveState(t, c, m, shown_unit, project));
-                patch(89);
+                patch(k87);
                 play(false);
                 note(plays() == program);           // what the project has, given again with its first block
                 play(false);
-                const mac::String name("90");
-                const AUPreset same{89, name.get()};
+                const mac::String name("87");
+                const AUPreset same{k87, name.get()};
                 note(t.AudioUnitSetProperty(shown_unit, 36, 0, 0, &same, sizeof(same)) == 0);
                 play(false);
-                note(plays() == 933);               // chosen in the host's menu of presets, the song standing
-                // The last chosen plays, wherever: the host's 90 waits at the wrapper as the window goes on to the first of the new; and
-                // 90 in the window, that new one, then 90 in the host's menu, some time on and with no block between.
-                patch(88);
+                note(plays() == k87Number);         // chosen in the host's menu of presets, the song standing
+                // The last chosen plays, wherever: the host's 87 waits at the wrapper as the window goes on to the first of the new; and
+                // 87 in the window, that new one, then 87 in the host's menu, some time on and with no block between.
+                patch(k86);
                 play(false);
-                patch(89);
+                patch(k87);
                 c.Pump(0.1);
                 arrow(195);
                 note(plays() == program);
                 play(true);
                 note(plays() == program);
-                patch(88);
+                patch(k86);
                 play(false);
                 arrow(195);
                 arrow(195);
                 c.Pump(0.4);
                 note(plays() == program && t.AudioUnitSetProperty(shown_unit, 36, 0, 0, &same, sizeof(same)) == 0);
                 c.Pump(0.15);
-                note(plays() == 933);               // a project saved now has it, no block since
+                note(plays() == k87Number);         // a project saved now has it, no block since
                 play(false);
-                note(plays() == 933);
+                note(plays() == k87Number);
                 // A project, its own Patch given again by the host, then the next of the new in the window, and only now the song: that is what plays.
                 note(GiveState(t, c, m, shown_unit, project));
-                patch(89);
+                patch(k87);
                 c.Pump(0.15);
                 arrow(195);
                 const int next = plays();
                 play(true);
-                note(next > program && next <= 128 && plays() == next);
+                note(next > program && next <= programs::kRunLast && plays() == next);
             }
             close_view();
             CloseUnit(t, shown_unit);
             shown_unit = nullptr;
-            Report(steps == "1111111111111111", "NP/R-42 AU: 90 and %d by the window's arrows with no block between - %d, with 90's value back, too; a lane at 90 plays 90; 90 chosen and not passed on, "
-                   "a project of %d over 90: a lane at 90 plays 90; the project's own Patch given again with its first block leaves %d, 90 in the host's menu of presets plays 90; 90 by the host "
-                   "and then %d in the window plays %d, and 90 in the menu after both of them 90, kept at once, with no block between; the project's own 90 again, and then the next new one in the window plays that (%s)",
+            Report(steps == "1111111111111111", "NP/R-42 AU: 87 and %d by the window's arrows with no block between - %d, with 87's value back, too; a lane at 87 plays 87; 87 chosen and not passed on, "
+                   "a project of %d over 87: a lane at 87 plays 87; the project's own Patch given again with its first block leaves %d, 87 in the host's menu of presets plays 87; 87 by the host "
+                   "and then %d in the window plays %d, and 87 in the menu after both of them 87, kept at once, with no block between; the project's own 87 again, and then the next new one in the window plays that (%s)",
                    program, program, program, program, program, program, steps.c_str());
         }
         m.Send<void>(host_window, "close");

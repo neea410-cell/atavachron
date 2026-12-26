@@ -12,7 +12,8 @@
 //    with the same bank (and, as documented, not without it).
 // R: 0.6.0 updated to the candidate and rolled back in one profile, the candidate writing the bank by its window
 //    (on Linux, run it on an X server: xvfb-run).
-// NP: the presets of programs 91 .. 128 (0.8) in projects the earlier builds open: they sound there as here.
+// NP: the new presets (0.8) in projects the earlier builds open: they sound there as here; and the four of the original's that the
+//    list has moved or left out: projects and lanes of the earlier builds play them as ever.
 // A: the candidate plays the bits of 0.6.0 at every sample rate, block size, in place, bypassed and offline, and - on
 //    Windows, where it is measured - takes no more than 110 % of its processor time.
 //
@@ -550,12 +551,12 @@ int main(int count, char** arguments) {
            "%d/%d; the candidate's window opens in the layout and at the size saved %d/%d",
            views_kept, view_count, views_back, view_count, views_sized, view_count);
 
-    // ---- NP: the presets of programs 91 .. 128 in the earlier builds (0.8, the author's decision 27 of 23.12.2026) -----------------
+    // ---- NP: the new presets in the earlier builds (0.8, the author's decision 27 of 23.12.2026) ----------------------------------------
     // They know no such preset and refuse a number they do not know; the project has one they do, with the whole patch (NP01). So each
     // sounds there as here - at its own tempo - also with every preset of the list edited; a project they saved again comes back as
-    // it sounded; and Patch is what it was: as many steps, the same values, the same texts.
+    // it sounded; and Patch is what it was: as many steps, the same values, the same texts but for four (his decision 29 of 26.12.2026).
     if (std::size(programs::kTable) < 4) {          // the author may take presets out, but not all of what is checked here (R-52)
-        Report(false, "NP the table has %zu presets of 91 .. 128: a project with four of them is needed here", std::size(programs::kTable));
+        Report(false, "NP the table has %zu new presets: a project with four of them is needed here", std::size(programs::kTable));
     } else {
         const auto chosen = [&](int program, const std::vector<unsigned char>& from) {
             Instance plugin;
@@ -757,9 +758,10 @@ int main(int count, char** arguments) {
             Report(heard == 4, "NP/R-46 in %s, four new presets in one project, one number for all: the one that plays is heard, to the bit (%d/4)", old->name.c_str(), heard);
 #endif
 
-            // Patch, the host's: its description, each of its steps, and its text.
+            // Patch, the host's: its description, each of its steps, and its text. Four of the texts are the list's of 0.8: Blank is 128, not 82, and
+            // Loop Sampling 1 .. 3, once 88 .. 90, are called by their names alone. What the earlier build calls a step is read as that step.
             Instance mine, theirs;
-            int steps = 0, texts = 0;
+            int steps = 0, texts = 0, of_the_list = 0, read = 0;
             Steinberg_Vst_ParameterInfo my_info = {}, their_info = {};
             if (MakeWith(candidate, host, mine, bank) && MakeWith(*old, host, theirs, bank)) {
                 mine.controller->lpVtbl->getParameterInfo(mine.controller, 0, &my_info);
@@ -769,7 +771,13 @@ int main(int count, char** arguments) {
                     Steinberg_Vst_String128 my_text = {}, their_text = {};
                     mine.controller->lpVtbl->getParamStringByValue(mine.controller, 0, value, my_text);
                     theirs.controller->lpVtbl->getParamStringByValue(theirs.controller, 0, value, their_text);
-                    texts += Narrow(my_text) == Narrow(their_text) ? 1 : 0;
+                    const std::string here = Narrow(my_text), there = Narrow(their_text), name = there.substr(there.find(' ') + 1);
+                    const bool blank = step == 81, left_out = step >= 87 && step <= 89;
+                    if (blank) of_the_list += there == "82 Blank" && here == "128 Blank" ? 1 : 0;
+                    else if (left_out) of_the_list += there == std::to_string(step + 1) + " Loop Sampling " + std::to_string(step - 86) && here == name ? 1 : 0;
+                    else texts += here == there ? 1 : 0;
+                    double typed = -1.0;
+                    read += mine.controller->lpVtbl->getParamValueByString(mine.controller, 0, their_text, &typed) == Steinberg_kResultOk && typed == value ? 1 : 0;
                     steps += mine.controller->lpVtbl->normalizedParamToPlain(mine.controller, 0, value) == theirs.controller->lpVtbl->normalizedParamToPlain(theirs.controller, 0, value)
                         && mine.controller->lpVtbl->plainParamToNormalized(mine.controller, 0, step) == theirs.controller->lpVtbl->plainParamToNormalized(theirs.controller, 0, step) ? 1 : 0;
                 }
@@ -778,7 +786,25 @@ int main(int count, char** arguments) {
             if (theirs.component != nullptr) theirs.Free();
             const bool described = my_info.id == their_info.id && my_info.stepCount == their_info.stepCount && my_info.flags == their_info.flags
                 && Narrow(my_info.title) == Narrow(their_info.title) && my_info.defaultNormalizedValue == their_info.defaultNormalizedValue;
-            Report(described && steps == 180 && texts == 180, "NP Patch as %s has it: the same description (%d), %d/180 steps and %d/180 texts", old->name.c_str(), described, steps, texts);
+            Report(described && steps == 180 && texts == 176 && of_the_list == 4 && read == 180,
+                   "NP Patch as %s has it: the same description (%d), %d/180 steps and %d/176 texts; the other four as the list has them now: 128 Blank, Loop Sampling 1 .. 3 without a number (%d/4); "
+                   "what it calls a step is that step here (%d/180)", old->name.c_str(), described, steps, texts, of_the_list, read);
+
+            // Those four in what the earlier build saved and played: a project with each of them, and a lane of Patch through them all.
+            int kept = 0, heard_as_there = 0;
+            for (const int place : {81, 87, 88, 89}) {
+                const auto project = Resaved(*old, host, bank, StateBytes(NumberOf(place), false, 0));
+                kept += !project.empty() && Resaved(candidate, host, bank, project) == project ? 1 : 0;
+                heard_as_there += !project.empty() && SameBits(Render(*old, host, bank, project, Run{}), Render(candidate, host, bank, project, Run{})) ? 1 : 0;
+            }
+            Run lane;
+            lane.seconds = 5.0;
+            lane.events = {{0, 81}, {48000, 87}, {96000, 88}, {144000, 89}, {192000, 81}};
+            const auto lane_there = Render(*old, host, bank, from_511, lane);
+            const bool lane_as_there = Peak(lane_there) > 0.001 && SameBits(lane_there, Render(candidate, host, bank, from_511, lane)) && !SameBits(lane_there, Render(candidate, host, bank, from_511, Run{}));
+            Report(kept == 4 && heard_as_there == 4 && lane_as_there,
+                   "NP Blank and Loop Sampling 1 .. 3 of %s: a project with each opens and is saved here byte for byte (%d/4) and sounds as there, to the bit (%d/4); so does a lane of Patch through all "
+                   "four (%d)", old->name.c_str(), kept, heard_as_there, lane_as_there);
         }
     }
 
