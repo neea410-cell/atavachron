@@ -22,6 +22,10 @@
 //      moves nothing: the state then is the one given, and back again the first. The candidate's save reopens in
 //      0.6.0 unchanged. And (R-27, the author's decision 19) a project of 0.7 or 0.6.0 with a loop on a note and Delay Time as a macro:
 //      at the middle the bits of the build that saved it, at 0.8 the loop longer by 2^0.6.
+// G09: Morph drawn between ends on notes of their own, Host sync off and on: the same bits in every size of block and offline, those of
+//      0.7 where the notes fit, and at either end those of a project of that end alone.
+// G10: the host's tempo jumping or going in a line while the song plays: the bits of 0.7, the echoes a second later where the notes at the
+//      new tempo put them, and through the memory's limit the halved note's glide and nothing else.
 // M11 (Atavachron-MIDI-Input-Spec-RU.md 3.1): a project of 0.7 with a lane on Patch - factory and user presets - plays
 //      the bits of 0.7; the same changes as program changes (CC0 the bank: 0 the factory's, 1 the user's) play them too.
 //
@@ -35,6 +39,7 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <functional>
 
 namespace {
 
@@ -264,6 +269,106 @@ bool WithSync(std::vector<unsigned char>& state, bool on) {
     const std::uint32_t value = on ? 1u : 0u;
     for (int byte = 0; byte < 4; ++byte) state[state.size() - 4 + byte] = static_cast<unsigned char>(value >> (8 * byte));
     return true;
+}
+
+/// A song for G09 and G10. The host's tempo changes only at multiples of kStretch samples, where a block begins whatever its size - 1, 64, 512 or 2048 -, so that
+/// the same song can be played in all of them; Morph's lane, if there is one, goes from A to B in a line or stands still.
+constexpr std::size_t kStretch = 2048;
+struct Song {
+    std::function<double(double)> bpm;              // the host's tempo at a second of the song
+    MorphLane morph;
+    double seconds = 8.0;
+};
+Song Jumps(std::vector<std::pair<double, double>> tempos, double seconds = 8.0) {     // from each second on, that tempo
+    Song song;
+    song.seconds = seconds;
+    song.bpm = [tempos](double second) {
+        double bpm = tempos.front().second;
+        for (const auto& one : tempos) bpm = second >= one.first ? one.second : bpm;
+        return bpm;
+    };
+    return song;
+}
+
+/// The song through a build given `state`, at 48 kHz: the test sound, or `given`.
+Stereo PlaySong(Build& build, HostContext& host, const std::string& bank, const std::vector<unsigned char>& state, const Song& song, int block, bool offline,
+                const Stereo* given = nullptr) {
+    constexpr double kRate = 48000.0;
+    Instance plugin;
+    Stereo out;
+    if (MakeWith(build, host, plugin, bank) && plugin.RecallState(state) && plugin.Start(kRate, block)) {
+        const Stereo in = given != nullptr ? *given : TestSound(kRate, song.seconds);
+        out.Resize(in.size());
+        std::vector<double> tempo, quarters = {0.0};                    // of each stretch, and where in the song it begins
+        for (std::size_t from = 0; from < in.size(); from += kStretch) {
+            tempo.push_back(song.bpm(static_cast<double>(from) / kRate));
+            quarters.push_back(quarters.back() + static_cast<double>(kStretch) / kRate * tempo.back() / 60.0);
+        }
+        const std::size_t corners[2] = {static_cast<std::size_t>(song.morph.from * kRate), static_cast<std::size_t>((song.morph.from + song.morph.ramp) * kRate)};
+        for (std::size_t at = 0; at < in.size(); at += static_cast<std::size_t>(block)) {
+            const int count = static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(block), in.size() - at));
+            const std::size_t stretch = at / kStretch;
+            Steinberg_Vst_ProcessContext context{};
+            context.sampleRate = kRate;
+            context.projectTimeSamples = static_cast<Steinberg_int64>(at);
+            context.tempo = tempo[stretch];
+            context.projectTimeMusic = quarters[stretch] + static_cast<double>(at - stretch * kStretch) / kRate * tempo[stretch] / 60.0;
+            context.timeSigNumerator = 4;
+            context.timeSigDenominator = 4;
+            context.state = Steinberg_Vst_ProcessContext_StatesAndFlags_kPlaying | Steinberg_Vst_ProcessContext_StatesAndFlags_kTempoValid
+                | Steinberg_Vst_ProcessContext_StatesAndFlags_kProjectTimeMusicValid | Steinberg_Vst_ProcessContext_StatesAndFlags_kTimeSigValid;
+            Changes changes;
+            if (song.morph.kind != MorphLane::Kind::None) {
+                std::vector<std::pair<Steinberg_int32, double>> points = {{0, song.morph.At(at, kRate)}};
+                for (const std::size_t corner : corners) {
+                    if (song.morph.kind == MorphLane::Kind::Line && corner > at && corner + 1 < at + static_cast<std::size_t>(count)) {
+                        points.push_back({static_cast<Steinberg_int32>(corner - at), song.morph.At(corner, kRate)});
+                    }
+                }
+                if (count > 1) points.push_back({count - 1, song.morph.At(at + static_cast<std::size_t>(count) - 1, kRate)});
+                changes.Line(song.morph.id, points);
+            }
+            plugin.Play(in.left.data() + at, in.right.data() + at, out.left.data() + at, out.right.data() + at, count, &changes, nullptr, &context, offline);
+        }
+        plugin.Stop();
+    }
+    if (plugin.component != nullptr) plugin.Free();
+    return out;
+}
+
+/// The song in blocks of the sizes given and, for 0, offline in 512: how many of them play the bits of 512 in real time.
+int AsIn512(Build& build, HostContext& host, const std::string& bank, const std::vector<unsigned char>& state, const Song& song, const std::vector<int>& blocks) {
+    const Stereo by_512 = PlaySong(build, host, bank, state, song, 512, false);
+    int same = 0;
+    for (const int block : blocks) same += SameBits(by_512, PlaySong(build, host, bank, state, song, block == 0 ? 512 : block, block == 0)) ? 1 : 0;
+    return AllNumbers(by_512) ? same : -1;
+}
+
+/// A project with Morph's two ends as MorphStateBytes has it, each end with a tempo and notes of its own (NotesBytes), Sync to host as given, the switches of
+/// what cannot be mixed at the start (0), the middle (1) or the end (2). What plays till Morph moves is the preset's edit, here A's sound with A's notes.
+std::vector<unsigned char> MorphNotesState(int number, const ud::Patch& a, const std::vector<unsigned char>& notes_a, const ud::Patch& b,
+                                           const std::vector<unsigned char>& notes_b, bool sync, std::uint32_t switches = 1) {
+    const std::vector<unsigned char> with_ends = MorphStateBytes(number, a, b, 0.0f);
+    std::vector<unsigned char> bytes = StateBytes(number, false, 0, std::vector<ControlBytes>(8), {{number, a}}, 6, 404, {}, sync, {notes_a});
+    bytes.resize(bytes.size() - 8);                                     // its settings, of Sync to host alone: those with the ends in their place
+    bytes.insert(bytes.end(), with_ends.begin() + static_cast<std::ptrdiff_t>(StateBytes(number, false, 0).size() - 8), with_ends.end());
+    constexpr std::size_t kRecord = 604, kSyncAt = 40, kTempoAt = 416;  // of a record AB01: the sound's Sync to host, its tempo and notes
+    const unsigned char mark[4] = {'M', 'R', '0', '1'};
+    const auto found = std::search(bytes.begin(), bytes.end(), mark, mark + 4);
+    if (bytes.end() - found != static_cast<std::ptrdiff_t>(16 + 2 * kRecord)) return {};
+    const std::size_t ends = static_cast<std::size_t>(found - bytes.begin()) + 16;
+    const auto put = [&](std::size_t at, std::uint32_t value) {
+        for (int byte = 0; byte < 4; ++byte) bytes[at + static_cast<std::size_t>(byte)] = static_cast<unsigned char>(value >> (8 * byte));
+    };
+    put(ends - 16 - kRecord - 4, sync ? 1u : 0u);                       // the settings' own, before Compare's record
+    put(ends - 8, switches);
+    for (int end = 0; end < 2; ++end) {
+        const std::size_t record = ends + static_cast<std::size_t>(end) * kRecord;
+        const auto& notes = end == 0 ? notes_a : notes_b;
+        put(record + kSyncAt, sync ? 1u : 0u);
+        std::copy(notes.begin(), notes.end(), bytes.begin() + static_cast<std::ptrdiff_t>(record + kTempoAt));
+    }
+    return bytes;
 }
 
 }  // namespace
@@ -690,6 +795,203 @@ int main(int count, char** arguments) {
         }
         Report(FileBytes(bank) == bank_bytes && FileBytes(bank_halved) == halved_bytes && !std::filesystem::exists(empty, made),
                "G08 opening and saving the projects writes no bank: byte for byte as it was, the missing one still missing");
+    }
+
+    // ---- G10: the host changes its tempo while the song plays - jumps, and a line of its tempo track -, Host sync on ---------------
+    // 0.7 had notes and Host sync, so what it does is the measure: the rhythmic factory patches and patches of the user's, with TAP and
+    // SPEED on notes, too, play the bits 0.7 plays of the same notes: no click, no stop that was not there. After a change the
+    // echoes are where the notes at the new tempo put them. Through the limit of the memory, where 0.7 cut and 0.8 halves: the halved
+    // note is the same note at twice the tempo, so that a jump there plays the bits 0.7 plays with a host jumping to that tempo.
+    ud::Patch own_patch = ud::kPedalPatches.patch[PlaceOfName("732")];
+    own_patch.band[1].speed = 4.0f;
+    own_patch.band[1].depth = 3.0f;
+    const auto own_notes = NotesBytes(120.0f, {Note(1, 2)}, {0, 0, Note(1, 8), Note(3, 16)}, {Note(1, 2), Note(1, 4)});
+    const auto own_state = StateBytes(732, false, 0, std::vector<ControlBytes>(8), {{732, own_patch}}, 6, 404, {}, true, {own_notes});
+    {
+        Song line = Jumps({{0.0, 100.0}});
+        line.bpm = [](double second) { return second < 1.0 ? 100.0 : second < 4.0 ? 100.0 + (second - 1.0) * 25.0 : second < 7.0 ? 175.0 - (second - 4.0) * 25.0 : 100.0; };
+        const Song songs[] = {Jumps({{0.0, 120.0}, {2.0, 90.0}, {4.0, 150.0}, {6.0, 100.0}}), line};
+        int same = 0, all = 0, moved = 0;
+        std::string apart;
+        const auto compare = [&](const std::string& name, const std::vector<unsigned char>& now, const std::vector<unsigned char>& then) {
+            for (const Song& song : songs) {
+                const Stereo plays = PlaySong(candidate, host, bank, now, song, 512, false);
+                const bool bits = SameBits(plays, PlaySong(v070, host, bank, then, song, 512, false));
+                ++all;
+                same += bits ? 1 : 0;
+                moved += Compare(plays, PlaySong(candidate, host, bank, now, Jumps({{0.0, song.bpm(0.0)}}), 512, false)).samples > 0 ? 1 : 0;
+                if (!bits) apart += " " + name;
+            }
+        };
+        for (int at = 0; at < factory_tempo::kRecordCount; ++at) {
+            const factory_tempo::Record& record = factory_tempo::kRecords[at];
+            const ud::Patch& patch = ud::kPedalPatches.patch[PlaceOfName(std::to_string(record.number))];
+            compare(std::to_string(record.number), StateBytes(record.number, false, 0, std::vector<ControlBytes>(8), {}, 6, 404, {}, true),
+                    StateBytes(record.number, false, 0, std::vector<ControlBytes>(8), {{record.number, patch}}, 6, 404, {}, true,
+                               {NotesBytes(static_cast<float>(record.bpm), FactoryNotes(record, patch))}));
+        }
+        compare("own", own_state, own_state);
+        Report(same == all && moved == all && all == 2 * (factory_tempo::kRecordCount + 1),
+               "G10 the host's tempo changed while the song plays, Host sync on - jumps 120, 90, 150, 100 and a line 100 to 175 and back: the %d rhythmic factory patches and one "
+               "with TAP and SPEED on notes play the bits of 0.7 %d/%d%s, and each change is heard %d/%d", factory_tempo::kRecordCount, same, all, apart.c_str(), moved, all);
+    }
+    {
+        int measured = 0, all = 0, halved = 0;
+        std::string out_of_place;
+        for (int at = 0; at < factory_tempo::kRecordCount; ++at) {
+            const factory_tempo::Record& record = factory_tempo::kRecords[at];
+            const ud::Patch& patch = ud::kPedalPatches.patch[PlaceOfName(std::to_string(record.number))];
+            const auto probe_state = StateBytes(record.number, false, 0, std::vector<ControlBytes>(8), {{record.number, Probe(patch)}}, 6, 404, {}, true,
+                                                {NotesBytes(static_cast<float>(record.bpm), FactoryNotes(record, patch))});
+            for (const double bpm : {40.0, 60.0, 90.0, 150.0, 180.0}) {
+                int halvings = 0;
+                const std::vector<double> expected = ExpectedEchoes(record, patch, bpm, 48000.0, &halvings);
+                halved += halvings > 0 ? 1 : 0;
+                const Stereo impulse = Impulse(48000.0, 8.5);           // a second after the jump: the loops have glided there
+                const std::string echoes_apart = EchoesApart(Echoes(PlaySong(candidate, host, bank, probe_state, Jumps({{0.0, 120.0}, {1.0, bpm}}), 512, false, &impulse)), expected);
+                ++all;
+                measured += echoes_apart.empty() ? 1 : 0;
+                if (!echoes_apart.empty()) out_of_place += " [" + std::to_string(record.number) + "@" + std::to_string(static_cast<int>(bpm)) + ":" + echoes_apart + "]";
+            }
+        }
+        Report(measured == all && halved > 0, "G10 a second after the host has jumped from 120 to 40, 60, 90, 150 or 180 BPM the echoes of the rhythmic factory patches are where the notes "
+               "at the new tempo put them, within a sample, nothing elsewhere: %d/%d, %d of them with a note halved to fit%s", measured, all, halved, out_of_place.c_str());
+    }
+    {
+        // From 120, where every loop fits, to a tempo where every loop of the patch is halved as often - and back.
+        int same = 0, all = 0, other_than_cut = 0;
+        std::string numbers, apart;
+        for (int at = 0; at < factory_tempo::kRecordCount; ++at) {
+            const factory_tempo::Record& record = factory_tempo::kRecords[at];
+            const ud::Patch& patch = ud::kPedalPatches.patch[PlaceOfName(std::to_string(record.number))];
+            const auto halvings_at = [&](double bpm) {                  // of all its loops alike; -1: not alike
+                int alike = -2;
+                for (int loop = 0; loop < record.loops; ++loop) {
+                    int halvings = 0;
+                    FittedMs(record.loop[loop].numerator, record.loop[loop].denominator, bpm, LongestMs(patch, record.loop[loop].band), &halvings);
+                    alike = alike == -2 || alike == halvings ? halvings : -1;
+                }
+                return alike;
+            };
+            for (const double slow : {70.0, 50.0, 35.0}) {
+                const int halvings = halvings_at(slow);
+                if (halvings_at(120.0) != 0 || halvings < 1) continue;
+                const double as_fast = std::ldexp(slow, halvings);
+                const auto now = StateBytes(record.number, false, 0, std::vector<ControlBytes>(8), {}, 6, 404, {}, true);
+                const auto then = StateBytes(record.number, false, 0, std::vector<ControlBytes>(8), {{record.number, patch}}, 6, 404, {}, true,
+                                             {NotesBytes(static_cast<float>(record.bpm), FactoryNotes(record, patch))});
+                const Song down_and_up = Jumps({{0.0, 120.0}, {2.0, slow}, {5.0, 120.0}});
+                const Stereo plays = PlaySong(candidate, host, bank, now, down_and_up, 512, false);
+                const bool bits = SameBits(plays, PlaySong(v070, host, bank, then, Jumps({{0.0, 120.0}, {2.0, as_fast}, {5.0, 120.0}}), 512, false));
+                ++all;
+                same += bits ? 1 : 0;
+                other_than_cut += Compare(plays, PlaySong(v070, host, bank, then, down_and_up, 512, false)).samples > 0 ? 1 : 0;
+                numbers += " " + std::to_string(record.number) + "@" + std::to_string(static_cast<int>(slow));
+                if (!bits) apart += " " + std::to_string(record.number) + "@" + std::to_string(static_cast<int>(slow));
+            }
+        }
+        Report(all >= 6 && same == all && other_than_cut == all,
+               "G10 through the memory's limit and back while the song plays (%s): a note halved there plays the bits 0.7 plays with a host at the tempo of the halved note - its glide, no click "
+               "of its own - %d/%d%s; not 0.7's note cut at the memory's end %d/%d", numbers.c_str(), same, all, apart.c_str(), other_than_cut, all);
+    }
+    {
+        // In blocks of one sample 721's two loops do not set off together at a jump of the tempo: from the sample after it on the sound is another than in larger
+        // blocks - in 0.7 as in 0.8, to the bit.
+        const Song song = Jumps({{0.0, 120.0}, {1.5, 60.0}, {3.0, 150.0}, {4.5, 85.0}}, 6.0), fitting = Jumps({{0.0, 120.0}, {1.5, 150.0}, {3.0, 95.0}}, 5.0);
+        const ud::Patch& patch = ud::kPedalPatches.patch[PlaceOfName("721")];
+        const auto on_notes = StateBytes(721, false, 0, std::vector<ControlBytes>(8), {{721, patch}}, 6, 404, {}, true, {NotesBytes(150.0f, FactoryNotes(*factory_tempo::RecordOf(721), patch))});
+        int same = 0;
+        for (const auto& state : {on_notes, own_state}) same += AsIn512(candidate, host, bank, state, song, {64, 2048, 0});
+        const Stereo one_by_one = PlaySong(candidate, host, bank, on_notes, fitting, 1, false);
+        const bool as_070 = SameBits(one_by_one, PlaySong(v070, host, bank, on_notes, fitting, 1, false));
+        Report(same == 6 && as_070, "G10 the same song of changing tempo, a halved note in it, in blocks of 64 and 2048 and offline: the bits of blocks of 512 %d/6; in blocks of one sample the bits of 0.7 (%d)",
+               same, as_070);
+    }
+
+    // ---- G09: Morph between ends on notes of their own ------------------------------------------------------------------------------------
+    // The notes come whole from one end, at the start, the middle or the end of the way; the times are worked out from the tempo of now: the host's
+    // with Host sync, else the preset's, which goes from A's to B's. As 0.7 has it, to the bit, where every note fits. Standing at an end it is a project of that
+    // end alone - but where the groups are others than those it came from, the lines switched on by it modulate from then on: there the bits of 0.7, too.
+    {
+        const auto patch_of = [](const char* name) { return ud::kPedalPatches.patch[PlaceOfName(name)]; };
+        const auto notes_of = [&](int number) {
+            const factory_tempo::Record* record = factory_tempo::RecordOf(number);
+            return FactoryNotes(*record, patch_of(std::to_string(number).c_str()));
+        };
+        struct Pair {
+            const char* name;
+            int number;
+            ud::Patch a, b;
+            std::vector<unsigned char> notes_a, notes_b;
+            std::uint32_t switches;
+            bool same_groups = true;
+        };
+        ud::Patch softer = patch_of("732");
+        for (ud::BandParams& band : softer.band) {
+            band.feedback *= 0.5f;
+            band.pan = -band.pan;
+            band.level *= 0.7f;
+        }
+        softer.effect_level *= 0.8f;
+        const Pair pairs[] = {
+            {"1/2 and 1/4 dotted", 732, patch_of("732"), softer, NotesBytes(104.0f, {Note(1, 2)}), NotesBytes(130.0f, {Note(3, 8)}), 1},
+            {"the same, switched at the start", 732, patch_of("732"), softer, NotesBytes(104.0f, {Note(1, 2)}), NotesBytes(130.0f, {Note(3, 8)}), 0},
+            {"the same, switched at the end", 732, patch_of("732"), softer, NotesBytes(104.0f, {Note(1, 2)}), NotesBytes(130.0f, {Note(3, 8)}), 2},
+            {"a note and milliseconds", 732, patch_of("732"), softer, NotesBytes(104.0f, {Note(1, 2)}), NotesBytes(130.0f), 1},
+            {"TAP and SPEED on notes", 732, own_patch, softer, own_notes, NotesBytes(140.0f, {Note(1, 3)}, {0, 0, 0, Note(1, 12)}, {0, Note(1, 8)}), 1},
+            {"other groups, 721 and 512", 721, patch_of("721"), patch_of("512"), NotesBytes(150.0f, notes_of(721)), NotesBytes(107.0f, notes_of(512)), 1, false},
+        };
+        const int kinds = static_cast<int>(std::size(pairs));
+        Song still = Jumps({{0.0, 110.0}}, 7.0), changing = Jumps({{0.0, 100.0}, {3.0, 140.0}}, 7.0), slow = Jumps({{0.0, 110.0}, {3.0, 45.0}}, 7.0);
+        for (Song* song : {&still, &changing, &slow}) {
+            song->morph.kind = MorphLane::Kind::Line;
+            song->morph.from = 1.0;
+            song->morph.ramp = 4.0;
+        }
+        int same = 0, as_070 = 0, as_070_all = 0, steady = 0, ends = 0, moves = 0;
+        std::string apart;
+        for (const Pair& pair : pairs) {
+            for (const bool sync : {false, true}) {
+                const auto state = MorphNotesState(pair.number, pair.a, pair.notes_a, pair.b, pair.notes_b, sync, pair.switches);
+                // Every size of block and offline: a tempo that stays, one that changes on the way, and one where notes are halved.
+                const int one = AsIn512(candidate, host, bank, state, still, {1, 64, 127, 2048, 0}), two = AsIn512(candidate, host, bank, state, changing, {64, 2048, 0}),
+                          three = AsIn512(candidate, host, bank, state, slow, {64, 2048, 0});
+                same += one == 5 && two == 3 && three == 3 ? 1 : 0;
+                if (one != 5 || two != 3 || three != 3) apart += std::string(" [") + pair.name + (sync ? ", synced: " : ": ") + std::to_string(one) + " " + std::to_string(two) + " " + std::to_string(three) + "]";
+                for (const Song* song : {&still, &changing}) {
+                    const Stereo plays = PlaySong(candidate, host, bank, state, *song, 512, false);
+                    const bool bits = SameBits(plays, PlaySong(v070, host, bank, state, *song, 512, false));
+                    ++as_070_all;
+                    as_070 += bits ? 1 : 0;
+                    if (!bits) apart += std::string(" [0.7: ") + pair.name + (sync ? ", synced]" : "]");
+                    Song at_a = *song;
+                    at_a.morph.kind = MorphLane::Kind::None;
+                    moves += Compare(plays, PlaySong(candidate, host, bank, state, at_a, 512, false)).samples > 0 ? 1 : 0;
+                }
+                // Standing at either end, after a second of silence, it is a project of that end alone.
+                for (const bool at_b : {false, true}) {
+                    Stereo quiet_first = TestSound(48000.0, 6.0);
+                    std::fill(quiet_first.left.begin(), quiet_first.left.begin() + 96000, 0.0f);
+                    std::fill(quiet_first.right.begin(), quiet_first.right.begin() + 96000, 0.0f);
+                    Song standing = pair.same_groups ? Jumps({{0.0, 100.0}, {4.0, 45.0}}, 6.0) : Jumps({{0.0, 100.0}, {4.0, 130.0}}, 6.0);
+                    const Song alone = standing;
+                    standing.morph.kind = MorphLane::Kind::Still;
+                    standing.morph.still = at_b ? 1.0 : 0.0;
+                    const auto project = StateBytes(pair.number, false, 0, std::vector<ControlBytes>(8), {{pair.number, at_b ? pair.b : pair.a}}, 6, 404, {}, sync, {at_b ? pair.notes_b : pair.notes_a});
+                    const Stereo stands = PlaySong(candidate, host, bank, state, standing, 512, false, &quiet_first);
+                    const bool end = SameBits(stands, pair.same_groups ? PlaySong(candidate, host, bank, project, alone, 512, false, &quiet_first)
+                                                                       : PlaySong(v070, host, bank, state, standing, 512, false, &quiet_first));
+                    ends += end ? 1 : 0;
+                    if (!end) apart += std::string(" [") + pair.name + (sync ? ", synced" : "") + (at_b ? ", at B]" : ", at A]");
+                }
+                ++steady;
+            }
+        }
+        Report(same == 2 * kinds && as_070 == as_070_all && ends == 4 * kinds && moves == as_070_all && steady == 2 * kinds,
+               "G09 Morph drawn from A to B in 4 s between ends on notes of their own - %d pairs: 1/2 and 1/4 dotted, switched at the start, the middle and the end, a note and milliseconds, TAP and "
+               "SPEED on notes, other groups -, Host sync off and on: the same bits in every size of block and offline, the host's tempo steady, jumping on the way and too slow for the memory (%d/%d); the bits "
+               "of 0.7 where the notes fit (%d/%d); standing at A or B a project of that end alone, of other groups as 0.7 stands there (%d/%d)%s",
+               kinds, same, 2 * kinds, as_070, as_070_all, ends, 4 * kinds, apart.c_str());
     }
 
     // ---- M14: a view kept with the mod wheel let go of Morph, opened by 0.7 and 0.6.0 --------------------------------------

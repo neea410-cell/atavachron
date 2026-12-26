@@ -27,6 +27,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -342,6 +343,40 @@ std::string Presets(Toolbox& t, Core& c, mac::Api& m, AudioUnit unit) {
     m.CFRelease(array);
     return lines;
 }
+/// The presets of two such lists compared, 0.6.0's and the candidate's: the same 90 numbers in their order, each with its name, but for the four the list of
+/// 0.8 calls otherwise (the author's decision 29 of 26.12.2026: Blank is 128, Loop Sampling 1 .. 3 have no number) - those by the names they had and have.
+struct PresetLists {
+    int numbers = 0, same = 0, renamed = 0;
+    bool Right() const { return numbers == 90 && same == 86 && renamed == 4; }
+};
+PresetLists ComparePresets(const std::string& was, const std::string& now) {
+    constexpr struct {
+        int number;
+        const char *was, *now;
+    } kRenamed[] = {{81, "82 Blank", "128 Blank"},
+                    {87, "88 Loop Sampling 1", "Loop Sampling 1"},
+                    {88, "89 Loop Sampling 2", "Loop Sampling 2"},
+                    {89, "90 Loop Sampling 3", "Loop Sampling 3"}};
+    const auto split = [](const std::string& text) {
+        std::vector<std::string> lines;
+        std::istringstream stream(text);
+        for (std::string line; std::getline(stream, line);) lines.push_back(line);
+        return lines;
+    };
+    const std::vector<std::string> before = split(was), after = split(now);
+    PresetLists found;
+    if (before.size() != 90 || after.size() != 90) return found;
+    for (int at = 0; at < 90; ++at) {
+        const std::string number = std::to_string(at) + " ";
+        const std::string &there = before[static_cast<std::size_t>(at)], &here = after[static_cast<std::size_t>(at)];
+        if (there.compare(0, number.size(), number) != 0 || here.compare(0, number.size(), number) != 0) continue;
+        ++found.numbers;
+        const auto* other = std::find_if(std::begin(kRenamed), std::end(kRenamed), [at](const auto& one) { return one.number == at; });
+        if (other != std::end(kRenamed)) found.renamed += there == number + other->was && here == number + other->now ? 1 : 0;
+        else found.same += here == there && here.size() > number.size() ? 1 : 0;
+    }
+    return found;
+}
 std::string PresentPreset(Toolbox& t, Core& c, mac::Api& m, AudioUnit unit) {
     AUPreset preset{-1, nullptr};
     std::uint32_t size = sizeof(preset);
@@ -607,9 +642,20 @@ int Step(const std::string& step, const std::string& folder) {
         Report(fresh_same.first >= 11 && fresh_same.first == fresh_same.second && fresh_sound == get("new.render") && Loud(fresh_sound),
                "U01 AU: a new instance as 0.6.0's - the %d parameters 0.6.0 has (patch, LEVEL, the controls, Expression) %d the same, "
                "the same bits of sound (%d)", fresh_same.first, fresh_same.second, fresh_sound == get("new.render"));
-        Report(!presets.empty() && presets == get_text("presets.txt"),
-               "S06 AU: the factory presets the host lists - numbers and names - as 0.6.0's (%zu)",
-               static_cast<std::size_t>(std::count(presets.begin(), presets.end(), '\n')));
+        // The list of factory presets - and what compares it: the same list with one name, one number or one of the four renamed wrong is refused.
+        const std::string presets_there = get_text("presets.txt");
+        const PresetLists lists = ComparePresets(presets_there, presets);
+        const auto refused = [&](const std::string& line, const std::string& wrong) {
+            std::string list = "\n" + presets;
+            const std::size_t at = list.find("\n" + line);
+            if (at == std::string::npos) return 0;
+            return ComparePresets(presets_there, list.replace(at + 1, line.size(), wrong).substr(1)).Right() ? 0 : 1;
+        };
+        const int refusals = refused("10 ", "10 x") + refused("20 ", "21 ") + refused("81 128 Blank", "81 82 Blank");
+        Report(lists.Right() && refusals == 3,
+               "S06 AU: the factory presets the host lists beside 0.6.0's - the same numbers in the same order %d/90, the same names %d/86, the four the list of "
+               "0.8 calls otherwise as it has them, 128 Blank and Loop Sampling 1 .. 3 without a number, %d/4; the list with a name, a number or one of the "
+               "four wrong is refused (%d/3)", lists.numbers, lists.same, lists.renamed, refusals);
         // S06: 0.6.0's project reopened.
         const Bytes state_a = get("a.plist");
         unit = OpenUnit(t);
