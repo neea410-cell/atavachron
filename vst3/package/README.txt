@@ -15,11 +15,13 @@ WHAT'S NEW IN 0.8.0 (since 0.6.0; 0.7 was not released)
   a 1/4 ... 1/64 grid, straight or triplet). A note too long for the delay memory at a slow
   tempo is halved until it fits, so the repeats stay in time. Right-click Time, Tap or
   Speed for the note list or Milliseconds.
-- 38 new presets, 91 - 128: wide double echoes, echoes for riffs and leads, rhythms, ambient
-  washes, choruses, a rotor and a flanger, old echo machines, two for bass. In a VST3 host
-  they have a parameter of their own, Patch 91-128. At Follow Patch, its first value, the
-  preset of Patch plays, so old lanes of Patch play as before. In an Audio Unit choose them
-  in the window.
+- 38 new presets, 82 and 88 - 124 of the list: wide double echoes, echoes for riffs and
+  leads, rhythms, ambient washes, choruses, a rotor and a flanger, old echo machines, two for
+  bass. In a VST3 host they have a parameter of their own, New Patch. At Follow Patch, its
+  first value, the preset of Patch plays, so old lanes of Patch play as before. In an Audio
+  Unit choose them in the window.
+- The list made room for them: Blank is 128 now, it was 82, and Loop Sampling 1 - 3, once
+  88 - 90, are no longer in it. Projects and lanes that play one of these sound as before.
 - One strip under the window, in every layout, for everything beyond the taps and the mix:
   Expression and the tabs Macros, Patterns, Randomize, Morph, Demos and Routing. A small arrow
   by the resize corner opens it, Macros goes straight to the macros. The window grows and
@@ -64,8 +66,7 @@ WHAT'S NEW IN 0.8.0 (since 0.6.0; 0.7 was not released)
   third more measured with every line changing); standing still it costs nothing.
 - Projects of earlier versions open with the same sound. A 0.8 project opens in 0.6 with all
   that 0.6 knows: no Morph lane, a sweep in bars becomes the nearest seconds, Expression has
-  its 0.6 pedals back; a preset of 91 - 128 sounds the same there, shown as an edited factory
-  preset.
+  its 0.6 pedals back; a new preset sounds the same there, shown as an edited factory preset.
 - Also: the user bank is safer when several instances or hosts write it (a lock, a .bak
   copy, conflicts are reported, see USER BANK BACKUP AND RECOVERY); the name, search and value
   fields have a caret, selection, Home / End; a new instance opens in Modern; an Audio Unit
@@ -132,7 +133,7 @@ WHAT'S INSIDE
   circle and a dotted line back to its true point, so the one you want is easy to pick.
 - Five views in the View menu: Modern (sunset, mint or Atavachron palette), Expert Wide (every
   parameter at once), Expert Compact, Matrix and Vintage (pedal style with tap tempo).
-- 128 factory presets - 90 of the original hardware and 38 new ones -, 12 demo performances
+- 125 factory presets - 87 of the original hardware and 38 new ones -, 12 demo performances
   and 90 user slots; a preset browser with search, types and favourites.
 - A/B compare, undo / redo, Mix Lock (keeps your Effect / Direct balance when you change
   presets).

@@ -18,7 +18,7 @@ written from the owner's manual and from measurements of a related unit.
   rhythmic factory presets follow the host's tempo; In time and Snap to grid put any preset on notes and on a grid.
 - Five layouts: Modern with an interactive arrival map, Expert Wide and Expert Compact with every parameter in sight,
   the light Matrix and the pedal-style Vintage.
-- 128 factory presets - the original's 90 and 38 new ones -, 12 demo performances and 90 user slots; a preset browser
+- 125 factory presets - 87 of the original's and 38 new ones -, 12 demo performances and 90 user slots; a preset browser
   with search, types and favourites.
 - A/B compare, undo and redo with history, Mix Lock, solo, input and output meters.
 - Eight macro controls and an Expression parameter that moves the macros you mark, a pattern generator, a randomizer

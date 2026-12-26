@@ -40,7 +40,7 @@ Contents
 | `host/pedal_on_board.h` | The pedal without its board, as the plug-in plays it |
 | `host/wav.h`, `host/png.h` | Small WAV and PNG writers used by the checks |
 | `vst3/multitap_vst3.cpp` | The VST3 plug-in and its editor, one translation unit |
-| `vst3/programs_91_128.h` | The presets of programs 91-128 as data; the compiler refuses a wrong entry |
+| `vst3/new_presets.h` | The new presets of 0.8 as data; the compiler refuses a wrong entry |
 | `vst3/graph_spread.h` | Layout of overlapping circles on the arrival map |
 | `vst3/platform_posix.h`, `vst3/platform_x11.h` | What Linux needs of Windows' types, and the few Xlib and Cairo functions the window calls |
 | `vst3/vst3_check.cpp`, `vst3/vst3_check_x11.h`, `vst3/vst3_check_mac.h` | A minimal VST3 host that loads the built plug-in and tests it; on Linux it drives the window through X, on macOS through AppKit |
@@ -343,17 +343,21 @@ state the other) under a latch that the audio thread only ever *tries*. If it ca
 over in its next block. `process()` never waits and never allocates.
 
 **Parameters.** Patch (a list of 90 factory places and 90 user slots), Bypass, Level (the output, −20..+6 dB in 0.5 dB
-steps), Control 1..8, Expression, Morph and, in the VST3, Patch 91-128. The titles of Control 1..8 follow what they are
+steps), Control 1..8, Expression, Morph and, in the VST3, New Patch. The titles of Control 1..8 follow what they are
 assigned to, and the host is told when they change. A few more parameters stand for MIDI controllers and cannot be
 automated.
 
-**Which preset plays.** The list of Patch cannot grow: old automation lanes hold its 180 steps as numbers from 0 to 1. So
-the presets of programs 91-128 have a parameter of their own, whose first value is Follow Patch. What plays is a function
-of the two values and of nothing else - the program, or with Follow Patch the preset of Patch -, and a song sounds the
-same from wherever it is started. The pair belongs to the processor and lives in one atomic word. The window shows it
-together with what is on its way there: the window's own choice until the host has passed it on - a project saved
-meanwhile has it -, and a value the host has told the controller first. Hosts tell the controller old values, too, late
-or again and again; one that played or was chosen within the last second is no news there.
+**Which preset plays.** The list of Patch can neither grow nor change its order: old automation lanes hold its 180 steps as
+numbers from 0 to 1. So the new presets have a parameter of their own, New Patch, whose first value is Follow Patch. What
+plays is a function of the two values and of nothing else - the new preset, or with Follow Patch the preset of Patch -,
+and a song sounds the same from wherever it is started. The pair belongs to the processor and lives in one atomic word.
+The window shows it together with what is on its way there: the window's own choice until the host has passed it on - a
+project saved meanwhile has it -, and a value the host has told the controller first. Hosts tell the controller old
+values, too, late or again and again; one that played or was chosen within the last second is no news there.
+
+**The list.** The numbers the window shows, 1..128, are a table of their own, and MIDI counts by it, too: 1..81 and 83..87
+the original's presets as they were, 82 and 88..127 the new ones, 128 the original's Blank. Its three Loop Sampling have no
+number there; projects and lanes that call them play them as ever.
 
 **MIDI.** The VST3 has an event bus and `IMidiMapping`: CC11 and CC4 are Expression, CC1 is Morph, CC20..27 are Control
 1..8; CC70 and CC71 choose a factory or user preset by their value, and program changes one of the bank CC0 names. A host
@@ -364,7 +368,7 @@ neither the buffer size nor the order of the queues changes what they choose.
 that older readers skip; it holds the current sound with edits, the compare state and the controls. The controller
 state (`UDMV`) holds editor preferences only: layout, palette, zoom per layout, tooltips, animation settings. Factory
 values are kept as written even where they round up at the delay limit (Reverb 1's 697 ms), so a factory patch always
-recalls identically. A preset of programs 91-128 is written under a number earlier versions know, with its whole patch
+recalls identically. A new preset is written under a number earlier versions know, with its whole patch
 as an edit of that one, and its true number in a record at the very end, which they never read: they open the project
 and play the same bits.
 
