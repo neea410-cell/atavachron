@@ -40,9 +40,11 @@ Contents
 | `host/pedal_on_board.h` | The pedal without its board, as the plug-in plays it |
 | `host/wav.h`, `host/png.h` | Small WAV and PNG writers used by the checks |
 | `vst3/multitap_vst3.cpp` | The VST3 plug-in and its editor, one translation unit |
+| `vst3/programs_91_128.h` | The presets of programs 91-128 as data; the compiler refuses a wrong entry |
 | `vst3/graph_spread.h` | Layout of overlapping circles on the arrival map |
 | `vst3/platform_posix.h`, `vst3/platform_x11.h` | What Linux needs of Windows' types, and the few Xlib and Cairo functions the window calls |
 | `vst3/vst3_check.cpp`, `vst3/vst3_check_x11.h`, `vst3/vst3_check_mac.h` | A minimal VST3 host that loads the built plug-in and tests it; on Linux it drives the window through X, on macOS through AppKit |
+| `vst3/sync_check.cpp`, `vst3/tempo_check.cpp`, `vst3/morph_check.cpp`, `vst3/compat_check.cpp`, `vst3/bank_check.cpp` | Checks of one thing each: notes and which preset plays; the sound against earlier releases; Morph and its cost; projects between versions; the user bank |
 | `vst3/platform_mac.h`, `vst3/float_mode.h` | The few Objective-C runtime, CoreFoundation, CoreGraphics and CoreText functions the Mac window calls; small numbers taken for zero on x86-64 and ARM64 alike |
 | `vst3/au_wrapper.h`, `vst3/au_check.cpp`, `vst3/mac/` | The Audio Unit (v2) - a VST3 host inside the plug-in - its check against the VST3, and the bundles' Info.plist |
 | `vst3/build_mac.sh`, `.github/workflows/macos.yml` | Building and checking the Mac version on a Mac, and on GitHub's Macs |
@@ -218,7 +220,8 @@ gave it. When a patch is recalled, lines that it stops while their DEPTH is up a
 they rest exactly on TIME (see section 11 for why).
 
 **Tempo sync** is an addition of the plug-in: a line's rate can be set in Hz from a note value and the tempo, exactly,
-instead of in 0.042 Hz steps, and its phase can be aligned to the song position.
+instead of in 0.042 Hz steps, and its phase can be aligned to the song position. TIME and TAP can be notes as well
+(section 12).
 
 ## 8. Routing between lines
 
@@ -340,14 +343,36 @@ state the other) under a latch that the audio thread only ever *tries*. If it ca
 over in its next block. `process()` never waits and never allocates.
 
 **Parameters.** Patch (a list of 90 factory places and 90 user slots), Bypass, Level (the output, −20..+6 dB in 0.5 dB
-steps), Control 1..8 and Expression. The titles of Control 1..8 follow what they are assigned to, and the host is told
-when they change.
+steps), Control 1..8, Expression, Morph and, in the VST3, Patch 91-128. The titles of Control 1..8 follow what they are
+assigned to, and the host is told when they change. A few more parameters stand for MIDI controllers and cannot be
+automated.
+
+**Which preset plays.** The list of Patch cannot grow: old automation lanes hold its 180 steps as numbers from 0 to 1. So
+the presets of programs 91-128 have a parameter of their own, whose first value is Follow Patch. What plays is a function
+of the two values and of nothing else - the program, or with Follow Patch the preset of Patch -, and a song sounds the
+same from wherever it is started. The pair belongs to the processor and lives in one atomic word. The window shows it
+together with what is on its way there: the window's own choice until the host has passed it on - a project saved
+meanwhile has it -, and a value the host has told the controller first. Hosts tell the controller old values, too, late
+or again and again; one that played or was chosen within the last second is no news there.
+
+**MIDI.** The VST3 has an event bus and `IMidiMapping`: CC11 and CC4 are Expression, CC1 is Morph, CC20..27 are Control
+1..8; CC70 and CC71 choose a factory or user preset by their value, and program changes one of the bank CC0 names. A host
+hands over the commands of a block parameter by parameter. The plug-in takes them in the order of their samples, so that
+neither the buffer size nor the order of the queues changes what they choose.
 
 **State.** The processor state is a versioned binary record (`UDMT`, version 6) with length-prefixed, tagged extensions
 that older readers skip; it holds the current sound with edits, the compare state and the controls. The controller
 state (`UDMV`) holds editor preferences only: layout, palette, zoom per layout, tooltips, animation settings. Factory
 values are kept as written even where they round up at the delay limit (Reverb 1's 697 ms), so a factory patch always
-recalls identically.
+recalls identically. A preset of programs 91-128 is written under a number earlier versions know, with its whole patch
+as an edit of that one, and its true number in a record at the very end, which they never read: they open the project
+and play the same bits.
+
+**Notes.** TIME, TAP and SPEED can be note values. A preset keeps the tempo they were made at; with Host sync they follow
+the host's. A loop on a note too long for its delay memory at the tempo plays the note halved, as often as it takes, and
+stays in time. *In time* gives a loop in milliseconds the nearest note, by the smallest $`|\ln(t_{note}/t)|`$, among
+straight, dotted and triplet notes and multiples of the grid's step; loops shorter than 1/32 stay. *Snap to grid* moves
+each TAP to the nearest $`k/n`$ of its loop of $`n`$ steps, with $`k \ge 1`$, so that no echo falls on the direct sound.
 
 **Presets and edits.** A sound is a patch plus its tempo record (which values are note values) plus the eight
 controllers. Each place in the bank has a draft. Selecting a preset in the editor loads its saved version and resets the
@@ -369,7 +394,7 @@ offset $`d = 2p - 1`$, and $`d = 0`$ is an exact bypass: at 50 % every preset so
 | Macro | Rule |
 |---|---|
 | Space | every line's level $`\times (1 + 0.65d)`$ |
-| Delay Time | group times $`\times 2^{d}`$, except times set as notes |
+| Delay Time | group times $`\times 2^{d}`$; times set as notes $`\times \tfrac12, \tfrac34, 1, \tfrac32, 2`$, a fifth of the way each, all by the longest step that fits every loop |
 | Reverb Time (in tail presets) | feedback $`+ 4d \cdot t/t_{max}`$: long loops gain the most |
 | Offbeats | levels of odd and even lines $`\pm 2d`$ |
 | Modulation | depth $`+ 5d`$ |
@@ -379,9 +404,10 @@ offset $`d = 2p - 1`$, and $`d = 0`$ is an exact bypass: at 50 % every preset so
 | Rate | speed $`+ 3d`$, except note values and synced lines |
 | Balance | pan $`+ 10d`$ |
 
-**Expression** multiplies a per-preset recipe of macro offsets by $`2e - 1`$, where $`e`$ is the Expression parameter. The
-25 factory patches that the original marked with an assignable controller ("Tape Speed", "Reverb Time" ...) have their
-own recipe; for any other preset the user tags the macros Expression should move.
+**Expression** applies the rules of the macros marked EXP once more, with $`d = 2e - 1`$ where $`e`$ is the Expression
+parameter, to the sound the controls have shaped; at 0.5 nothing changes. Each preset has its own marks. The 25 factory
+patches that the original marked with an assignable controller start with marks, most of them on Delay Time. Expression
+can move Morph instead of the macros.
 
 **Patterns** replace all eight paths with parallel lines from the input, TAP 100 %, no groups, feedback limited to 4.
 With span $`S`$ = 160, 360 or 660 ms, width $`W`$ = 5, 7.5 or 10 and $`t = i/7`$ for line $`i = 0..7`$:
@@ -408,7 +434,10 @@ more. A value is left alone if it is locked, set as a note, assigned to a contro
 interpolated on a logarithmic scale so that every step is the same musical ratio. Parameters that depend on the group
 layout blend only if both ends have the same groups; speed blends only if both ends have the same sync. The discrete
 layer - routing, groups, sync, waves, switches - is never mixed: it is taken from one end, switching at the start, the
-middle or the end, as the user chooses. A sweep follows a smoothstep curve, $`u^2(3-2u)`$, over 0.5, 2 or 8 seconds.
+middle or the end, as the user chooses. A sweep follows a smoothstep curve, $`u^2(3-2u)`$, over 0.5, 2 or 8 seconds or
+1, 2, 4 or 8 bars. The blend is a parameter of the host. The audio thread works it out every 256 samples at 44.1 and
+48 kHz, about 5 ms, on a grid counted from the song's start, and goes in a straight line between the host's points: the
+same bits at any buffer size, in real time and offline. While Morph stands still none of this runs.
 
 ## 13. The editor
 
@@ -501,7 +530,7 @@ accepted.
 ## 14. Verification
 
 The engine is written as `constexpr` so that the compiler itself can run it. Items 1-5 are the engine's own test
-suite, which lives with the pedal's firmware and is not part of this repository; item 6 is here.
+suite, which lives with the pedal's firmware and is not part of this repository; items 6 and 7 are here.
 
 1. **Compile-time tests.** 86 tests are `static_assert`s, evaluated by the compiler while the
    firmware is built; a failing test is a compile error with its name. They cover the manual, the factory patch list
@@ -521,13 +550,17 @@ suite, which lives with the pedal's firmware and is not part of this repository;
    truncated, a relay that switches before the mute - and checks that the tests catch every one. All 193 are caught.
 6. **The plug-in.** `vst3/vst3_check.cpp` is a small VST3 host. It loads the built DLL as a host does, opens its window
    and drives it with real Win32 mouse and keyboard messages, then checks the rendered pixels, the saved state bytes and
-   the audio: 214 checks, including bit-identity of the output with a headless instance of the pedal, state round
+   the audio: nearly 500 checks, including bit-identity of the output with a headless instance of the pedal, state round
    trips with earlier state formats, and every layout at several sizes. Built for Linux, the same program runs on a
    virtual X display: the sound, state and edits as on Windows, and the window driven by X events and by the server's
-   own input (XTEST) - 59 checks. Built for macOS, it runs on GitHub's Apple Silicon and Intel Macs, the window in a real
-   NSWindow driven by NSEvents - 55 checks; there `au_check` finds the Audio Unit among the system's components, plays it
+   own input (XTEST) - over 100 checks. Built for macOS, it runs on GitHub's Apple Silicon and Intel Macs, the window in a real
+   NSWindow driven by NSEvents - over 100 checks; there `au_check` finds the Audio Unit among the system's components, plays it
    and compares it to the bit with the VST3, and opens its window as Logic does. Each release also passes Steinberg's
    VST3 validator (537 tests) and pluginval at strictness 10 on all three systems, and Apple's `auval` in strict mode.
+7. **Hosts of every habit.** Which preset plays is also checked against synthetic hosts (`vst3/sync_check.cpp`): they pass
+   values on at once, late, one a block or the last alone, and tell the controller early, late, again and again or never,
+   while presets are chosen in the window, by lanes and by MIDI. In every state what is shown and saved has to be what
+   plays, or the choice on its way. Here, too, deliberate errors in the plug-in, 161 of them, test the checks.
 
 ## 15. Building
 
