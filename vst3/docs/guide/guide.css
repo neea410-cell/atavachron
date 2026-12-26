@@ -255,6 +255,10 @@ kbd {
     white-space: nowrap;
 }
 
+.nb {
+    white-space: nowrap;
+}
+
 .formula {
     white-space: nowrap;
     font-style: italic;

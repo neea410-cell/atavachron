@@ -63,7 +63,8 @@ endorsed by Allan Holdsworth or his estate.</p>
       put any preset on notes and on a grid.</li>
   <li>Five layouts: <b>Modern</b> with the interactive arrival map, <b>Expert Wide</b> and <b>Expert Compact</b> with every
       parameter in sight, the light <b>Matrix</b> and the pedal-style <b>Vintage</b>.</li>
-  <li>90 Legacy factory presets, 12 demo performances, 90 user slots and a browser with search, types and favourites.</li>
+  <li>128 factory presets – the 90 of the original hardware and 38 new ones –, 12 demo performances, 90 user slots and a
+      browser with search, types and favourites.</li>
   <li>A/B compare, undo and redo with history, Mix Lock, Solo, input and output meters.</li>
   <li>Eight macro controls and an Expression pedal for the host or over MIDI, pattern generator, randomizer with locks,
       and Morph.</li>
@@ -333,7 +334,7 @@ the note list. It shows every note value with its length at the current tempo; c
 right-click menu (<span class="ui">Percent</span> for Tap, <span class="ui">Free speed</span> for Speed) does that at
 once and keeps the value as it sounds. A value set as a note is dragged and wheeled from note to note. A note too long for the
 delay memory at the current tempo is played halved and marked <b>½</b> (chapter 12).</p>
-<figure class="w80"><img src="images/notes.png" alt="The note list"><figcaption>The note list for tap 5's time, at 120 BPM.</figcaption></figure>
+<figure class="w80"><img src="images/notes.png" alt="The note list"><figcaption>The note list for tap 1's time in Rhythm Delay 1, at 120 BPM; ½ marks a note that does not fit (chapter 12).</figcaption></figure>
 <h3>Solo</h3>
 <p>Every tap has a Solo button (<span class="ui">S</span> in the grids, <span class="ui">Solo</span> in Modern's inspector
 and Vintage). Solo plays that tap alone; <kbd>Shift</kbd>+click adds or removes more taps. <span class="ui">Clear Solo</span>
@@ -428,8 +429,8 @@ LED follows the host's tempo.</p>
 </div>
 
 <h2 id="presets"><span class="num">9</span>Presets</h2>
-<p>Atavachron holds <b>90 Legacy</b> factory presets, <b>12 Demos</b> – the Afterhours performances – and <b>90 user
-slots</b>. The user bank is shared by every instance on the computer. A project keeps the preset that plays when you
+<p>Atavachron holds <b>128 factory presets</b> – 1–90 from the original hardware, 91–128 new –, <b>12 Demos</b>, the
+Afterhours performances, and <b>90 user slots</b>. The user bank is shared by every instance on the computer. A project keeps the preset that plays when you
 save it and every preset you edited in it, so these open the same on another machine. User presets the project did not
 edit – say, the ones automation of <b>Patch</b> switches to – come from the user bank of the computer that plays it:
 move such a project together with a copy of the bank.</p>
@@ -440,7 +441,7 @@ move such a project together with a copy of the bank.</p>
   <div>
     <ul>
       <li><b>Search</b> by name or number; <kbd>Enter</kbd> loads the match, <kbd>Esc</kbd> closes.</li>
-      <li><b>Banks</b>: All, Factory, Legacy, User. <b>Types</b>: Delay, Chorus, Reverb, Mod, Rhythm, Other.</li>
+      <li><b>Banks</b>: All, Factory, Legacy (the first 27), User. <b>Types</b>: Delay, Chorus, Reverb, Mod, Rhythm, Other.</li>
       <li><b>★</b> marks a favourite without loading it; the star filter shows favourites only.</li>
       <li><span class="ui">Reset</span> clears the search and filters; favourites stay.</li>
       <li>The buttons along the top: <span class="ui">Save</span>, <span class="ui">Save as ...</span>,
@@ -448,6 +449,23 @@ move such a project together with a copy of the bank.</p>
       <li><kbd>↑</kbd> <kbd>↓</kbd>, <kbd>PgUp</kbd> <kbd>PgDn</kbd>, <kbd>Home</kbd> <kbd>End</kbd> move through the list.</li>
     </ul>
   </div>
+</div>
+<div class="keep-together">
+<h3>The new presets, 91–128</h3>
+<table>
+  <thead><tr><th>Presets</th><th>What they are</th></tr></thead>
+  <tbody>
+    <tr><td>91–95</td><td>AT Aura: a wide double echo, dotted eighths answered by quarters – narrow, wide, with a light chorus</td></tr>
+    <tr><td>96–105</td><td>echoes for riffs and leads: dotted eighths, a magnetic drum, a canon, a swell, a tape slap, a cascade</td></tr>
+    <tr><td>106–111</td><td>rhythms: triplets from side to side, three on four, dub, a gallop, 7/8, a step pattern</td></tr>
+    <tr><td>112–115</td><td>space: an echo that opens late, an almost endless wash, a rise cut off on the beat, glimmering repeats</td></tr>
+    <tr><td>116–120</td><td>movement: a triple chorus, repeats with vibrato, a slow rotor, a deep flanger, width</td></tr>
+    <tr><td>121–126</td><td>machines and rooms: tape heads, an analog delay, an oil drum, a steel plate, double tracking, a room</td></tr>
+    <tr><td>127–128</td><td>bass: a detuned double over dry lows, and a vowel that swings with the beat</td></tr>
+  </tbody>
+</table>
+<p>They work like any factory preset. Those on notes follow Host sync (chapter 12); in the host they have a parameter of
+their own (chapter 14).</p>
 </div>
 <h3>Edits, switching and saving</h3>
 <ul>
@@ -584,9 +602,9 @@ keeps; with Host sync on it shows the host's tempo.</p>
 <h3>Rhythmic factory presets</h3>
 <p>Sixteen factory presets are rhythmic: their loops – the Time of each group's first tap – are notes at the tempo they
 were made for. Without Host sync they play at that tempo exactly as the hardware did – Rhythm Delay 1 within 2 ms. With Host sync they follow the
-host's tempo, pattern and all, since the Tap positions are shares of the loop. The other factory presets – Legacy
-presets 1–27, choruses, flangers, reverbs and effects – keep their milliseconds, as the hardware had them, and Host sync
-does not change them.</p>
+host's tempo, pattern and all, since the Tap positions are shares of the loop. The other presets of the hardware – Legacy
+presets 1–27, choruses, flangers, reverbs and effects – keep their milliseconds, as it had them, and Host sync
+does not change them. Most of the new presets, 91–128, are on notes too.</p>
 <table>
   <thead><tr><th>Preset</th><th>Tempo</th><th>Loop</th><th>Fits from</th></tr></thead>
   <tbody>
@@ -666,9 +684,9 @@ channels:</p>
     <tr><td>CC11 (Expression), CC4 (Foot controller)</td><td>Expression</td></tr>
     <tr><td>CC1 (Modulation wheel)</td><td>Morph, unless switched off (below) or while Expression moves it (chapter 11)</td></tr>
     <tr><td>CC20–CC27</td><td>Control 1–8</td></tr>
-    <tr><td>CC70, value 0–89</td><td>factory preset 1–90</td></tr>
+    <tr><td>CC70, value 0–127</td><td>factory preset 1–128</td></tr>
     <tr><td>CC71, value 0–89</td><td>user preset U1–U90</td></tr>
-    <tr><td>Program Change 0–89</td><td>factory preset 1–90; after CC0 = 1, user preset U1–U90</td></tr>
+    <tr><td>Program Change 0–127</td><td>factory preset 1–128; after CC0 = 1, programs 0–89 are U1–U90</td></tr>
     <tr><td>CC0 (Bank Select)</td><td>the bank of the next Program Change: 0 factory, 1 user</td></tr>
   </tbody>
 </table>
@@ -682,12 +700,12 @@ While Expression moves Morph the item is dim: the wheel rests.
 Cubase's <span class="ui">MIDI → Reset</span> sends the wheel to 0 and Morph almost to A.</p>
 <h3>Presets from a foot controller</h3>
 <p>Most MIDI foot controllers can send a fixed CC value from a button. Set a button to <b>CC70</b> with value <i>n</i> to
-call factory preset <i>n</i>+1 – value 0 is preset 1, value 64 is <i>65 Rhythm Delay 2</i> – or to <b>CC71</b> with value
-<i>n</i> to call user preset U<i>n</i>+1. Values 90–127 do nothing, and the value of the preset already playing does not
-reload it. The window and the host's <b>Patch</b> lane show the new preset.</p>
+call factory preset <i>n</i>+1 – value 0 is preset 1, value 90 is <i>91 AT Aura Dual Echo</i> – or to <b>CC71</b> with value
+<i>n</i>, 0–89, to call user preset U<i>n</i>+1. The value of the preset already playing does not reload it. The window
+shows the new preset, and the host is told of it by <b>Patch</b> or <b class="nb">Patch 91-128</b> (chapter 14).</p>
 <h3>Program Change</h3>
-<p>Atavachron answers <b>Program Change</b> as well. Programs 0–89 call factory presets 1–90; programs 90–127
-are empty for now, kept for presets to come, and do nothing. For the user presets send <b>Bank Select CC0</b> with value 1
+<p>Atavachron answers <b>Program Change</b> as well. Programs 0–127 call factory presets 1–128.
+For the user presets send <b>Bank Select CC0</b> with value 1
 before the program – programs 0–89 then call U1–U90 –, and value 0 to go back. The bank holds until the next CC0, so let
 each button send CC0 with its program; most foot controllers can. CC32 (Bank Select LSB) is ignored; after CC0 = 2 or more
 a program does nothing. As with CC70, the preset already playing is not reloaded.</p>
@@ -726,7 +744,8 @@ the host instead:</p>
 <table>
   <thead><tr><th>Parameter</th><th>What it is</th></tr></thead>
   <tbody>
-    <tr><td>Patch</td><td>the preset: the factory presets, then the 90 user slots</td></tr>
+    <tr><td>Patch</td><td>the preset: factory presets 1–90, then the 90 user slots</td></tr>
+    <tr><td>Patch 91-128</td><td>Follow Patch, or a new preset, 91–128 (below; not in the Audio Unit)</td></tr>
     <tr><td>Bypass</td><td>the host's bypass</td></tr>
     <tr><td>Level</td><td>Output, −20 to +6 dB in steps of 0.5 dB</td></tr>
     <tr><td>Control 1–8</td><td>the macros or the assigned parameters; each one's name says what it moves</td></tr>
@@ -737,7 +756,24 @@ the host instead:</p>
 <p>The names of Control 1–8 follow their assignments, so the host's automation lanes read "Control 1: Space" or
 "Control 3: B2 Feedback". Values typed into the host's own fields for these controls are understood as well.</p>
 <p>Expression, Morph and Control 1–8 also answer MIDI controllers (chapter 13). The plug-in's parameters for CC70, CC71,
-Program Change and its bank cannot be automated – automate <b>Patch</b> to change presets.</p>
+Program Change and its bank cannot be automated: to change presets, automate the two of Patch.</p>
+<h3>Two lanes for presets</h3>
+<p><b>Patch</b> is as it always was, so old lanes play as before. The new presets have a parameter of their own,
+<b class="nb">Patch 91-128</b>. At <b>Follow Patch</b>, its first value, the preset of Patch plays. At a preset, that one plays, and
+Patch waits: its moves are remembered, not heard. To go back to 1–90 or U1–U90 on a lane, draw Follow Patch:</p>
+<table>
+  <thead><tr><th>Bar</th><th>The lane of Patch</th><th>The lane of <span class="nb">Patch 91-128</span></th><th>You hear</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>45 Volume Style Delay</td><td>91 AT Aura Dual Echo</td><td>91</td></tr>
+    <tr><td>5</td><td>U7</td><td>Follow Patch</td><td>U7</td></tr>
+    <tr><td>8</td><td>no point</td><td>no point</td><td>U7, also when you press Play here</td></tr>
+  </tbody>
+</table>
+<p>What plays depends on the two values alone, so a song sounds the same from any bar, looped or exported. A preset you
+choose in the window or by MIDI moves only what it needs: a new one <span class="nb">Patch 91-128</span>, any other Patch, and Follow Patch
+where a new one was on. The change comes at the start of the audio buffer with the point.</p>
+<p>The Audio Unit has no <span class="nb">Patch 91-128</span>: choose the new presets in the window, and the project keeps them. There every value
+the host gives Patch plays, from a lane or its menu of presets.</p>
 
 <h2 id="morph"><span class="num">15</span>Morph</h2>
 <figure><img src="images/panel-morph.png" alt="The strip on Morph"><figcaption>Morph halfway between the two scenes of a demo, sweeps set to 2 bars.</figcaption></figure>
@@ -862,6 +898,9 @@ with <span class="ui">Save as ...</span>.</p>
 <p>Atavachron is a stereo effect, and a mono channel runs its inserts in mono (Cubase does). Put it on a stereo track, switch
 the channel to stereo (Studio One: the channel mode button), or send the mono track to a stereo FX channel with
 Atavachron in <span class="ui">Send mode</span>.</p>
+<h4>The Patch lane does not change the preset.</h4>
+<p>A new preset, 91–128, is on, and Patch waits for it to go. Put <b class="nb">Patch 91-128</b> to <b>Follow Patch</b> at that point,
+or choose any other preset in the window (chapter 14).</p>
 <h4>Switching on Host sync changed my delay times.</h4>
 <p>Pressing Host sync in the window puts the preset's delay times on the nearest notes, so that they follow the host
 (chapter 12). <kbd>Ctrl</kbd>+<kbd>Z</kbd> brings the milliseconds back and switches Host sync off. To keep a tap in

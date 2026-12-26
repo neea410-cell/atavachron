@@ -18,7 +18,8 @@ written from the owner's manual and from measurements of a related unit.
   rhythmic factory presets follow the host's tempo; In time and Snap to grid put any preset on notes and on a grid.
 - Five layouts: Modern with an interactive arrival map, Expert Wide and Expert Compact with every parameter in sight,
   the light Matrix and the pedal-style Vintage.
-- 90 factory presets, 12 demo performances and 90 user slots; a preset browser with search, types and favourites.
+- 128 factory presets - the original's 90 and 38 new ones -, 12 demo performances and 90 user slots; a preset browser
+  with search, types and favourites.
 - A/B compare, undo and redo with history, Mix Lock, solo, input and output meters.
 - Eight macro controls and an Expression parameter that moves the macros you mark, a pattern generator, a randomizer
   with locks, morph.
@@ -123,7 +124,7 @@ input L / R --DIRECT LEVEL, DIRECT PAN
 - **Verification** ([§14](docs/ALGORITHMS.md#14-verification)). The engine's own test suite lives with the pedal's
   firmware and is not part of this repository: compile-time tests, an independent Python model (impulse responses
   within $`10^{-7}`$), a bit-exact PC build, mutation testing (193 deliberate faults, all caught). Here is `vst3_check`,
-  a small VST3 host with over 200 checks of audio, state and window (on Linux it drives the window through X, on macOS
+  a small VST3 host with nearly 500 checks of audio, state and window (on Linux it drives the window through X, on macOS
   through AppKit); each release also passes Steinberg's validator and pluginval on all three systems, and `auval`.
 
 ## Building
