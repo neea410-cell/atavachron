@@ -108,10 +108,11 @@ jobs:
           if-no-files-found: warn
 
   # A release candidate's own Mac binaries - the bundles of a run's artifact, checked against the candidate's manifest -
-  # with this commit's checks: vst3_check (the shared window checks too), compat_check against 0.6.0 from its release,
-  # and au_check between versions, one AU installed at a time: 0.6.0, the candidate, 0.6.0 again.
+  # with this commit's checks: vst3_check (the shared window checks too), compat_check against 0.6.0 from its release and
+  # 0.7 (its release candidate's artifact), tempo_check against both, au_check between versions, one AU installed at a
+  # time - 0.6.0, the candidate, 0.6.0 again -, and the validators, on both processors.
   mac-candidate:
-    # Only for a push whose last commit says [candidate]: the bundles below are 0.7's release candidate (RC3).
+    # Only for a push whose last commit says [candidate]: the bundles below are 0.8's release candidate (RC2).
     if: github.ref == 'refs/heads/ci/0.6.1-bank-qa' && contains(github.event.head_commit.message, '[candidate]')
     strategy:
       fail-fast: false
@@ -123,10 +124,13 @@ jobs:
       contents: read
       actions: read
     env:
-      CANDIDATE: 0.7.0-RC3-36eee573
-      CANDIDATE_ARTIFACT: '17425305256'
-      CANDIDATE_VST3_SHA256: 485736df455604fe759d4be28b478a13f97df1dc558645d1f45f735e8ceef100
-      CANDIDATE_AU_SHA256: 9ee95cdd6f35837eb45177b1528ecd08454d24e519f50664bfb82d0dbf506b5f
+      CANDIDATE: 0.8.0-RC2-b93e9af3
+      CANDIDATE_ARTIFACT: '17928834353'
+      CANDIDATE_VST3_SHA256: f931f60b9e54bdb48765105126e023744631b7f5f8b49893ee76118a8a0471e8
+      CANDIDATE_AU_SHA256: bb00a8744513486d3f597ba3f8e44a9ca75588475c4a8b77471b6d59e1a3a239
+      REFERENCE: 0.7.0-RC3-36eee573
+      REFERENCE_ARTIFACT: '17425305256'
+      REFERENCE_VST3_SHA256: 485736df455604fe759d4be28b478a13f97df1dc558645d1f45f735e8ceef100
       OLD_ZIP: Atavachron-0.6.0-macos-alpha.zip
       OLD_ZIP_SHA256: b0d9c0d20683823e3a0af3fcb0075353aa2c6039a3fdfa30249ece13db5a3f70
     steps:
@@ -156,26 +160,49 @@ jobs:
           fi
           echo "ZIG=$PWD/zig-cached/zig" >> "$GITHUB_ENV"
 
-      - name: the candidate's bundles and 0.6.0's, by their hashes
+      # As the job above keeps them: it builds the validator and fetches pluginval when they are not there.
+      - name: Steinberg's validator and pluginval, as the builds have them
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            reference/vst3sdk-mac
+            toolchain/pluginval-mac
+          key: validators-${{ matrix.runner }}-v3.8.1_build_84
+          fail-on-cache-miss: true
+
+      - name: the bundles of the candidate, 0.7 and 0.6.0, by their hashes
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mkdir -p rc/artifact rc/candidate rc/old rc/logs
-          gh api "repos/${{ github.repository }}/actions/artifacts/$CANDIDATE_ARTIFACT/zip" > rc/artifact.zip
-          unzip -q rc/artifact.zip -d rc/artifact
-          unzip -q rc/artifact/Atavachron-mac.zip -d rc/candidate
+          mkdir -p rc/logs
+          fetch() {                                   # an artifact's Mac archive, unpacked
+            mkdir -p "$2-artifact" "$2"
+            gh api "repos/${{ github.repository }}/actions/artifacts/$1/zip" > "$2.zip"
+            unzip -q "$2.zip" -d "$2-artifact"
+            unzip -q "$2-artifact/Atavachron-mac.zip" -d "$2"
+          }
+          fetch "$CANDIDATE_ARTIFACT" rc/candidate
+          fetch "$REFERENCE_ARTIFACT" rc/reference
+          mkdir -p rc/old
           echo "$CANDIDATE_VST3_SHA256  rc/candidate/Atavachron.vst3/Contents/MacOS/Atavachron" | shasum -a 256 -c -
           echo "$CANDIDATE_AU_SHA256  rc/candidate/Atavachron.component/Contents/MacOS/Atavachron" | shasum -a 256 -c -
+          echo "$REFERENCE_VST3_SHA256  rc/reference/Atavachron.vst3/Contents/MacOS/Atavachron" | shasum -a 256 -c -
+          codesign --verify --deep --strict --verbose=2 rc/candidate/Atavachron.vst3
+          codesign --verify --deep --strict --verbose=2 rc/candidate/Atavachron.component
           gh release download v0.6.0 --repo "${{ github.repository }}" --pattern "$OLD_ZIP" --dir rc
           echo "$OLD_ZIP_SHA256  rc/$OLD_ZIP" | shasum -a 256 -c -
           unzip -q "rc/$OLD_ZIP" -d rc/old
           {
             echo "candidate $CANDIDATE: artifact $CANDIDATE_ARTIFACT"
             shasum -a 256 rc/candidate/Atavachron.vst3/Contents/MacOS/Atavachron rc/candidate/Atavachron.component/Contents/MacOS/Atavachron
+            echo "reference $REFERENCE: artifact $REFERENCE_ARTIFACT"
+            shasum -a 256 rc/reference/Atavachron.vst3/Contents/MacOS/Atavachron
             shasum -a 256 "rc/$OLD_ZIP" rc/old/Atavachron.vst3/Contents/MacOS/Atavachron rc/old/Atavachron.component/Contents/MacOS/Atavachron
-            plutil -extract CFBundleShortVersionString raw rc/candidate/Atavachron.vst3/Contents/Info.plist
-            plutil -extract CFBundleShortVersionString raw rc/old/Atavachron.vst3/Contents/Info.plist
+            lipo -archs rc/candidate/Atavachron.vst3/Contents/MacOS/Atavachron
+            for bundle in candidate/Atavachron.vst3 candidate/Atavachron.component reference/Atavachron.vst3 old/Atavachron.vst3; do
+              echo "$bundle $(plutil -extract CFBundleShortVersionString raw "rc/$bundle/Contents/Info.plist")"
+            done
             uname -a
             sw_vers
           } | tee rc/logs/inputs.txt
@@ -189,12 +216,16 @@ jobs:
           if [ "$(uname -m)" = arm64 ]; then target=aarch64-macos.11.0; else target=x86_64-macos.10.13; fi
           export ZIG_GLOBAL_CACHE_DIR=$PWD/zig-cache-rc ZIG_LOCAL_CACHE_DIR=$PWD/zig-cache-rc
           flags=(-std=c++17 -O2 -ffp-contract=off -Wall -Wextra -mcpu=baseline -target "$target")
-          for tool in vst3_check compat_check au_check; do
+          for tool in vst3_check compat_check tempo_check au_check; do
             "$ZIG" c++ "${flags[@]}" "vst3/$tool.cpp" -o "$out/$tool" > "$logs/build-$tool.txt" 2>&1 || { cat "$logs/build-$tool.txt"; exit 1; }
             codesign --force --sign - --timestamp=none "$out/$tool"
           done
           candidate=$PWD/rc/candidate
+          reference=$PWD/rc/reference
           old=$PWD/rc/old
+          inside=Atavachron.vst3/Contents/MacOS/Atavachron
+          validator=$(find "$PWD/reference/vst3sdk-mac/build" -type f -name validator -perm -111 | head -n 1)
+          pluginval=$PWD/toolchain/pluginval-mac/pluginval.app/Contents/MacOS/pluginval
           code=0
           run() {
             local name=$1
@@ -205,8 +236,16 @@ jobs:
             grep '^FAIL' "$logs/$name.txt" || true
             [ $result = 0 ] || code=1
           }
-          run vst3-check "$out/vst3_check" "$candidate/Atavachron.vst3/Contents/MacOS/Atavachron" "$out/check"
-          run compat "$out/compat_check" "$candidate/Atavachron.vst3/Contents/MacOS/Atavachron" "$old/Atavachron.vst3/Contents/MacOS/Atavachron" "$out/compat"
+          said() {                                    # a validator's own word for it, not its exit code alone
+            grep -E "$2" "$logs/$1.txt" || { echo "$1: no such line: $2"; code=1; }
+          }
+          run vst3-check "$out/vst3_check" "$candidate/$inside" "$out/check"
+          run compat "$out/compat_check" "$candidate/$inside" "$old/$inside" "$reference/$inside" 0.7.0 "$out/compat"
+          run tempo "$out/tempo_check" "$candidate/$inside" "$reference/$inside" "$old/$inside" "$out/tempo" --demos vst3/testdata/morph-demos
+          run validator "$validator" -e "$candidate/Atavachron.vst3"
+          said validator 'Result: [1-9][0-9]* tests passed, 0 tests failed'
+          run pluginval-vst3 "$pluginval" --strictness-level 10 --timeout-ms 120000 --vst3validator "$validator" --validate "$candidate/Atavachron.vst3"
+          said pluginval-vst3 '^SUCCESS'
           # The AU: one version installed at a time, the system told each time; the bank of the checks, never the user's.
           "$out/compat_check" --write-bank "$out/au-bank.bank"
           export MULTITAP_USER_BANK=$out/au-bank.bank
@@ -223,7 +262,11 @@ jobs:
           run au-old1 "$out/au_check" --step old1 "$out/exchange"
           install_au "$candidate/Atavachron.component"
           run au-new "$out/au_check" --step new "$out/exchange"
-          run au-check "$out/au_check" "$candidate/Atavachron.vst3/Contents/MacOS/Atavachron" "$out/au-pictures"
+          run au-check "$out/au_check" "$candidate/$inside" "$out/au-pictures"
+          run auval env -u MULTITAP_USER_BANK auval -strict -v aufx Atvc ArcH
+          said auval 'AU VALIDATION SUCCEEDED'
+          run pluginval-au env -u MULTITAP_USER_BANK "$pluginval" --strictness-level 10 --timeout-ms 120000 --validate "$components/Atavachron.component"
+          said pluginval-au '^SUCCESS'
           install_au "$old/Atavachron.component"
           run au-old2 "$out/au_check" --step old2 "$out/exchange"
           rm -rf "$components/Atavachron.component"
