@@ -3,7 +3,8 @@
 // instance's window as the VST3's new instance draws it (U01), and in one instance the five layouts by the View menu,
 // four sizes by the corner's menu and the window closed and opened ten times (U03); a project's user patch keeps the
 // project's name through ClassInfo (G18); the window's view, Snap to grid's step with it, is kept in ClassInfo (R-24); one of the new
-// presets in a project, and which preset plays when the window, a project and the host's Patch have spoken (NP, R-42).
+// presets in a project, and which preset plays when the window, a project and the host's Patch have spoken (NP, R-42); with Host sync
+// on the tempo and the beat the host's callbacks give, as the VST3 has them of its process context (G11).
 //   au_check <the VST3's binary (Atavachron.vst3/Contents/MacOS/Atavachron)> <folder for its pictures>
 // Between versions (S06, U01, R03), with whichever AU is installed, through files in <exchange folder>:
 //   au_check --step old1 <exchange folder>   0.6.0 installed: a new instance and a project's state (ClassInfo) recorded
@@ -19,6 +20,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -449,11 +451,231 @@ Bytes WithData(const Bytes& plist, const char* key, const Bytes* value) {
     return Bytes(text.begin(), text.end());
 }
 
+// ---- a project put together from the description of the state (multitap_vst3.cpp, "what a project keeps") -----------------
+void PutNumber(Bytes& bytes, std::uint32_t number) {
+    for (int byte = 0; byte < 4; ++byte) bytes.push_back(static_cast<std::uint8_t>(number >> (8 * byte)));
+}
+void PutFloat(Bytes& bytes, float value) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    PutNumber(bytes, bits);
+}
+/// A preset's edit: its number, the patch, its tempo, and the notes of TIME, TAP and SPEED of each line by their places in the list, 0 for none.
+Bytes EditBytes(int number, const ud::Patch& patch, float bpm, const std::array<std::uint8_t, 24>& notes = {}) {
+    Bytes record;
+    PutNumber(record, static_cast<std::uint32_t>(number));
+    for (const ud::BandParams& band : patch.band) {
+        for (const int choice : {band.on ? 1 : 0, band.input_on ? 1 : 0, static_cast<int>(band.connect), band.phase_reverse ? 1 : 0,
+                                 static_cast<int>(band.group_first), static_cast<int>(band.group_last), static_cast<int>(band.sync), static_cast<int>(band.wave)}) {
+            record.push_back(static_cast<std::uint8_t>(choice));
+        }
+        for (const float knob : {band.time_ms, band.low_cut, band.high_cut, band.feedback, band.tap, band.speed, band.depth, band.pan, band.level}) PutFloat(record, knob);
+    }
+    for (const float level : {patch.effect_level, patch.direct_level, patch.direct_pan}) PutFloat(record, level);
+    PutNumber(record, 1);                           // the dry sound through the engine
+    PutFloat(record, patch.level_db);
+    PutFloat(record, bpm);
+    record.insert(record.end(), notes.begin(), notes.end());
+    return record;
+}
+constexpr std::size_t kEditsAt = 24 + 4 + 8 * 20;   // the head, the controls; then the bytes of an edit, how many, each
+/// Whether a new instance's state is what ProjectOf takes it for: 011, nothing edited, no names, and of the settings Host sync alone, the last number.
+bool LaidOut(const Bytes& plain) { return plain.size() == kEditsAt + 8 + 8 + 4 + 4 && plain[8] == 11; }
+/// A new instance's state (LaidOut) with another preset chosen, one edit when there is one, and Host sync as given.
+Bytes ProjectOf(const Bytes& plain, int number, const Bytes& edit = {}, bool host_sync = false) {
+    Bytes state = plain;
+    state[8] = static_cast<std::uint8_t>(number & 0xFF);
+    state[9] = static_cast<std::uint8_t>(number >> 8);
+    state[state.size() - 4] = host_sync ? 1 : 0;
+    if (!edit.empty()) {
+        state[kEditsAt + 4] = 1;
+        state.insert(state.begin() + static_cast<std::ptrdiff_t>(kEditsAt + 8), edit.begin(), edit.end());
+    }
+    return state;
+}
+
+// ---- what the host says of the tempo (G11): to the AU by its host's callbacks, to the VST3 in the process context ----------
+/// A song in 4/4, rolling: the tempo and the beat at the start of each block of the test sound.
+struct Song {
+    std::vector<double> bpm, beat;
+    explicit Song(const std::vector<std::pair<int, double>>& tempos, double first_beat = 0.0) {       // from each block on, that tempo
+        double at = first_beat;
+        for (int block = 0; block < kBlocks; ++block) {
+            double now = tempos.front().second;
+            for (const auto& one : tempos) now = block >= one.first ? one.second : now;
+            bpm.push_back(now);
+            beat.push_back(at);
+            at += static_cast<double>(kBlock) / kRate * now / 60.0;
+        }
+    }
+    double Downbeat(int block) const { return 4.0 * std::floor(beat[static_cast<std::size_t>(block)] / 4.0); }
+};
+/// kAudioUnitProperty_HostCallbacks (27), of the song at the block Render plays.
+struct SongCallbacks {
+    const Song* song;
+    OSStatus (*beat_and_tempo)(void*, double*, double*) = [](void* data, double* beat, double* tempo) -> OSStatus {
+        const Song& song = *static_cast<const Song*>(data);
+        *beat = song.beat[static_cast<std::size_t>(au_block)];
+        *tempo = song.bpm[static_cast<std::size_t>(au_block)];
+        return 0;
+    };
+    OSStatus (*time_location)(void*, std::uint32_t*, float*, std::uint32_t*, double*) =
+        [](void* data, std::uint32_t* to_next_beat, float* numerator, std::uint32_t* denominator, double* downbeat) -> OSStatus {
+        *to_next_beat = 0;
+        *numerator = 4.0f;
+        *denominator = 4;
+        *downbeat = static_cast<const Song*>(data)->Downbeat(au_block);
+        return 0;
+    };
+    OSStatus (*transport)(void*, std::uint8_t*, std::uint8_t*, double*, std::uint8_t*, double*, double*) =
+        [](void*, std::uint8_t* playing, std::uint8_t* changed, double* sample, std::uint8_t* cycling, double* cycle_from, double* cycle_to) -> OSStatus {
+        *playing = 1;
+        *changed = 0;
+        *sample = static_cast<double>(au_block) * kBlock;
+        *cycling = 0;
+        *cycle_from = *cycle_to = 0.0;
+        return 0;
+    };
+    void* transport2 = nullptr;
+};
+/// A state for the VST3 to read: of IBStream what that takes.
+struct StateStream {
+    const Steinberg_IBStreamVtbl* table = &kTable;
+    const Bytes& bytes;
+    std::int64_t at = 0;
+    explicit StateStream(const Bytes& state) : bytes(state) {}
+    Steinberg_IBStream* AsStream() { return reinterpret_cast<Steinberg_IBStream*>(this); }
+    static StateStream& Of(void* face) { return *static_cast<StateStream*>(face); }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Query(void*, const Steinberg_TUID, void** object) {
+        *object = nullptr;
+        return Steinberg_kNoInterface;
+    }
+    static Steinberg_uint32 SMTG_STDMETHODCALLTYPE Hold(void*) { return 1; }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Read(void* face, void* buffer, Steinberg_int32 count, Steinberg_int32* done) {
+        StateStream& stream = Of(face);
+        const std::int64_t left = static_cast<std::int64_t>(stream.bytes.size()) - stream.at;
+        const std::int64_t taken = std::max<std::int64_t>(0, std::min<std::int64_t>(count, left));
+        if (taken > 0) std::memcpy(buffer, stream.bytes.data() + stream.at, static_cast<std::size_t>(taken));
+        stream.at += taken;
+        if (done != nullptr) *done = static_cast<Steinberg_int32>(taken);
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Write(void*, void*, Steinberg_int32, Steinberg_int32*) { return Steinberg_kResultFalse; }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Seek(void* face, Steinberg_int64 to, Steinberg_int32 mode, Steinberg_int64* result) {
+        StateStream& stream = Of(face);
+        const std::int64_t from = mode == Steinberg_IBStream_IStreamSeekMode_kIBSeekSet ? 0
+                                  : mode == Steinberg_IBStream_IStreamSeekMode_kIBSeekCur ? stream.at : static_cast<std::int64_t>(stream.bytes.size());
+        stream.at = std::max<std::int64_t>(0, from + to);
+        if (result != nullptr) *result = stream.at;
+        return Steinberg_kResultOk;
+    }
+    static Steinberg_tresult SMTG_STDMETHODCALLTYPE Tell(void* face, Steinberg_int64* at) {
+        *at = Of(face).at;
+        return Steinberg_kResultOk;
+    }
+    static const Steinberg_IBStreamVtbl kTable;
+};
+const Steinberg_IBStreamVtbl StateStream::kTable = {&StateStream::Query, &StateStream::Hold, &StateStream::Hold, &StateStream::Read,
+                                                    &StateStream::Write, &StateStream::Seek, &StateStream::Tell};
+/// The test sound through a new VST3 given a project's state once it runs, as the AU's wrapper gives it; left then right, as bytes. `song` null: the host says
+/// nothing of the tempo.
+Bytes RenderVst3(Steinberg_IPluginFactory* factory, const Bytes& state, const Song* song) {
+    Steinberg_PClassInfo info{};
+    void* object = nullptr;
+    if (factory == nullptr || factory->lpVtbl->getClassInfo(factory, 0, &info) != Steinberg_kResultOk
+        || factory->lpVtbl->createInstance(factory, info.cid, Steinberg_Vst_IComponent_iid, &object) != Steinberg_kResultOk) {
+        return {};
+    }
+    auto* component = static_cast<Steinberg_Vst_IComponent*>(object);
+    component->lpVtbl->initialize(component, nullptr);
+    component->lpVtbl->queryInterface(component, Steinberg_Vst_IAudioProcessor_iid, &object);
+    auto* processor = static_cast<Steinberg_Vst_IAudioProcessor*>(object);
+    component->lpVtbl->queryInterface(component, Steinberg_Vst_IEditController_iid, &object);
+    auto* controller = static_cast<Steinberg_Vst_IEditController*>(object);
+    Steinberg_Vst_SpeakerArrangement in = Steinberg_Vst_SpeakerArr_kStereo, out = Steinberg_Vst_SpeakerArr_kStereo;
+    Steinberg_Vst_ProcessSetup setup{};
+    setup.processMode = Steinberg_Vst_ProcessModes_kRealtime;
+    setup.symbolicSampleSize = Steinberg_Vst_SymbolicSampleSizes_kSample32;
+    setup.maxSamplesPerBlock = kBlock;
+    setup.sampleRate = kRate;
+    processor->lpVtbl->setBusArrangements(processor, &in, 1, &out, 1);
+    processor->lpVtbl->setupProcessing(processor, &setup);
+    component->lpVtbl->setActive(component, 1);
+    processor->lpVtbl->setProcessing(processor, 1);
+    StateStream stream(state);
+    const bool given = component->lpVtbl->setState(component, stream.AsStream()) == Steinberg_kResultOk;
+    stream.at = 0;
+    controller->lpVtbl->setComponentState(controller, stream.AsStream());
+    std::vector<float> in_left(kBlock), in_right(kBlock), left(test_left.size()), right(test_right.size());
+    for (int block = 0; block < kBlocks; ++block) {
+        const std::size_t at = static_cast<std::size_t>(block) * kBlock;
+        std::memcpy(in_left.data(), test_left.data() + at, kBlock * sizeof(float));
+        std::memcpy(in_right.data(), test_right.data() + at, kBlock * sizeof(float));
+        float* ins[2] = {in_left.data(), in_right.data()};
+        float* outs[2] = {left.data() + at, right.data() + at};
+        Steinberg_Vst_AudioBusBuffers in_bus{}, out_bus{};
+        in_bus.numChannels = out_bus.numChannels = 2;
+        in_bus.Steinberg_Vst_AudioBusBuffers_channelBuffers32 = ins;
+        out_bus.Steinberg_Vst_AudioBusBuffers_channelBuffers32 = outs;
+        Steinberg_Vst_ProcessContext context{};
+        context.sampleRate = kRate;
+        context.projectTimeSamples = static_cast<Steinberg_int64>(at);
+        if (song != nullptr) {
+            context.tempo = song->bpm[static_cast<std::size_t>(block)];
+            context.projectTimeMusic = song->beat[static_cast<std::size_t>(block)];
+            context.barPositionMusic = song->Downbeat(block);
+            context.timeSigNumerator = 4;
+            context.timeSigDenominator = 4;
+            context.state = Steinberg_Vst_ProcessContext_StatesAndFlags_kPlaying | Steinberg_Vst_ProcessContext_StatesAndFlags_kTempoValid
+                            | Steinberg_Vst_ProcessContext_StatesAndFlags_kProjectTimeMusicValid | Steinberg_Vst_ProcessContext_StatesAndFlags_kTimeSigValid
+                            | Steinberg_Vst_ProcessContext_StatesAndFlags_kBarPositionValid;
+        }
+        Steinberg_Vst_ProcessData data{};
+        data.processMode = Steinberg_Vst_ProcessModes_kRealtime;
+        data.symbolicSampleSize = Steinberg_Vst_SymbolicSampleSizes_kSample32;
+        data.numSamples = kBlock;
+        data.numInputs = data.numOutputs = 1;
+        data.inputs = &in_bus;
+        data.outputs = &out_bus;
+        data.processContext = &context;
+        processor->lpVtbl->process(processor, &data);
+    }
+    processor->lpVtbl->setProcessing(processor, 0);
+    component->lpVtbl->setActive(component, 0);
+    component->lpVtbl->terminate(component);
+    controller->lpVtbl->release(controller);
+    processor->lpVtbl->release(processor);
+    component->lpVtbl->release(component);
+    if (!given) return {};
+    Bytes bytes(left.size() * 8);
+    std::memcpy(bytes.data(), left.data(), left.size() * 4);
+    std::memcpy(bytes.data() + left.size() * 4, right.data(), right.size() * 4);
+    return bytes;
+}
+
 std::uint32_t Bypassed(Toolbox& t, AudioUnit unit) {
     std::uint32_t on = 7;
     std::uint32_t size = sizeof(on);
     t.AudioUnitGetProperty(unit, 21, 0, 0, &on, &size);
     return on;
+}
+/// G11's projects, of a new instance's state: Host sync on.
+std::vector<Bytes> SyncedProjects(const Bytes& plain) {
+    ud::Patch swirl = ud::BlankPatch();
+    ud::BandParams& line = swirl.band[0];
+    line.on = true;
+    line.time_ms = 20.0f;
+    line.speed = 4.0f;
+    line.depth = 8.0f;
+    line.level = 10.0f;
+    std::array<std::uint8_t, 24> notes = {};
+    notes[16] = 7;                                  // SPEED of line 1 on 1/4, the list's seventh
+    return {ProjectOf(plain, 732, {}, true), ProjectOf(plain, 713, {}, true), ProjectOf(plain, 721, {}, true), ProjectOf(plain, 11, EditBytes(11, swirl, 120.0f, notes), true)};
+}
+/// G11's songs: five of one tempo, one of three, and the third again from another beat.
+constexpr std::size_t kSteadySongs = 5;
+std::vector<Song> SongsOfG11() {
+    return {Song({{0, 60.0}}), Song({{0, 90.0}}), Song({{0, 120.0}}), Song({{0, 150.0}}), Song({{0, 180.0}}), Song({{0, 90.0}, {100, 150.0}, {200, 70.0}}), Song({{0, 120.0}}, 2.5)};
 }
 /// The test sound itself, as Render puts it: what a unit bypassed from its start gives.
 Bytes InputSound(int blocks = kBlocks) {
@@ -988,46 +1210,18 @@ int main(int count, char** arguments) {
     // would, Patch shows 1, and the state saved again is the same; Patch moved by the host is the way back ----
     {
         Core core;
-        const auto put = [](Bytes& bytes, std::uint32_t number) {
-            for (int byte = 0; byte < 4; ++byte) bytes.push_back(static_cast<std::uint8_t>(number >> (8 * byte)));
-        };
-        const auto put_float = [&](Bytes& bytes, float value) {
-            std::uint32_t bits = 0;
-            std::memcpy(&bits, &value, sizeof(bits));
-            put(bytes, bits);
-        };
         const programs::Preset* preset = std::begin(programs::kTable) + std::size(programs::kTable) / 2;     // whichever are there (R-44)
         AudioUnit first = OpenUnit(t);
         const Bytes plist = first != nullptr ? TakeState(t, core, m, first) : Bytes();
         CloseUnit(t, first);
         const Bytes plain = StateEntry(core, m, plist, "data");
-        constexpr std::size_t kEditsAt = 24 + 4 + 8 * 20;       // the head, the controls; then the bytes of an edit, how many, each
-        const bool laid_out = plain.size() == kEditsAt + 8 + 8 + 4 + 4 && plain[8] == 11;
+        const bool laid_out = LaidOut(plain);
         Bytes stand_in, with_tail;
         if (laid_out) {
-            const ud::Patch patch = programs::PatchOf(*preset);
-            Bytes record;
-            put(record, 931);
-            for (const ud::BandParams& band : patch.band) {
-                for (const int choice : {band.on ? 1 : 0, band.input_on ? 1 : 0, static_cast<int>(band.connect), band.phase_reverse ? 1 : 0,
-                                         static_cast<int>(band.group_first), static_cast<int>(band.group_last), static_cast<int>(band.sync), static_cast<int>(band.wave)}) {
-                    record.push_back(static_cast<std::uint8_t>(choice));
-                }
-                for (const float knob : {band.time_ms, band.low_cut, band.high_cut, band.feedback, band.tap, band.speed, band.depth, band.pan, band.level}) put_float(record, knob);
-            }
-            for (const float level : {patch.effect_level, patch.direct_level, patch.direct_pan}) put_float(record, level);
-            put(record, 1);                         // the dry sound through the engine
-            put_float(record, patch.level_db);
-            put_float(record, preset->bpm);
-            record.insert(record.end(), 24, 0);     // no notes: its milliseconds
-            stand_in = plain;
-            stand_in[8] = static_cast<std::uint8_t>(931 & 0xFF);
-            stand_in[9] = static_cast<std::uint8_t>(931 >> 8);
-            stand_in[kEditsAt + 4] = 1;
-            stand_in.insert(stand_in.begin() + static_cast<std::ptrdiff_t>(kEditsAt + 8), record.begin(), record.end());
+            stand_in = ProjectOf(plain, 931, EditBytes(931, programs::PatchOf(*preset), preset->bpm));
             with_tail = stand_in;
             with_tail.insert(with_tail.end(), {'N', 'P', '0', '1'});
-            for (const int number : {32, 931, 2000 + preset->program, 11, 0, 0, 0, 404, 0}) put(with_tail, static_cast<std::uint32_t>(number));
+            for (const int number : {32, 931, 2000 + preset->program, 11, 0, 0, 0, 404, 0}) PutNumber(with_tail, static_cast<std::uint32_t>(number));
         }
         const auto play = [&](const Bytes& data, Bytes& saved, float& patch_shown) {
             Bytes sound;
@@ -1066,6 +1260,56 @@ int main(int count, char** arguments) {
                "NP AU: a project with the new preset %d and Patch at 1 (%zu bytes): the patch that stands in for it plays to the bit (%d), Patch shows %.0f, the state saved again the same "
                "(%d); Patch moved by the host to 45 plays 45, the edit of %d kept behind the settings (%d)",
                preset->program, with_tail.size(), plays, static_cast<double>(shown_new) + 1.0, kept, preset->program, way_back);
+    }
+
+    // ---- G11 AU (0.8): with Host sync on the tempo and the beat of the host's callbacks move what is on notes, as the process context does in the VST3 - two
+    // rhythmic presets of one loop, one of them halved to fit, one of two, and a line whose SPEED is on 1/4, which hears where the beat is. A host that says
+    // nothing of the tempo: the preset's own, there too ----
+    {
+        Core core;
+        AudioUnit first = OpenUnit(t);
+        const Bytes plist = first != nullptr ? TakeState(t, core, m, first) : Bytes();
+        CloseUnit(t, first);
+        const Bytes plain = StateEntry(core, m, plist, "data");
+        const bool laid_out = LaidOut(plain);
+        std::vector<Bytes> projects;
+        if (laid_out) projects = SyncedProjects(plain);
+        const std::vector<Song> songs = SongsOfG11();
+        Steinberg_IPluginFactory* factory = get_factory != nullptr ? get_factory() : nullptr;
+        int same = 0, all = 0, apart = 0, pairs = 0, untold = 0;
+        bool by_beat = false;
+        const auto play_au = [&](const Bytes& project, const Song* song) {
+            Bytes sound;
+            AudioUnit one = OpenUnit(t);
+            const Bytes with_state = WithData(plist, "data", &project), given = WithData(with_state, "atavachron-parameters", nullptr);
+            const SongCallbacks callbacks{song};
+            if (one != nullptr && !given.empty() && GiveState(t, core, m, one, given)
+                && (song == nullptr || t.AudioUnitSetProperty(one, 27, 0, 0, &callbacks, sizeof(callbacks)) == 0)) {
+                sound = Render(t, one);
+            }
+            CloseUnit(t, one);
+            return sound;
+        };
+        for (const Bytes& project : projects) {
+            std::vector<Bytes> sounds;
+            for (const Song& song : songs) {
+                sounds.push_back(RenderVst3(factory, project, &song));
+                ++all;
+                same += Loud(sounds.back()) && play_au(project, &song) == sounds.back() ? 1 : 0;
+            }
+            for (std::size_t at = 1; at < kSteadySongs; ++at) {
+                ++pairs;
+                apart += sounds[at] != sounds[at - 1] ? 1 : 0;
+            }
+            if (&project == &projects.back()) by_beat = sounds.back() != sounds[2];         // 120 BPM both, half a bar and a half beat later
+            const Bytes alone = RenderVst3(factory, project, nullptr);
+            untold += Loud(alone) && alone != sounds.front() && play_au(project, nullptr) == alone ? 1 : 0;
+        }
+        if (factory != nullptr) factory->lpVtbl->release(factory);
+        Report(laid_out && all == 28 && same == all && pairs == 16 && apart == pairs && by_beat && untold == 4,
+               "G11 AU: Host sync by the host's callbacks - 732, 713, 721 and a line with SPEED on 1/4 in projects with it on, the host at 60, 90, 120, 150 and 180 BPM, jumping "
+               "90, 150, 70, and in the middle of a bar: the bits of the VST3 told the same %d/%d; each tempo sounds otherwise %d/%d, another beat too (%d); a host that "
+               "says nothing: the preset's own tempo, as in the VST3 %d/4", same, all, apart, pairs, by_beat, untold);
     }
 
     // ---- its window, as Logic asks for it: the view's bundle and class (CocoaUI), the factory's view ----
