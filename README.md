@@ -67,6 +67,7 @@ while your hosts are closed.
 - User guide: a PDF in every release; its source is in [`vst3/docs/guide`](vst3/docs/guide).
 - How the engine and the plug-in work: [`docs/ALGORITHMS.md`](docs/ALGORITHMS.md)
   (in Russian: [`docs/ALGORITHMS_RU.md`](docs/ALGORITHMS_RU.md)).
+- What each version changed: [`CHANGELOG.md`](CHANGELOG.md).
 
 ## How it works
 
