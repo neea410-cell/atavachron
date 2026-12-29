@@ -1,0 +1,703 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>Atavachron 0.8.0 - ユーザーガイド</title>
+<link rel="stylesheet" href="guide.css">
+</head>
+<body>
+
+<section class="cover">
+  <div class="brand">
+    <div class="bars"><span></span><span></span><span></span><span></span></div>
+    <div>
+      <div class="maker">ARCANE HARMONICS</div>
+      <div class="wordmark">Atavachron</div>
+    </div>
+  </div>
+  <div class="title">ユーザーガイド</div>
+  <div class="subtitle">8 系統のモジュレーションディレイ ｜ VST3・AU<br>Windows ／ macOS・Linux（アルファ版）</div>
+  <img src="images/cover.png" alt="Atavachron 配色の Modern 画面">
+  <div class="meta"><span>Version 0.8.0</span><span>© 2026 Arcane Harmonics · フリーウェア</span></div>
+</section>
+
+<section class="contents">
+<h1>目次</h1>
+<ol>
+<li><a href="#welcome"><span class="num">1</span>はじめに</a><span class="sub">8 系統のディレイでできること</span></li>
+<li><a href="#install"><span class="num">2</span>インストール</a><span class="sub">Windows、macOS、Linux</span></li>
+<li><a href="#quick"><span class="num">3</span>最初の音を作る</a><span class="sub">音色の選択から保存まで</span></li>
+<li><a href="#how"><span class="num">4</span>音の仕組み</a><span class="sub">タップ、接続、グループ、変調</span></li>
+<li><a href="#window"><span class="num">5</span>画面の見方</a><span class="sub">上部バー、マップ、ミックス</span></li>
+<li><a href="#editing"><span class="num">6</span>値の編集</a><span class="sub">ドラッグ、数値入力、音価、ソロ</span></li>
+<li><a href="#modern"><span class="num">7</span>Modern と到達マップ</a><span class="sub">反射音の位置、つなぎ方、配色</span></li>
+<li><a href="#layouts"><span class="num">8</span>その他のレイアウト</a><span class="sub">Expert、Matrix、Vintage</span></li>
+<li><a href="#presets"><span class="num">9</span>プリセット</a><span class="sub">ブラウザーとバンクの復旧</span></li>
+<li><a href="#compare"><span class="num">10</span>A/B 比較・履歴・Mix Lock</a><span class="sub">音を聴き比べる、ミックスを保つ</span></li>
+<li><a href="#panel"><span class="num">11</span>下部パネル</a><span class="sub">マクロ、パターン、デモ、接続</span></li>
+<li><a href="#tempo"><span class="num">12</span>テンポと音価</a><span class="sub">Host sync、In time、グリッド</span></li>
+<li><a href="#midi"><span class="num">13</span>MIDI ペダル</a><span class="sub">CC 一覧、音色の切り替え、DAW 設定</span></li>
+<li><a href="#host"><span class="num">14</span>DAW のオートメーション</a><span class="sub">パラメーターとプロジェクトの互換性</span></li>
+<li><a href="#morph"><span class="num">15</span>Morph</a><span class="sub">2 つの音色を行き来する</span></li>
+<li><a href="#reference"><span class="num">16</span>パラメーター一覧</a><span class="sub">設定範囲とフィルター特性</span></li>
+<li><a href="#keys"><span class="num">17</span>キーとマウス操作</a><span class="sub">よく使う操作の早見表</span></li>
+<li><a href="#faq"><span class="num">18</span>よくある質問</a><span class="sub">音、同期、保存に関するヒント</span></li>
+<li><a href="#support"><span class="num">19</span>サポートとライセンス</a><span class="sub">開発支援とご利用条件</span></li>
+</ol>
+</section>
+<h2 id="welcome"><span class="num">1</span>はじめに</h2>
+<p class="lead">Atavachron は独立した 8 本のディレイラインを備えた無料のエフェクトです。このガイドでは各ラインを「タップ」と呼びます。原音を受けるほか、他のタップを入力にして直列にもつなげます。</p>
+<p>ギター 1 本がアンサンブルのように響くアラン・ホールズワースのライブサウンドに着想を得ました。短い反復を少しずつ違う音程と定位で重ねるのがポイントです。本作は本人およびその遺産管理者とは無関係の独立プロジェクトで、公式な推薦を受けたものではありません。</p>
+<h3>最初に試す音</h3>
+<table>
+<thead><tr><th>作りたい音</th><th>出発点</th><th>最初に動かすところ</th><th></th></tr></thead><tbody>
+<tr><td>広がりのあるコーラス</td><td>Legacy Chorus 01</td><td>Modulation と Spread で揺れと広がりを調整</td><td></td></tr>
+<tr><td>曲に沿った反復</td><td>Rhythm Delay 1</td><td>Host sync をオンにして DAW のテンポを変更</td><td></td></tr>
+<tr><td>余韻が変化する音</td><td>Demos のカード</td><td>Morph バーで A と B をゆっくり行き来</td><td></td></tr>
+</tbody></table>
+<h3>主な機能</h3>
+<ul>
+<li>8 タップの時間、読み出し位置、帰還量、レベル、パン、ローカット、ハイカット、変調（速さ・深さ・波形・同期）、極性を個別に設定。隣り合うタップはメモリーを共有できます。</li>
+<li>時間、タップ位置、変調速度を音価指定。プリセットまたはホストのテンポに追従します。In time で音価に、Snap to grid でグリッドに合わせます。</li>
+<li>マップを直接動かせる Modern、全項目が見える Expert Wide と Expert Compact、明るい Matrix、ペダル風の Vintage の 5 画面。</li>
+<li>ファクトリー 125 音色（実機由来 87、新規 38）、デモ 12 種、ユーザー用 90 枠。検索、タイプ、お気に入りを備えたブラウザー。</li>
+<li>A/B 比較、履歴付きの取り消しとやり直し、Mix Lock、ソロ、入出力メーター。</li>
+<li>8 マクロとホスト／MIDI からの Expression、パターン生成、ロック付きランダマイズ、Morph。</li>
+<li>ステレオ入出力、レイテンシーゼロ。任意のサンプルレートに対応。</li>
+</ul>
+<div class="tip"><b>このガイドの読み方</b>　操作する場所を見つけやすいように、ボタン名やメニュー名は画面と同じ英語で記載しています。目次の各項目から目的の章に移動できます。</div>
+
+<section class="chapter-install">
+<h2 id="install"><span class="num">2</span>インストール</h2>
+<p class="lead">お使いの OS のアーカイブを展開し、DAW を終了してからフォルダーごとコピーします。インストーラーはありません。コピー後にホストを起動し、プラグインを再スキャンします。</p>
+<h3>Windows 10／11（64 ビット）</h3>
+<p>VST3 に対応する DAW が必要です。Steinberg Cubase、Steinberg VST3 validator、pluginval で検証しています。</p>
+<ol>
+<li><code>Atavachron.vst3</code> を <code>C:\Program Files\Common Files\VST3\</code> にコピーします。</li>
+<li>再スキャン後、Arcane Harmonics の Delay カテゴリーから開きます。</li>
+</ol>
+<p>削除はコピーしたフォルダーを取り除くだけです。プロジェクトとユーザーバンクの音色は残ります。各 OS のバンクの保存先と復旧方法は第 9 章を参照してください。</p>
+<h3>macOS 11 Big Sur 以降（アルファ版）</h3>
+<p>Apple Silicon と Intel 共通です。VST3 と AU の音声はビット単位で一致し、音色と画面も共通です。VST3 は Ableton Live、Cubase、REAPER、Bitwig、Studio One など、AU は Logic Pro、GarageBand などで使います。</p>
+<table>
+<thead><tr><th>コピーするもの</th><th>ユーザー用のコピー先</th><th></th></tr></thead><tbody>
+<tr><td>Atavachron.vst3</td><td><code>~/Library/Audio/Plug-Ins/VST3/</code></td><td></td></tr>
+<tr><td>Atavachron.component</td><td><code>~/Library/Audio/Plug-Ins/Components/</code></td><td></td></tr>
+</tbody></table>
+<p>全ユーザー用は <code>/Library/Audio/Plug-Ins/</code> 以下の同じフォルダーです。Apple の公証は受けていません。配布元を確認のうえ、ターミナルで隔離属性を一度だけ解除します。下は上表の両方を入れた場合です。片方だけなら不要なパスを省きます。</p>
+<div class="note"><code>xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/Atavachron.vst3 ~/Library/Audio/Plug-Ins/Components/Atavachron.component</code></div>
+<p>Logic Pro では Audio Units → Arcane Harmonics に表示されます。以前に認識に失敗した場合はプラグインマネージャで選び、Reset &amp; Rescan Selection を実行します。</p>
+<div class="tip"><b>Mac のキー操作</b>　本文の Ctrl は Cmd に読み替えます。例えば Cmd+Z で取り消し、Cmd＋クリックで数値入力です。Control＋クリックは右クリックになります。</div>
+<h3>Linux（アルファ版）</h3>
+<p>x86-64、glibc 2.29 以降（Ubuntu 20.04、Debian 11、Fedora 30 以降など）、libX11、libcairo が必要です。画面は X11、Wayland では XWayland を使います。Noto を推奨し、なければ DejaVu などを使います。</p>
+<p><code>Atavachron.vst3</code> を <code>~/.vst3/</code>（全ユーザーなら <code>/usr/lib/vst3/</code>）にコピーして再スキャンします。</p>
+<div class="note"><b>アルファ版について</b>　両 OS とも Windows 版と同じ音、プリセット、画面です。音声と画面の自動試験、validator、pluginval、Mac では両 CPU で auval も実施。Linux は REAPER で試しています。実制作での長時間の検証はまだ十分ではありません。不具合の際は DAW、OS の版やディストリビューション、機種、現象をお知らせください。</div>
+
+</section>
+
+<h2 id="quick"><span class="num">3</span>最初の音を作る</h2>
+<p class="lead">まずプリセットを 1 つ選び、マップで反射音を動かしてみましょう。保存するまでは元のプリセットを上書きしません。</p>
+<ol>
+<li><b>挿入する。</b> トラックに Atavachron を挿します。FX チャンネルやセンドで使う場合は Mix Lock → Send mode にして原音の二重再生を避けます（第 10 章）。</li>
+<li><b>音色を選ぶ。</b> 上部のプリセット名を押すとブラウザーが開きます。‹ › または ↑ ↓ キーで前後の音色へ移動できます。Legacy Chorus 01 や Demos から試してみてください。</li>
+<li><b>画面を選ぶ。</b> 右上の View で Modern を選びます。マップの円がタップです。左右がパン、下から上が音の到達時間です。</li>
+<li><b>形を変える。</b> 円をドラッグしてパンと時間を動かします。右のインスペクターで選択したタップの Time、Tap、Feedback、Level、Pan を調整できます。右または上へドラッグすると増えます。</li>
+<li><b>音量を合わせる。</b> 下部の Effect と Direct で反射音と原音のバランスを取り、上部の Output で全体の音量を調整します。</li>
+<li><b>曲に合わせる。</b> 下部の Host sync を押すとリズム系のファクトリー音色はホストのテンポに追従し、自作音色のディレイタイムは最も近い音価にそろいます（第 12 章）。</li>
+<li><b>聴き比べる。</b> B に切り替えて変化を試し、A で元に戻ります。編集は Ctrl+Z で取り消せます。</li>
+<li><b>保存する。</b> プリセット名を右クリックして Save as... を選び、ユーザースロットを指定して名前を付けます。</li>
+</ol>
+<div class="tip"><b>操作に迷ったら</b>　項目にポインターを置くと説明が出ます。View → Show tooltips で非表示にできます。左上のロゴを押すと簡易ガイド付きの About が開きます。</div>
+<h3>次に試すこと</h3>
+<table>
+<thead><tr><th>目的</th><th>操作</th><th>参照</th><th></th></tr></thead><tbody>
+<tr><td>反射音を 1 つずつ聴く</td><td>Solo で選び、Clear Solo で戻す</td><td>第 6 章</td><td></td></tr>
+<tr><td>反射音を別のタップに送る</td><td>Modern で Shift＋ドラッグ</td><td>第 7 章</td><td></td></tr>
+<tr><td>2 つの音を連続的に変える</td><td>下部パネルの Morph で両端を設定</td><td>第 15 章</td><td></td></tr>
+</tbody></table>
+
+<h2 id="how"><span class="num">4</span>音の仕組み</h2>
+<div class="flow">
+<svg viewBox="0 0 740 272" xmlns="http://www.w3.org/2000/svg" role="img">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#e8664a"/>
+    </marker>
+    <marker id="grey" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8e8a9a"/>
+    </marker>
+  </defs>
+  <style>
+    .box { fill: #ffffff; stroke: #b9b3c6; stroke-width: 1.2; }
+    .key { fill: #fde9e3; stroke: #e8664a; stroke-width: 1.2; }
+    .t { font-size: 12px; font-weight: 600; fill: #24222c; text-anchor: middle; }
+    .s { font-size: 9.5px; fill: #5d5968; text-anchor: middle; }
+    .n { font-size: 9.5px; fill: #8e8a9a; text-anchor: middle; }
+    .main { stroke: #e8664a; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+    .side { stroke: #8e8a9a; stroke-width: 1.3; fill: none; marker-end: url(#grey); }
+    .dash { stroke: #8e8a9a; stroke-width: 1.2; fill: none; stroke-dasharray: 4 3; marker-end: url(#grey); }
+  </style>
+  <rect x="170" y="56" width="448" height="136" rx="10" fill="#f6f4f9" stroke="#d8d3e2"/>
+  <text x="608" y="185" class="n" style="text-anchor:end">× 8 タップ</text>
+
+  <rect x="10" y="104" width="50" height="36" rx="6" class="key"/>
+  <text x="35" y="126" class="t">IN</text>
+  <rect x="78" y="104" width="76" height="36" rx="6" class="box"/>
+  <text x="116" y="126" class="t">Effect</text>
+
+  <rect x="180" y="104" width="74" height="36" rx="6" class="box"/>
+  <text x="217" y="119" class="t">Source</text>
+  <text x="217" y="132" class="s">IN・タップ 1～8</text>
+  <rect x="268" y="104" width="78" height="36" rx="6" class="box"/>
+  <text x="307" y="119" class="t">Delay</text>
+  <text x="307" y="132" class="s">Time · Group</text>
+  <rect x="360" y="104" width="60" height="36" rx="6" class="box"/>
+  <text x="390" y="126" class="t">Tap %</text>
+  <rect x="434" y="104" width="78" height="36" rx="6" class="box"/>
+  <text x="473" y="119" class="t">Filters</text>
+  <text x="473" y="132" class="s">Low · High cut</text>
+  <rect x="526" y="104" width="84" height="36" rx="6" class="box"/>
+  <text x="568" y="119" class="t">Pan · Level</text>
+  <text x="568" y="132" class="s">Phase</text>
+
+  <rect x="268" y="158" width="152" height="26" rx="6" class="box"/>
+  <text x="344" y="169" class="t" style="font-size:10.5px">Modulation</text>
+  <text x="344" y="180" class="s">Speed · Depth · Wave · Sync</text>
+  <path d="M307,158 L307,142" class="side"/>
+  <text x="217" y="158" class="n">Input on / off</text>
+
+  <path d="M60,122 L76,122" class="main"/>
+  <path d="M154,122 L178,122" class="main"/>
+  <path d="M254,122 L266,122" class="main"/>
+  <path d="M346,122 L358,122" class="main"/>
+  <path d="M420,122 L432,122" class="main"/>
+  <path d="M512,122 L524,122" class="main"/>
+  <path d="M473,104 L473,84 L307,84 L307,102" class="side"/>
+  <text x="390" y="80" class="n">Feedback</text>
+
+  <path d="M590,104 L590,40 L217,40 L217,102" class="dash"/>
+  <text x="404" y="34" class="n">他のタップを入力元にする（Source）</text>
+
+  <circle cx="650" cy="122" r="13" class="key"/>
+  <text x="650" y="127" class="t">Σ</text>
+  <path d="M610,122 L635,122" class="main"/>
+  <text x="658" y="154" class="n" style="text-anchor:start">ウェット</text>
+  <text x="658" y="166" class="n" style="text-anchor:start">合成音</text>
+
+  <path d="M35,140 L35,236 L178,236" class="side"/>
+  <rect x="180" y="218" width="150" height="36" rx="6" class="box"/>
+  <text x="255" y="233" class="t">Direct · Direct Pan</text>
+  <text x="255" y="246" class="s">原音</text>
+  <path d="M330,236 L385,236" class="side"/>
+  <path d="M650,135 L650,200 L400,200 L400,221" class="main"/>
+  <circle cx="400" cy="236" r="13" class="key"/>
+  <text x="400" y="241" class="t">+</text>
+  <path d="M413,236 L438,236" class="main"/>
+  <rect x="440" y="218" width="90" height="36" rx="6" class="box"/>
+  <text x="485" y="233" class="t">Patch Level</text>
+  <text x="485" y="246" class="s">音色別</text>
+  <path d="M530,236 L546,236" class="main"/>
+  <rect x="548" y="218" width="90" height="36" rx="6" class="box"/>
+  <text x="593" y="233" class="t">Output</text>
+  <text x="593" y="246" class="s">全音色共通</text>
+  <path d="M638,236 L654,236" class="main"/>
+  <rect x="656" y="218" width="54" height="36" rx="6" class="key"/>
+  <text x="683" y="240" class="t">OUT</text>
+</svg>
+</div>
+<p>入力は Effect を通って、Source が IN の全タップに送られます。図は各操作の関係を示します。フィルターは実際には帰還ループ内のメモリーの手前にあります。</p>
+<h3>1 つのタップでできること</h3>
+<ul>
+<li><b>Time</b> はディレイの長さ、<b>Tap</b> は読み出し位置です。100% なら全長、50% なら半分の時点で音が出ます。</li>
+<li><b>Feedback</b> は自分の遅延信号を戻す量です。0 なら反復は 1 回、10 なら反復が続きます。</li>
+<li><b>Low cut／High cut</b> は最初の反復から効き、周回ごとに効果が重なります。どちらも 1 オクターブあたり 6 dB の緩やかな 1 次フィルターです。Off で無効。周波数は第 16 章を参照してください。</li>
+<li><b>Modulation</b> は遅延時間を動かします。Speed、Depth、Wave（正弦波、三角波、上昇／下降のこぎり波）でコーラスやビブラートを作れます。Sync で別タップに追従すると Speed は位相差になります（0～10 が 0～360°）。</li>
+<li><b>Phase</b> で極性を反転し、Pan と Level でステレオのウェット音に配置します。</li>
+</ul>
+<h3>つなぎ方とメモリー</h3>
+<p><b>Source</b> が受け取る信号を決めます。原音からだけでなく IN → 2 → 3 のように直列にもできます。到達時間は経路上の各タップの遅延時間の合計です。</p>
+<p><b>Input</b> をオフにすると新しい音が入らず、中の音だけが反復します。Feedback が高いとフレーズをその場に留められます。</p>
+<p><b>Group</b> は隣り合うタップでメモリーを共有します。先頭が時間、両フィルター、帰還量、入力元と入力スイッチを設定し、読み出し位置、変調、極性、パン、レベルは個別に保ちます。最大は単独 696 ms、2 本 1,430 ms、8 本 5,890 ms です。</p>
+<h3>ミックスとテンポ</h3>
+<p>タップを合わせたウェット音に Direct Pan で定位を決めた原音（Direct）を加えます。Patch Level は音色別（−20～+6 dB）、Output は全音色共通です。</p>
+<p>各音色は Tempo（30～300 BPM）を持ちます。Time、Tap、Speed を 1/4、付点 1/8、3 連 1/16 など 78 種の音価にするとテンポに従います。Host sync は DAW のテンポと再生位置に従う、本体側の設定です（第 12 章）。</p>
+
+<h2 id="window"><span class="num">5</span>画面の見方</h2>
+<p>幅 1,120 の各レイアウトでは上部の操作バーと下部のミックス欄が共通で、中央が切り替わります。下図は Modern の Sunset 配色です。</p>
+<figure><img src="images/overview.png" alt="画面各部の位置。図の番号は下記の説明に対応します。"><figcaption>画面各部の位置。図の番号は下記の説明に対応します。</figcaption></figure>
+<div class="legend">
+<p><span class="badge">1</span><b>ロゴ</b>　About を開き、版番号、簡易ガイド、Support を表示します。</p>
+<p><span class="badge">2</span><b>Preset</b>　‹ › で前後へ。名前を押すと一覧、アスタリスクは未保存の印です。右クリックで Save、Save as、Rename、Revert（工場音色は Revert to factory）、Empty を選べます。</p>
+<p><span class="badge">3</span><b>A／B／A→B</b>　2 音色の比較と反対側へのコピー。右クリックでコピーと入れ替え。</p>
+<p><span class="badge">4</span><b>Undo／Redo</b>　1 段階戻す／やり直す。右クリックで履歴を開きます。</p>
+<p><span class="badge">5</span><b>Mix Lock</b>　音色変更時にミックス、テンポ、同期を保持。FX 用の Send mode もここです。</p>
+<p><span class="badge">6</span><b>Output</b>　全音色の出力（−20～+6 dB）。ドラッグかホイールで変更。ダブルクリックで 0 dB。</p>
+<p><span class="badge">7</span><b>Macros</b>　下部の 8 マクロを開きます（第 11 章）。</p>
+<p><span class="badge">8</span><b>View</b>　レイアウト、ヒント、Modern の配色とアニメーション、About。ダブルクリックで直前のレイアウトに戻ります。</p>
+<p><span class="badge">9</span><b>到達マップ</b>　各タップのパンと到達時間を表示します（第 7 章）。</p>
+<p><span class="badge">10</span><b>インスペクター</b>　1～8 の番号、Solo、On、Time、Tap、Feedback、Level、Pan と、Filters、Modulation、Routing のページです。</p>
+<p><span class="badge">11</span><b>ミックス欄</b>　Effect、Direct、Direct Pan、Patch Level、Tempo。Tempo はダブルクリックで音色固有の値に戻ります。</p>
+<p><span class="badge">12</span><b>Host sync</b>　DAW のテンポと再生位置に同期。右クリックで In time、Snap to grid とグリッド設定（第 12 章）。</p>
+<p><span class="badge">13</span><b>メーター</b>　左右の入出力を dBFS で表示します。</p>
+<p><span class="badge">14</span><b>矢印</b>　下部パネルを開きます。右下隅の小さなグリップはサイズ変更用です。</p>
+</div>
+
+<section class="chapter-editing">
+<h2 id="editing"><span class="num">6</span>値の編集</h2>
+<h3>マウスで調整する</h3>
+<ul>
+<li>任意の方向にドラッグします。右か上で増え、左か下で減ります。Shift で微調整。ドラッグ 1 回が取り消し 1 回分です。値の上でホイールを回しても変更でき、Shift で刻みが細かくなります。</li>
+<li>ダブルクリックで保存値（ファクトリー音色なら初期値）に戻ります。Time、Tap、Speed だけは音価一覧が開きます。Input や Phase などのスイッチは 1 回のクリックで切り替わります。</li>
+<li>右クリックでホストの 8 つの Control への割り当てと解除、保存値の確認（音価は音価で表示）、Enter value... による数値入力ができます。</li>
+</ul>
+<h3>値を入力する</h3>
+<p>数字をクリックまたは Ctrl＋クリックして入力します。Enter で確定、Esc で取消、Tab で次の欄に移動。範囲外なら確定せず入力欄が開いたままになります。</p>
+<div class="pair narrow-first">
+<figure><img src="images/numeric.png" alt="Time に 123.45 ms と入力した例。"><figcaption>Time に 123.45 ms と入力した例。</figcaption></figure>
+<div>
+<table>
+<thead><tr><th>入力例</th><th>意味</th><th></th></tr></thead><tbody>
+<tr><td>123.45、123,45</td><td>小数点はどちらでも可</td><td></td></tr>
+<tr><td>250ms、40%</td><td>単位付きでも可</td><td></td></tr>
+<tr><td>L3.5、R2、C</td><td>パンの左、右、中央</td><td></td></tr>
+<tr><td>off</td><td>フィルターを切る</td><td></td></tr>
+<tr><td>1/8、1/4</td><td>音価指定</td><td></td></tr>
+<tr><td>1/8T、1/8 trip</td><td>3 連音符</td><td></td></tr>
+<tr><td>1/8D、1/8.</td><td>付点音符</td><td></td></tr>
+</tbody></table>
+</div></div>
+<h3>音価とソロ</h3>
+<div class="pair">
+<div>
+<figure><img src="images/notes.png" alt="Rhythm Delay 1 のタップ 1。120 BPM での長さを表示します。"><figcaption>Rhythm Delay 1 のタップ 1。120 BPM での長さを表示します。</figcaption></figure>
+<p>Time、Tap、Speed をダブルクリック、または右クリックして Notes... を選びます。音価を選ぶとドラッグやホイールでも音価単位になります。入りきらない音価は ½ 表示になり半分にして再生します（第 12 章）。</p>
+<p>一覧の time ms、または右クリックの Milliseconds（Tap は Percent、Speed は Free speed）で、現在の聞こえ方を保ったまま数値に戻せます。</p>
+</div>
+<div>
+<figure><img src="images/solo.png" alt="Modern でタップ 3 をソロにすると、マップ上部に Clear Solo が現れます。"><figcaption>Modern でタップ 3 をソロにすると、マップ上部に Clear Solo が現れます。</figcaption></figure>
+<p>グリッドの S、Modern のインスペクターや Vintage の Solo で、選んだタップだけを聴けます。Shift＋クリックで対象を追加／解除。Clear Solo または Esc で全体に戻ります。ソロは試聴用で音色には保存されません。</p>
+</div></div>
+<h3>サイズと表示設定</h3>
+<p>右下のグリップをドラッグして拡大縮小します。ダブルクリックで 100%、右クリックで 75～200% を選べます。レイアウト別の倍率、レイアウト、配色、ヒント、アニメーションはプロジェクトに保存されます。</p>
+
+</section>
+
+<section class="chapter-modern">
+<h2 id="modern"><span class="num">7</span>Modern と到達マップ</h2>
+<p class="lead">Modern ではマップで音全体を見ながら、右のインスペクターで 1 本ずつ細かく調整できます。</p>
+<figure><img src="images/modern-sunset.png" alt="Sunset 配色の Modern。マップで位置を決め、右側で数値を調整します。"><figcaption>Sunset 配色の Modern。マップで位置を決め、右側で数値を調整します。</figcaption></figure>
+<h3>マップを読む</h3>
+<p>オンのタップは円で表示されます。横はパン（L10～R10）、縦は入力から音が届くまでの時間です。時間軸は対数目盛りで、Fit を押すと音を変えずに短いディレイを拡大できます。</p>
+<p>線は入力元、矢印は信号の向きです。選んだタップの経路が強調され、マップ下に入力元のつながり、そのタップが加える時間、合計到達時間、パンが表示されます。オフのタップも下に並び、ダブルクリックでオンにできます。</p>
+<h3>マップで編集する</h3>
+<table>
+<thead><tr><th>操作</th><th>結果</th><th></th></tr></thead><tbody>
+<tr><td>円をクリック</td><td>インスペクターにそのタップを表示</td><td></td></tr>
+<tr><td>ドラッグ</td><td>パンと時間を一緒に変更</td><td></td></tr>
+<tr><td>Shift＋ドラッグ</td><td>ほかの円または IN に重ね、ドロップ先を入力元に指定</td><td></td></tr>
+<tr><td>Connect → 入力元をクリック</td><td>選択中のタップを接続。Esc で中止</td><td></td></tr>
+<tr><td>円をダブルクリック</td><td>オンのタップをオフにする</td><td></td></tr>
+<tr><td>右クリック</td><td>オン／オフ、入力元を選ぶメニューを開く</td><td></td></tr>
+</tbody></table>
+<h3 class="page-start">重なったタップを選ぶ</h3>
+<p>パンと時間が同じタップは複数の番号が入った 1 つの円で、近いタップは少し重ねて表示されます。ポインターを置いて待つと、違いのある方向に広がり、本来の位置まで点線が延びます。クリックで選択、ダブルクリックでオン／オフ、ドラッグで実際の位置を変更します。ポインターを外すと閉じます。</p>
+<div class="pair">
+<figure><img src="images/map-stack.png" alt="タップ 5 と 6 が同じ位置にある状態。"><figcaption>タップ 5 と 6 が同じ位置にある状態。</figcaption></figure>
+<figure><img src="images/map-bloom.png" alt="ポインターを置くと個別に選べます。"><figcaption>ポインターを置くと個別に選べます。</figcaption></figure>
+</div>
+<p><b>短い接続の矢印</b>　Stereo Flanger + Stereo Delay ではタップ 1 がタップ 3 を受け、4 ms 後に鳴ります。重なって線が見えないときは円から出て戻る小さな矢印で示します。受け側ほど遅いため、空きがあれば上に、なければ他の線と重ならない方向に描きます。展開すれば 2 つの円の間に矢印が現れます。</p>
+<div class="pair">
+<figure><img src="images/map-loop.png" alt="1 と 3 の接続をループで表示。"><figcaption>1 と 3 の接続をループで表示。</figcaption></figure>
+<figure><img src="images/map-loop-open.png" alt="展開すると 3 から 1 への流れが分かります。"><figcaption>展開すると 3 から 1 への流れが分かります。</figcaption></figure>
+</div>
+<h3>インスペクター</h3>
+<p>1～8 の番号で選択し、ダブルクリックでオン／オフします。名前の横には Solo と On。下に Time、Tap、Feedback、Level、Pan と、Filters（Low cut、High cut）、Modulation（Speed、Depth、Wave、Sync）、Routing（Source、Group、Input、Phase）の各ページがあります。</p>
+<h3>配色とアニメーション</h3>
+<p>View から Mint、Sunset、Atavachron を選べます。使用中の配色には印が付きます。Animate signal flow は音のある経路に光を流します。Speed と Brightness は同じメニューにあり、ダブルクリックで初期値に戻ります。表示だけの機能で、音は変わりません。</p>
+<div class="pair menu-pair">
+<figure><img src="images/view-menu.png" alt="Modern の View メニュー。"><figcaption>Modern の View メニュー。</figcaption></figure>
+<figure><img src="images/modern-atavachron.png" alt="スレートと銀に赤を配した Atavachron。"><figcaption>スレートと銀に赤を配した Atavachron。</figcaption></figure>
+</div>
+
+</section>
+
+<h2 id="layouts"><span class="num">8</span>その他のレイアウト</h2>
+<p class="lead">View で画面を選びます。どのレイアウトでも同じ音を編集でき、切り替えても選択中のタップ、ソロ、A/B は変わりません。</p>
+<h3>Expert Wide</h3>
+<p>全タップの全パラメーターを一覧できます。上部にはマップと選択中の経路、到達時間、パン、帰還量、レベル、右端にはメーターがあります。下の表は 1 列が 1 タップ、1 行が 1 パラメーターです。列見出しを押して選択し、ダブルクリックでオン／オフ、S でソロにします。</p>
+<figure><img src="images/expert-wide.png" alt="上からマップ、タップの表、ミックス欄。"><figcaption>上からマップ、タップの表、ミックス欄。</figcaption></figure>
+<h3>Expert Compact</h3>
+<div class="pair">
+<figure><img src="images/expert-compact.png" alt="628 × 608 ピクセルのコンパクトな画面。"><figcaption>628 × 608 ピクセルのコンパクトな画面。</figcaption></figure>
+<div>
+<p>実機の表示に合わせ、フィルターは LCF／HCF、その他の値も oFF、nor、rEu といった表記にしています。</p>
+<p>Edit に A/B、コピー、入れ替え、取り消し、やり直し、Mix Lock がまとまっています。Level は出力レベルです。View はほかの画面と同じ右側です。</p>
+</div></div>
+<h3 class="page-start">Matrix</h3>
+<p>明るい背景で 8 タップを比較します。Taps（Time、Tap、Level、Pan、Feedback）、Tone（Low cut、High cut）、Mod（Speed、Depth、Wave、Sync、Phase）、Link（Connect、Group、Input）の 4 区分です。</p>
+<p>オンは番号が塗りつぶされ、オフは輪郭のみで列に灰色の斜線が入ります。無効なフィルターは Off 表示です。</p>
+<div class="pair">
+<figure><img src="images/matrix.png" alt="タップ 3 を選択。"><figcaption>タップ 3 を選択。</figcaption></figure>
+<figure><img src="images/matrix-off.png" alt="タップ 5～8 と 3、4 のローカットがオフ。"><figcaption>タップ 5～8 と 3、4 のローカットがオフ。</figcaption></figure>
+</div>
+<h3>Vintage</h3>
+<p>ペダル型の画面です。表示部にプリセット、Expression の操作対象、変調波形、テンポ、メーターが並びます。01～08 のボタンと ON、SOLO で対象を決め、ノブでタップとミックスを調整します。</p>
+<div class="pair">
+<figure><img src="images/vintage-play.png" alt="Play：演奏中の主な調整。"><figcaption>Play：演奏中の主な調整。</figcaption></figure>
+<figure><img src="images/vintage-edit.png" alt="Edit：タップ位置、音色、接続の調整。"><figcaption>Edit：タップ位置、音色、接続の調整。</figcaption></figure>
+</div>
+<table>
+<thead><tr><th>操作部</th><th>機能</th><th></th></tr></thead><tbody>
+<tr><td>Play</td><td>Time、Feedback、Speed、Depth、Pan、Level</td><td></td></tr>
+<tr><td>Edit</td><td>Tap、Low cut、High cut、Wave、Sync、Phase、Source、Group、Input</td><td></td></tr>
+<tr><td>TAP TEMPO</td><td>2 回踏んだ間隔で 30～300 BPM を設定。LED は拍に合わせて点滅し、Host sync 時はホストのテンポに追従</td><td></td></tr>
+<tr><td>ACTIVE</td><td>バイパス切り替えとソロ解除</td><td></td></tr>
+</tbody></table>
+
+<h2 id="presets"><span class="num">9</span>プリセット</h2>
+<p class="lead">ファクトリー 125 音色（実機由来 87、新規 38）、Afterhours の演奏デモ 12 種、ユーザー用 90 枠があります。ユーザーバンクは全インスタンスで共有します。</p>
+<h3>ブラウザー</h3>
+<p>プリセット名をクリックして開きます。すぐに検索するには Ctrl+F を押します。</p>
+<figure><img src="images/browser.png" alt="Legacy のコーラスから「Chor」を検索した例。"><figcaption>Legacy のコーラスから「Chor」を検索した例。</figcaption></figure>
+<ul>
+<li>名前または番号で検索し、Enter で読み込み、Esc で閉じます。↑ ↓、PgUp／PgDn、Home／End で移動できます。</li>
+<li>バンクは All、Factory、Legacy（最初の 27 種）、User。タイプは Delay、Chorus、Reverb、Mod、Rhythm、Other です。</li>
+<li>星印を押すと音を読み込まずにお気に入りに登録できます。星のフィルターでお気に入りのみ表示します。Reset は検索と絞り込みを消しますが、登録は残ります。</li>
+<li>上部に Save、Save as...、Rename...、Revert、Empty... があります。</li>
+</ul>
+<div class="tip"><b>別の PC へ曲を移すとき</b>　保存時に鳴っている音色とプロジェクト内で編集した音色は曲に保存されます。未編集のユーザー音色を Patch のオートメーションで呼び出す場合は、再生する PC のバンクが使われます。曲と一緒にバンクのコピーも移してください。</div>
+<h3 class="page-start">0.8.0 で加わった音色</h3>
+<table>
+<thead><tr><th>番号</th><th>特徴</th><th></th></tr></thead><tbody>
+<tr><td>82、88～90</td><td>ダブルトラッキング、小さな部屋、ベース用 2 種（デチューンしたダブルと拍で揺れる母音風の音）</td><td></td></tr>
+<tr><td>91～95</td><td>AT Aura。幅広いダブルエコー、付点 8 分に 4 分で応えるパターン、狭い／広い定位、軽いコーラス付き</td><td></td></tr>
+<tr><td>96～105</td><td>リフとリード向け。付点 8 分、磁気ドラム、カノン、スウェル、テープスラップ、カスケード</td><td></td></tr>
+<tr><td>106～111</td><td>左右の 3 連、4 拍に 3 拍を重ねるリズム、ダブ、ギャロップ、7/8 拍子、ステップパターン</td><td></td></tr>
+<tr><td>112～115</td><td>遅れて広がるエコー、長い残響、拍で途切れる立ち上がり、きらめく反復</td><td></td></tr>
+<tr><td>116～120</td><td>トリプルコーラス、ビブラート付きの反復、遅いローター、深いフランジャー、音の広がり</td><td></td></tr>
+<tr><td>121～124</td><td>テープヘッド、アナログディレイ、オイルドラム、スチールプレート</td><td></td></tr>
+</tbody></table>
+<p>音価指定のものは Host sync に追従し（第 12 章）、VST3 では専用のパラメーターで選びます（第 14 章）。125～127 は空きです。全ラインがオフの Blank は 82 から 128 に移りました。旧 88～90 の Loop Sampling 1～3 は一覧から外れましたが、既存プロジェクトやレーンでは従来どおり鳴り、再生中はブラウザーにも表示されます。</p>
+<h3>編集・切り替え・保存</h3>
+<p>名前の前のアスタリスクは未保存の編集を表します。同じ音色を選び直す場合も、必ず保存版が読み込まれます。編集中の音に戻すには Ctrl+Z を使います。</p>
+<p><b>Save</b> は元のユーザー枠に保存します。工場音色は上書きせず、Save as と同様にユーザー枠を指定します。<b>Revert</b> で編集を破棄し、Revert to factory ならテンポと音価も戻ります。<b>Empty</b> は確認後にユーザー枠を空にします。</p>
+<h3>バンクの保存先と復旧</h3>
+<table>
+<thead><tr><th>OS</th><th>U1～U90 の共通バンク</th><th></th></tr></thead><tbody>
+<tr><td>Windows</td><td><code>%APPDATA%\Arcane Harmonics\Atavachron\user.bank</code></td><td></td></tr>
+<tr><td>macOS</td><td><code>~/Library/Application Support/Arcane Harmonics/Atavachron/user.bank</code></td><td></td></tr>
+<tr><td>Linux</td><td><code>$XDG_CONFIG_HOME/Arcane Harmonics/Atavachron/user.bank</code>、未設定時は <code>~/.config/Arcane Harmonics/Atavachron/user.bank</code></td><td></td></tr>
+</tbody></table>
+<p>同じ場所にお気に入り <code>user.bank.favorites</code> と直前の <code>user.bank.bak</code>（初回作成時を除く）が入ります。形式は全 OS 共通です。移行は Atavachron フォルダー全体をコピーします。</p>
+<div class="note">復元時はホストと補助プロセスをすべて終了し、現在のバンクとバックアップの両方を退避します。退避したバックアップのコピーを <code>user.bank</code> として戻し、再度開いて音と名前を確認するまで保存しないでください。自動復元はされません。</div>
+
+<h2 id="compare"><span class="num">10</span>A/B 比較・履歴・Mix Lock</h2>
+<h3>A/B で聴き比べる</h3>
+<p>A と B はそれぞれ完全な音色を保持します。最初に B を押すと、その時点の音が B にコピーされます。以降は別々に編集できます。A→B は聴いている側を反対側にコピーします。B 側にいると表示も B→A に変わります。</p>
+<p>A、B、コピーのいずれかを右クリックすると両側を入れ替えられます。切り替えても Output は変わりません。</p>
+<h3>取り消しとやり直し</h3>
+<p>Ctrl+Z で取り消し、Ctrl+Shift+Z でやり直しです。2 つの矢印ボタンでも操作できます。どちらかを右クリックすると履歴が開き、複数の操作をまとめてさかのぼれます。</p>
+<p>編集、音色変更、比較、Mix Lock、Host sync、In time、Snap to grid、パターン生成、ランダマイズ、Morph の両端や設定の編集が対象です。Morph バーの移動とスイープそのものは履歴に入りません。</p>
+<div class="pair">
+<figure><img src="images/history.png" alt="Undo を右クリックしたときの履歴。"><figcaption>Undo を右クリックしたときの履歴。</figcaption></figure>
+<figure><img src="images/mix-lock.png" alt="Effect と Direct を保持している状態。"><figcaption>Effect と Direct を保持している状態。</figcaption></figure>
+</div>
+<h3>Mix Lock</h3>
+<p>通常はプリセットを替えるとミックスも変わります。Mix Lock を使うと、選んだ値を保ったまま別の音色を試せます。</p>
+<table>
+<thead><tr><th>項目</th><th>効果</th><th></th></tr></thead><tbody>
+<tr><td>Off / follow preset</td><td>各音色に保存されたミックスに従います。</td><td></td></tr>
+<tr><td>Mix Lock / Effect + Direct</td><td>エフェクトと原音のバランスを保ちます。</td><td></td></tr>
+<tr><td>Send mode / Direct = 0</td><td>原音を出しません。FX チャンネルやセンド向けです。</td><td></td></tr>
+<tr><td>Hold Effect、Direct、Direct Pan、Patch Level</td><td>項目を個別に保持します。</td><td></td></tr>
+<tr><td>Hold Tempo、Hold Host Sync</td><td>音色を替えてもテンポまたは同期設定を保持します。</td><td></td></tr>
+</tbody></table>
+<div class="tip"><b>保持中の値はプリセットに書き込まれません。</b> 何か 1 つでも保持している間は Mix Lock ボタンが点灯します。</div>
+
+<h2 id="panel"><span class="num">11</span>下部パネル</h2>
+<p class="lead">どの画面でも、下部に Expression と Macros、Patterns、Randomize、Morph、Demos、Routing の各タブがあります。通常はウィンドウが下へ広がるので、タップを編集しながらマクロも操作できます。</p>
+<ul>
+<li>右下のサイズ変更グリップの左にある矢印で前回のタブを開きます。パネル右端の矢印で閉じます。</li>
+<li>上部の Macros はマクロに直行し、すでに表示中ならパネルを閉じます。</li>
+<li>開閉状態とタブはプロジェクトに保存されます。ホストが拡大を許可しない場合は画面下部に重なります。</li>
+</ul>
+<h3>Macros ｜ 音の印象をまとめて変える</h3>
+<figure><img src="images/panel-macros.png" alt="8 個のマクロ。ここでは C2 の EXP 印がオンです。"><figcaption>8 個のマクロ。ここでは C2 の EXP 印がオンです。</figcaption></figure>
+<p>C1～C8 は Space、Delay Time（一部では Reverb Time または Offbeats）、Modulation、Spread、Feedback、Brightness、Rate、Balance です。操作対象は音色に応じて変わります。ホストでは割り当て名の付いた Control 1～8 として扱います。</p>
+<ul>
+<li>バーをドラッグするか、値をクリックして入力します。50% なら保存時の音です。Center で全マクロを 50% に戻しても、手動の割り当ては変わりません。</li>
+<li>空きカードの + Map を押すとマクロになります。Auto map で全空き枠を埋め、カードの右クリックで割り当てを解除できます。</li>
+<li>Delay Time は音価指定のループを段階的に動かし（第 12 章）、ミリ秒なら連続的に動かします。</li>
+</ul>
+<div class="tip"><b>保存する前に</b>　Save と Save as はマクロと Expression による変化を今の音に反映して保存し、操作子を 50% に戻します。効果は二重にかかりません。ペダル効果を音色に含めたくないときは、保存前に中央に戻してください。</div>
+<h3 class="page-start">Expression ｜ ペダルで演奏する</h3>
+<p>全タブ左側の EXPRESSION はホストの Expression パラメーターです。演奏やオートメーションに使えます。マクロカードの EXP 印をクリックして、動かしたいマクロを選択または解除します。バーをダブルクリックすると 50% に戻ります。</p>
+<figure><img src="images/panel-expression.png" alt="Feedback（C5）のみを Expression に割り当てた例。"><figcaption>Feedback（C5）のみを Expression に割り当てた例。</figcaption></figure>
+<p>25 音色には最初から 1 つ印があります。リズムディレイやテープエコーでは Delay Time、Rotary Chorus では Rate です。他の音色には初期設定の印はありません。印は音色ごとにプロジェクトに残ります。MIDI ペダルの接続は第 13 章を参照してください。</p>
+<h3>ペダルで Morph を操作する</h3>
+<p>Morph タブのバーを右クリックし、Expression moves Morph を選びます。かかと側が A、つま先側が B です。切り替え時は Morph が飛ばないように、Expression が現在の Morph の位置に移ります。</p>
+<p>この間、EXP 印は暗くなり、マクロへのペダル効果は一時的に外れます。それまで音を変えていた場合はその分だけ音が変わります。Morph 固有のレーンとモジュレーションホイールは効きません。解除すると EXP 印が再び有効になります。両端がそろうまでは音は変わりません。設定はプロジェクトに保存されます。</p>
+<h3>Patterns ｜ 8 タップの配置を生成する</h3>
+<figure><img src="images/panel-patterns.png" alt="Rhythmic、Mid、幅 100%。プレビューでパン、時間、音価を確認します。"><figcaption>Rhythmic、Mid、幅 100%。プレビューでパン、時間、音価を確認します。</figcaption></figure>
+<p>Ping Pong、Stereo Spread、Rhythmic、Golden Ratio、Cluster、Reverse Spread から選び、長さを Short／Mid／Long、幅を 50／75／100% にします。線の上は左、下は右。時間は現在のテンポで表示され、T は 3 連、D は付点です。</p>
+<p>Apply で 8 本が入力からの並列に変わります。ミックスとコントローラーは維持され、取り消しで元に戻せます。</p>
+<h3 class="page-start">Randomize ｜ 残したいところを固定して変化をつける</h3>
+<figure><img src="images/panel-randomize.png" alt="Musical の例。全タップの Time とタップ 1 の全項目をロックしています。"><figcaption>Musical の例。全タップの Time とタップ 1 の全項目をロックしています。</figcaption></figure>
+<p>強さを Subtle、Musical、Bold から選び、残す値を全タップ単位またはタップごとにロックして Randomize を押します。Lock all／Unlock all で一括設定できます。ミックスと接続は変わりません。</p>
+<div class="pair">
+<figure><img src="images/panel-values.png" alt="Values... で個々の値をロックできます。"><figcaption>Values... で個々の値をロックできます。</figcaption></figure>
+<div>
+<p><b>Values...</b> で全数値の表を開きます。値を押すとその値だけを固定できます。行名とタップ番号のロックはパネルのものと連動します。薄い表示の値は常に固定です。</p>
+<p>表の見出しをドラッグすれば移動でき、ダブルクリックで元の位置に戻ります。もう一度 Values... を押すか、× または Esc で閉じます。</p>
+</div></div>
+<h3>Demos ｜ Afterhours を演奏する</h3>
+<figure><img src="images/panel-demos.png" alt="12 の演奏例。それぞれに 2 つずつ、合計 24 のシーンを収録しています。"><figcaption>12 の演奏例。それぞれに 2 つずつ、合計 24 のシーンを収録しています。</figcaption></figure>
+<p>カードにポインターを置くと演奏のヒントが表示されます。押すと Morph の両端を設定した音色が開きます。Morph タブを開いて弾きながら B へスイープしてみてください。取り消せば前の音に戻ります。保存済みの音色を上書きすることはありません。</p>
+<h3>Routing ｜ コントローラーの割り当て</h3>
+<figure><img src="images/panel-routing.png" alt="タップ 3、4、6 に 1 枠ずつ、マクロに 1 枠を使い、4 枠が空いている例。"><figcaption>タップ 3、4、6 に 1 枠ずつ、マクロに 1 枠を使い、4 枠が空いている例。</figcaption></figure>
+<p>実機と同様に、ホストの 8 つの Control にはそれぞれタップまたはミックスの 1 項目を上下限付きで割り当てられます。どの画面でも対象を右クリックして Control 1～8 を選びます。カードの上下限はドラッグまたはクリック入力し、ダブルクリックで全範囲に戻します。バーで操作し、カードの右クリックでオプションを開きます。</p>
+
+<section class="chapter-tempo">
+<h2 id="tempo"><span class="num">12</span>テンポと音価</h2>
+<p>各音色は Tempo（30～300 BPM）を持ちます。Time、Tap、Speed は数値または音価指定です。音価ならテンポが変わってもリズムを保ちます。Host sync はホストのテンポと再生位置に従う、本体側の設定です。Mix Lock でテンポや同期を保持できます（第 10 章）。Tempo はドラッグで変更、ダブルクリックで音色固有の値に戻し、同期中はホストのテンポを表示します。</p>
+<h3>リズム系のファクトリープリセット</h3>
+<p>実機由来の 16 音色では各グループ先頭の Time（ループ長）が作成時の音価になっています。同期なしでは実機のテンポで鳴り、Rhythm Delay 1 の差は 2 ms 以内です。Tap はループの割合なので、同期をオンにしてもパターンを保ったままテンポに追従します。</p>
+<p>実機由来のその他の音色（Legacy 1～27、コーラス、フランジャー、リバーブ、効果音）はミリ秒のままで、Host sync だけでは変わりません。新規音色の多くは音価指定です。</p>
+<table>
+<thead><tr><th>プリセット</th><th>BPM</th><th>ループの音価</th><th>下限 BPM</th><th></th></tr></thead><tbody>
+<tr><td>44 Multi Tap Ping-Pong Delay</td><td>90.2</td><td>1/2</td><td>21</td></tr>
+<tr><td>45 Volume Style Delay</td><td>121.8</td><td>1</td><td>41</td></tr>
+<tr><td>47 4-Head Monaural Tape Echo</td><td>107.1</td><td>1/2</td><td>42</td></tr>
+<tr><td>48 5-Head Monaural Tape Echo</td><td>171.4</td><td>1</td><td>66</td></tr>
+<tr><td>62 Long Stereo Delay</td><td>81.5</td><td>2</td><td>82</td></tr>
+<tr><td>63 Tremolo Delay</td><td>133.3</td><td>1</td><td>41</td></tr>
+<tr><td>64 Rhythm Delay 1</td><td>120.0</td><td>1/4 Dot · 1/2 · 1/8 Dot · 1/8 · 7/16</td><td>84</td></tr>
+<tr><td>65 Rhythm Delay 2</td><td>100.0</td><td>1</td><td>41</td></tr>
+<tr><td>66 Rhythm Delay 3</td><td>98.1</td><td>1 Dot</td><td>82</td></tr>
+<tr><td>67 Rhythm Delay 4</td><td>150.0</td><td>1/2 · 1/2</td><td>84</td></tr>
+<tr><td>68 Ritardando</td><td>133.3</td><td>1</td><td>41</td></tr>
+<tr><td>69 Accelerando</td><td>150.0</td><td>1</td><td>41</td></tr>
+<tr><td>71 Rhythm Delay 5</td><td>104.3</td><td>1/2</td><td>21</td></tr>
+<tr><td>72 Dotted 8th Sequence Phrase - w/Tap Tempo</td><td>123.5</td><td>1/4</td><td>42</td></tr>
+<tr><td>80 Doppler Effect</td><td>121.8</td><td>1</td><td>41</td></tr>
+<tr><td>85 16-Beat</td><td>130.7</td><td>1/4</td><td>21</td></tr>
+</tbody></table>
+<div class="note"><b>表の読み方</b>　BPM は作成時のテンポ、Dot は付点です。下限 BPM は全ループがメモリーに収まる最低テンポです。これより遅いと音価を半分にします。</div>
+<h3>マクロで音価を変える</h3>
+<p>Delay Time またはこれに EXP 印を付けた Expression は、操作範囲を 5 等分し、左から右（かかとからつま先）へ元の長さの 1/2、3/4、等倍、1.5 倍、2 倍と変化します。4 分音符なら 1/8 → 付点 1/8 → 1/4 → 付点 1/4 → 1/2 です。現在鳴る音価は Time に表示されます。全体が一緒に動き、メモリーに収まらない段階には進みません。ミリ秒指定は滑らかに変わります。テンポそのものは変えません。</p>
+<h3 class="page-start">Host sync をオンにする</h3>
+<p>画面で Host sync を押すと、現在の音色のミリ秒指定のループを、In time と同じように音色のテンポで最も近い音価に変換し、以後はホストに追従します。1 回の Ctrl+Z でミリ秒に戻り、同期もオフになります。</p>
+<ul>
+<li>すでに音価指定のもの、32 分音符より短いコーラス・ダブリング・スラップバック、ミリ秒を維持する工場音色は自動変換しません。工場音色も In time で明示的に変換できます。</li>
+<li>自動変換するのは画面でオンにしたときだけです。同期がすでにオンの状態での読み込み、音色変更、オフへの切り替え、ホスト側のオートメーションやプロジェクト復元では変換しません。</li>
+</ul>
+<h3>In time と Snap to grid</h3>
+<p>どの画面でも Host sync（Vintage では HOST SYNC）を右クリックするとメニューが開きます。</p>
+<div class="pair narrow-first">
+<figure><img src="images/host-sync-menu.png" alt="同期とグリッドの設定メニュー。"><figcaption>同期とグリッドの設定メニュー。</figcaption></figure>
+<div>
+<p><b>In time</b> はミリ秒のループを音色のテンポで最も近い音価にします。全音符から 64 分までの通常・付点・3 連、全音符 2～4 個分、グリッドの整数倍が候補です。120 BPM の 876 ms は 7/16（875 ms）になります。</p>
+<p>実機由来のリズム音色で工場出荷時のミリ秒が残るループは本来の音価とテンポに戻します。自分で設定したループは自分のテンポを保ち、最も近い音価になります。</p>
+</div></div>
+<p><b>Snap to grid</b> はミリ秒指定を先に音価へ変換し、各 Tap をループ内で最も近い目盛りへ移します。原音と重ならないよう、最初の目盛りより手前のタップはその目盛りに合わせます。例えば 1/2 のループの 3% は、1/16 グリッドで 12.5% になります。もともと 0% または 100% のものは動きません。</p>
+<p><b>Grid</b> は 1/4、1/8、1/16（初期値）、1/32、1/64 と Triplet を選択できます。音色ではなくプラグインの設定で、倍率とともにプロジェクトに保存されます。</p>
+<p>上部に「Snap to grid: 1 line moved by 109.2 ms」のように結果が出ます。3 連 1/4 のループに 1/16 グリッドなど、整数個の目盛りで割り切れないときは動かず、その旨を表示します。変更は各 1 回で取り消せ、名前に未保存の印が付きます。結果はユーザー枠に保存します。Revert to factory はテンポと音価も戻します。</p>
+<h3>音価がメモリーに収まらないとき</h3>
+<p>単独で 696 ms、8 本で最大 5,890 ms です。遅いテンポで収まらないと、収まるまで音価を半分にして拍を保ちます。グループ内の Tap の音価も一緒に半分になり、百分率は不変です。音価一覧と Time のヒントに ½（2 回なら ¼）が付き、ほかの表示は変わりません。</p>
+
+</section>
+
+<h2 id="midi"><span class="num">13</span>MIDI ペダル</h2>
+<p class="lead">VST3 には MIDI 入力があります。コントローラーまたは MIDI トラックから信号を送れば、そのまま Expression を操作できます。割り当ては固定で、全 16 チャンネルに対応します。</p>
+<table>
+<thead><tr><th>MIDI メッセージ</th><th>動作</th><th></th></tr></thead><tbody>
+<tr><td>CC11（Expression）、CC4（Foot）</td><td>Expression</td><td></td></tr>
+<tr><td>CC1（Modulation wheel）</td><td>Morph。割り当て解除時と Expression で Morph を動かす間を除く</td><td></td></tr>
+<tr><td>CC20～CC27</td><td>Control 1～8</td><td></td></tr>
+<tr><td>CC70、値 0～127</td><td>ファクトリー 1～128（125～127 は空き）</td><td></td></tr>
+<tr><td>CC71、値 0～89</td><td>ユーザー U1～U90</td><td></td></tr>
+<tr><td>Program Change 0～127</td><td>ファクトリー 1～128。CC0 が 1 なら 0～89 で U1～U90</td><td></td></tr>
+<tr><td>CC0（Bank Select）</td><td>次のプログラムチェンジ用のバンク。0 は工場、1 はユーザー</td><td></td></tr>
+</tbody></table>
+<p>ノート、音量（CC7）、パン（CC10）などほかのメッセージは無視され、Level は動きません。MIDI 操作はオートメーションと同様、取り消し履歴や編集印を増やさずバンクにも書き込みません。MIDI トラックに録音したペダルはプロジェクトと一緒に再生できます。</p>
+<h3>モジュレーションホイールと Morph（VST3 のみ）</h3>
+<p>Morph バーを右クリックして MIDI mod wheel (CC1) moves Morph を切り替えます。初期値はオンでプロジェクトに保存されます。Expression が Morph を動かしている間は薄く表示され、ホイールは効きません。Cubase の MIDI → Reset ではホイールが 0 になり、Morph はほぼ A に戻ります。</p>
+<h3>フットスイッチで音色を選ぶ</h3>
+<p>ボタンから固定値を送れる機種では CC70 の値を音色番号より 1 小さくします。0 なら音色 1、90 なら 91 AT Aura Dual Echo です。CC71 も同じく 0～89 が U1～U90 です。現在鳴っている音色は再読み込みしません。選択は画面に表示され、Patch または New Patch でホストに通知されます（第 14 章）。</p>
+<h3>プログラムチェンジ</h3>
+<p>工場音色は 0～127 で選びます。ユーザー音色には先に Bank Select CC0 の値 1 を送り、続いて 0～89 を送ります。工場音色に戻すには CC0 の値 0 を送ります。次の CC0 までバンクは保持されるので、ボタンごとにバンクとプログラムを組み合わせるのがおすすめです。</p>
+<div class="note">CC32（Bank Select LSB）は無視します。CC0 が 2 以上ならプログラムチェンジは動作しません。CC70 と同様、同じ音色は再読み込みしません。</div>
+<h3 class="page-start">Cubase</h3>
+<ol>
+<li>オーディオトラックに Atavachron を挿します。</li>
+<li>MIDI トラックを追加し、入力をコントローラー、出力を Atavachron にします。MIDI 入力付きエフェクトは出力メニューの末尾にあります。</li>
+<li>MIDI トラックを録音待機またはモニター状態にします。ここにペダルを録音すれば曲と一緒に再生できます。</li>
+</ol>
+<p>Cubase 16 は MIDI トラックのプログラムチェンジを渡します。停止時やカーソル移動時に最後のプログラム、バンク、コントローラーを再送するため、音色が戻ることがあります（チェイス）。</p>
+<div class="tip"><b>画面で選んだ音色が戻ってしまうとき</b>　Edit → Preferences → MIDI → Chase Events で Program Change をオフにします。CC70／71 を使う場合は Controller もオフにします。</div>
+<p>MIDI トラックのインスペクターの Programs 欄には工場音色が並びます。選択すると現在のバンクにプログラムチェンジを送ります。欄に出るのはそこで最後に選んだ番号で、実際に鳴っている音色ではありません。プログラムチェンジが音源専用のホストでは CC70／71 を使ってください。</p>
+<h3>REAPER</h3>
+<p>同じトラックの全プラグインに MIDI が届きます。Atavachron のトラックを録音待機にし、入力をコントローラーにしてモニターをオンにします。別の MIDI トラックから送るときはセンドの Audio を None、MIDI を All → All にします。</p>
+<h3>Logic Pro、Ableton Live など</h3>
+<p>AU には MIDI 入力がありません。MIDI を音源にしか送れないホストでも、ホスト側でペダルをパラメーターに割り当てられます。</p>
+<h4>Logic Pro</h4>
+<p>プラグインの Expression バーに触れ、Logic Pro → Control Surfaces → Learn Assignment for “Expression”（Cmd+L）を選びます。ペダルを動かし、もう一度 Cmd+L を押します。</p>
+<h4>Ableton Live</h4>
+<p>Atavachron のデバイスで Configure を押し、Expression バーを動かして追加します。MIDI Map モード（Ctrl+M、Mac は Cmd+M）で Expression をクリックし、ペダルを動かします。</p>
+
+<h2 id="host"><span class="num">14</span>DAW のオートメーション</h2>
+<table>
+<thead><tr><th>パラメーター</th><th>ホストから操作できる内容</th><th></th></tr></thead><tbody>
+<tr><td>Patch</td><td>実機由来のファクトリープリセット、またはユーザー U1～U90</td><td></td></tr>
+<tr><td>New Patch</td><td>Follow Patch または新音色。82、88～127 の枠で 125～127 は空き。AU にはありません。</td><td></td></tr>
+<tr><td>Bypass</td><td>ホストのバイパス</td><td></td></tr>
+<tr><td>Level</td><td>本体の Output。−20～+6 dB、0.5 dB 刻み</td><td></td></tr>
+<tr><td>Control 1～8</td><td>マクロまたは割り当てたパラメーター。名前で操作対象を確認できます。</td><td></td></tr>
+<tr><td>Expression</td><td>ペダル。50% で保存時の音</td><td></td></tr>
+<tr><td>Morph</td><td>A（0%）から B（100%）まで。両端がそろわないと「—」、Expression で操作中は「by Expression」</td><td></td></tr>
+</tbody></table>
+<p>Control 1～8 の名前は割り当てに従うので、ホストのレーンには「Control 1: Space」「Control 3: B2 Feedback」などと表示されます。ホスト側の数値入力欄にも対応しています。</p>
+<p>Expression、Morph、Control 1～8 は VST3 では MIDI からも操作できます（第 13 章）。CC70、CC71、プログラムチェンジ、バンク選択の内部パラメーターはオートメーションの対象ではありません。音色切り替えには次のレーンを使います。</p>
+<h3>音色選択に 2 つのレーンを使う理由</h3>
+<p>旧プロジェクトでも同じ音色が鳴るよう Patch は変更せず、新音色に New Patch を用意しています。New Patch の先頭にある Follow Patch を選ぶと Patch が鳴ります。新音色を選ぶとそちらが優先され、Patch の変化は記憶されますが音には反映されません。</p>
+<table>
+<thead><tr><th>小節</th><th>Patch のレーン</th><th>New Patch のレーン</th><th>鳴る音色</th><th></th></tr></thead><tbody>
+<tr><td>1</td><td>45 Volume Style Delay</td><td>91 AT Aura Dual Echo</td><td>91</td><td></td></tr>
+<tr><td>5</td><td>U7</td><td>Follow Patch</td><td>U7</td><td></td></tr>
+<tr><td>8</td><td>ポイントなし</td><td>ポイントなし</td><td>ここから再生しても U7</td><td></td></tr>
+</tbody></table>
+<p>鳴る音色はこの 2 値だけで決まるので、途中再生、ループ再生、書き出しで結果は変わりません。画面や MIDI で新音色を選べば New Patch だけが動き、それ以外を選べば Patch が動き、必要に応じて New Patch が Follow Patch に戻ります。切り替えはポイントを含むオーディオバッファーの先頭です。</p>
+<div class="tip"><b>Audio Unit の場合</b>　新音色はプラグイン画面で選ぶとプロジェクトに記録されます。ホストのレーンや音色メニューから Patch の値が届けば、その音色が優先されます。</div>
+
+<h2 id="morph"><span class="num">15</span>Morph</h2>
+<figure><img src="images/panel-morph.png" alt="デモの 2 つのシーンの中間。スイープ時間は 2 小節です。"><figcaption>デモの 2 つのシーンの中間。スイープ時間は 2 小節です。</figcaption></figure>
+<h3>2 つの音色の間を移動する</h3>
+<ol>
+<li>下部パネルの Morph タブを開き、現在の音を Capture A で取り込みます。もう一方の音を作り Capture B で取り込みます。比較中の 2 音を使うなら Use A/B で両端を一度に設定できます。</li>
+<li>バーをドラッグして混ざり具合を調整します。To A／To B で自動的に移動し、Stop で止めます。時間は 0.5、2、8 秒、または 1、2、4、8 小節です。小節は Host sync 時にはホスト、それ以外は音色のテンポに従います。</li>
+<li>スイッチや接続は連続的に変えられないため、開始、中央、終了のどこで切り替えるかを指定します。Clear で両端を消去します。編集対象は現在の音色だけです。</li>
+</ol>
+<div class="pair narrow-first">
+<figure><img src="images/morph-menu.png" alt="バーを右クリックして操作元を選びます。"><figcaption>バーを右クリックして操作元を選びます。</figcaption></figure>
+<div>
+<p><b>Expression moves Morph</b> でペダルに割り当てます（第 11 章）。VST3 の <b>MIDI mod wheel (CC1) moves Morph</b> はホイールの設定です（第 13 章）。</p>
+</div></div>
+<h3>ホストから動かす</h3>
+<p>Morph レーンに線を描くと、VST3 ではバッファーサイズや画面の開閉によらず再生とオフライン書き出しで同じ動きになります。Logic などの AU はバッファーに 1 値なので、小さいバッファーほど細かく追従します。ホストの書き込み中はドラッグとスイープが記録されます。マクロと Expression はそれぞれのレーンを保ちます。Host sync は 0.6 と違い移動先の値を使わず、本体の設定を維持します。</p>
+<h3>編集と取り消し</h3>
+<p>音の編集、音色変更、A/B 操作をすると次に Morph を動かすまで編集音が鳴ります。バー、スイープ、レーンの移動は履歴に入りません。取り消し／やり直しは編集、両端、スイッチを戻しますが、位置は動かしません。位置が変わっていた場合は、復元した両端を現在位置で混ぜた音になります。両端設定後の Capture を取り消すと元の端の音に戻り、やり直すと取り込んだ編集音に戻ります。</p>
+<div class="note"><b>CPU 負荷</b>　移動中は約 5 ms おきに計算します。全タップを変えた実測では約 3 割増、余裕は最大 2 倍を見込んでください。同時に動かす台数分だけ負荷が増えます。両端が未設定、停止中、レーンが水平な区間には追加負荷はありません。</div>
+
+<h2 id="reference"><span class="num">16</span>パラメーター一覧</h2>
+<h3>タップごとの設定</h3>
+<table>
+<thead><tr><th>パラメーター</th><th>範囲</th><th>補足</th><th></th></tr></thead><tbody>
+<tr><td>On</td><td>On／Off</td><td>番号または円をダブルクリックして切り替え</td><td></td></tr>
+<tr><td>Time</td><td>0.02～696 ms</td><td>8 本のグループで最大 5,890 ms。音価も指定可能</td><td></td></tr>
+<tr><td>Tap</td><td>0～100%</td><td>ディレイの読み出し位置。音価も指定可能</td><td></td></tr>
+<tr><td>Feedback</td><td>0～10</td><td>10 で反復が続く</td><td></td></tr>
+<tr><td>Level</td><td>0～10</td><td>10 で原音と同じレベル</td><td></td></tr>
+<tr><td>Pan</td><td>L10～C～R10</td><td>左から中央、右へ</td><td></td></tr>
+<tr><td>Low cut、High cut</td><td>Off、0.1～10</td><td>帰還ループ内の 1 次フィルター。下図参照</td><td></td></tr>
+<tr><td>Speed</td><td>0～10</td><td>変調速度または音価。Sync 時は位相差 0～360°</td><td></td></tr>
+<tr><td>Depth</td><td>0～10</td><td>変調でディレイタイムを動かす幅</td><td></td></tr>
+<tr><td>Wave</td><td>Sine、Triangle、Saw up、Saw down</td><td>正弦波、三角波、上昇／下降のこぎり波</td><td></td></tr>
+<tr><td>Sync</td><td>Off、タップ 1～8</td><td>指定したタップの変調に追従</td><td></td></tr>
+<tr><td>Phase</td><td>Normal、Inverted</td><td>極性を通常または反転に設定</td><td></td></tr>
+<tr><td>Source (Connect)</td><td>IN、タップ 1～8</td><td>このタップが受け取る信号の送り元</td><td></td></tr>
+<tr><td>Group</td><td>自分からタップ 8 まで</td><td>隣り合うタップでメモリーを共有</td><td></td></tr>
+<tr><td>Input</td><td>On、Off</td><td>Off にしても中の音は反復を続ける</td><td></td></tr>
+</tbody></table>
+<h3>Low cut と High cut の周波数</h3>
+<figure><img src="images/filters-ja.svg" alt="左：設定値と −3 dB 点の関係。右：設定 1、5、10 の周波数特性。点線は High cut の固定シェルフ単体です。"><figcaption>左：設定値と −3 dB 点の関係。右：設定 1、5、10 の周波数特性。点線は High cut の固定シェルフ単体です。</figcaption></figure>
+<h3 class="page-start">カットオフの読み方</h3>
+<p>両方とも対数目盛りで、設定 10 で 1 kHz に合流します。設定値を v とすると、Low cut は Off のすぐ上の約 20 Hz から上がり、High cut は 20 kHz から下がります。</p>
+<p>Low cut：<span class="formula">f = 20 × 50<sup>v/10</sup> Hz</span>　　High cut：<span class="formula">f = 20,000 × 0.05<sup>v/10</sup> Hz</span></p>
+<p>Low cut は設定 2 で 44 Hz、5 で 141 Hz、8 で 457 Hz です。−3 dB 点ではすでに電力が半分になり、さらに先では 1 オクターブあたり 6 dB ずつ下がります。境目から先が消えるわけではありません。1 kHz のハイカットでも 2 kHz は約 −7 dB で通過します。</p>
+<h3>High cut が目盛りよりも暗く聴こえる理由</h3>
+<p>実機の特性を 2 つ再現しています。まず設定値が小さいほど、フィルター単体の −3 dB 点は目盛りの周波数より低くなります。次に High cut がオンなら必ず固定シェルフも加わり、5 kHz で −1.8 dB、8 kHz で −2.5 dB、20 kHz で −3 dB 下がります。</p>
+<table>
+<thead><tr><th>High cut</th><th>実際に聴こえる合成特性の −3 dB 点</th><th></th></tr></thead><tbody>
+<tr><td>0.1</td><td>7.2 kHz（目盛りは 19.4 kHz、フィルター単体は 13.3 kHz）</td><td></td></tr>
+<tr><td>2</td><td>5.4 kHz</td><td></td></tr>
+<tr><td>5</td><td>3.2 kHz</td><td></td></tr>
+<tr><td>10</td><td>約 1 kHz</td><td></td></tr>
+</tbody></table>
+<p>Low cut は目盛りどおりです。どちらもサンプルレートが変わっても周波数は変わりません。</p>
+<h3>プリセットごとの設定とプラグイン共通の設定</h3>
+<table>
+<thead><tr><th>パラメーター</th><th>範囲</th><th>補足</th><th></th></tr></thead><tbody>
+<tr><td>Effect</td><td>0～10</td><td>入力元が IN のタップに送る量</td><td></td></tr>
+<tr><td>Direct</td><td>0～10</td><td>原音の量</td><td></td></tr>
+<tr><td>Direct Pan</td><td>L10～C～R10</td><td>原音の定位</td><td></td></tr>
+<tr><td>Patch Level</td><td>−20～+6 dB</td><td>音色別の音量。0.5 dB 刻み</td><td></td></tr>
+<tr><td>Tempo</td><td>30～300 BPM</td><td>音価の基準。ダブルクリックで音色固有の値に復帰。Vintage ではタップ入力可能</td><td></td></tr>
+<tr><td>Output</td><td>−20～+6 dB</td><td>全音色共通。ホストの Level に対応</td><td></td></tr>
+<tr><td>Host sync</td><td>On／Off</td><td>本体側の設定。右クリックで In time、Snap to grid</td><td></td></tr>
+</tbody></table>
+
+<h2 id="keys"><span class="num">17</span>キーとマウス操作</h2>
+<p>プラグイン画面にフォーカスがあるときにホストからキーが渡されます。一部のキーはホストが優先されます。Mac では Ctrl を Cmd に読み替えてください。Control＋クリックは右クリックです。</p>
+<h3>キーボード</h3>
+<table>
+<thead><tr><th>キー</th><th>操作</th><th></th></tr></thead><tbody>
+<tr><td>Ctrl+Z</td><td>取り消し</td><td></td></tr>
+<tr><td>Ctrl+Shift+Z</td><td>やり直し</td><td></td></tr>
+<tr><td>Ctrl+F</td><td>音色検索</td><td></td></tr>
+<tr><td>↑ ／ ↓</td><td>前後の音色へ移動。ブラウザー表示中は一覧内を移動</td><td></td></tr>
+<tr><td>PgUp ／ PgDn</td><td>プリセット一覧をページ単位で移動</td><td></td></tr>
+<tr><td>Home ／ End</td><td>先頭または最後のプリセットへ</td><td></td></tr>
+<tr><td>Enter</td><td>入力を確定。プリセット一覧では選択を確定して閉じる</td><td></td></tr>
+<tr><td>Tab</td><td>入力を確定して次の欄へ</td><td></td></tr>
+<tr><td>Esc</td><td>入力中止。メニュー、数値表、About を閉じる。続いてソロ解除。Morph のスイープ中は停止</td><td></td></tr>
+<tr><td>Ctrl+A</td><td>入力中の文字列をすべて選択</td><td></td></tr>
+</tbody></table>
+<h3>マウス</h3>
+<table>
+<thead><tr><th>操作</th><th>動作</th><th></th></tr></thead><tbody>
+<tr><td>ドラッグ</td><td>右か上で増加、左か下で減少。Shift で微調整</td><td></td></tr>
+<tr><td>ホイール</td><td>段階的な値の変更。Shift で微調整。プリセット一覧ではスクロール</td><td></td></tr>
+<tr><td>値をクリック</td><td>数値を直接入力</td><td></td></tr>
+<tr><td>Ctrl＋クリック</td><td>数値を直接入力</td><td></td></tr>
+<tr><td>ダブルクリック</td><td>保存値に復帰。Tempo は音色のテンポに戻る。タップの番号や円ではオン／オフ。Time、Tap、Speed は音価一覧</td><td></td></tr>
+<tr><td>右クリック</td><td>Control 割り当て、Notes...、Milliseconds、接続、コピーと入れ替え、履歴、プリセット操作、表示倍率。Host sync では In time、Snap to grid、グリッド設定</td><td></td></tr>
+<tr><td>Shift＋円をドラッグ</td><td>ドロップ先を新たな入力元にする</td><td></td></tr>
+<tr><td>Shift＋Solo をクリック</td><td>ソロの対象に追加、または対象から外す</td><td></td></tr>
+</tbody></table>
+
+<h2 id="faq"><span class="num">18</span>よくある質問</h2>
+<h4>ホストに Atavachron が表示されません。</h4>
+<p>Windows は 64 ビット専用です。<code>C:\Program Files\Common Files\VST3\Atavachron.vst3</code> の中に <code>Contents\x86_64-win\Atavachron.vst3</code> があることを確認し、再スキャンします。Linux は <code>~/.vst3/Atavachron.vst3/Contents/x86_64-linux/Atavachron.so</code> です。Mac は隔離属性を確認し、再スキャンします。Logic に表示されるのは AU の <code>Atavachron.component</code> のみです。</p>
+<h4>音色を切り替えたら編集前の音に戻りました。</h4>
+<p>選び直すと保存版を読み込みます。Ctrl+Z で編集を戻し、Save as... で保存してください。</p>
+<h4>FX チャンネルで音が二重に聴こえます。</h4>
+<p>Mix Lock → Send mode を選びます。Direct が 0 に固定され、エフェクト音だけになります。</p>
+<h4>モノラルトラックでディレイもモノラルになります。</h4>
+<p>本機はステレオですが、Cubase などではモノラルチャンネルのインサートもモノラルです。ステレオトラックを使う、チャンネルをステレオにする（Studio One ではチャンネルモードボタン）、またはステレオ FX チャンネルへ送り Send mode を使ってください。</p>
+<h4>Patch レーンを動かしても音色が変わりません。</h4>
+<p>新音色が優先されています。その位置で New Patch を Follow Patch に戻すか、画面で新音色以外を選びます（第 14 章）。</p>
+<h4>Host sync をオンにしたらディレイタイムが変わりました。</h4>
+<p>画面でオンにすると最も近い音価に合わせます（第 12 章）。Ctrl+Z でミリ秒に戻り同期がオフになります。同期を保って特定のタップだけ戻す場合は Time を右クリックして Milliseconds を選びます。</p>
+<h4>MIDI ペダルが効きません。</h4>
+<p>CC11 または CC4 がプラグインまで届いているか確認します。Cubase は MIDI 出力先を Atavachron にして録音待機かモニターをオンにします。REAPER は MIDI 入力、録音待機、モニターを設定するか MIDI を送ります。Logic では Learn、Live では MIDI Map で Expression に割り当てます（第 13 章）。</p>
+<h4>時間を変えてもタップが動きません。</h4>
+<p>グループは先頭の時間、フィルター、帰還量、入力元と入力スイッチを共有します。先頭を編集するか Routing で対象をグループから外します。</p>
+<h4>レイテンシーやサンプルレートの制約はありますか。</h4>
+<p>レイテンシーはゼロです。任意のサンプルレートで動作します。</p>
+<h4>Mac 版はありますか。</h4>
+<p>Apple Silicon と Intel に対応する VST3 と AU が同じアーカイブに入っています。アルファ版です（第 2 章）。</p>
+<h4>ウィンドウが画面に収まりません。</h4>
+<p>右下のグリップを右クリックして小さな倍率を選ぶか、Expert Compact を試してください。</p>
+
+<h2 id="support"><span class="num">19</span>サポートとライセンス</h2>
+<p>Atavachron は無料です。気に入っていただけたら <a href="https://boosty.to/a_nee/donate">Boosty での開発支援</a> もご利用いただけます。About のボタンと QR コードも同じページに移動します。</p>
+<div class="pair support">
+<figure><img src="images/about.png" alt="About：バージョン、簡易ガイド、開発支援。"><figcaption>About：バージョン、簡易ガイド、開発支援。</figcaption></figure>
+<div>
+<h4>不具合のご報告</h4>
+<p><a href="https://github.com/neea410-cell/atavachron/issues">GitHub Issues</a> に OS と版番号、DAW、VST3／AU の別、プラグインの版、再現手順をお知らせください。</p>
+<h4>ご利用条件</h4>
+<p>配布物の <code>LICENSE.txt</code> に従って無料で利用できます。第三者に関する表示は <code>THIRD-PARTY-NOTICES.txt</code> をご覧ください。VST は Steinberg Media Technologies GmbH の登録商標です。</p>
+</div></div>
+</body>
+</html>

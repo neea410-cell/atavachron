@@ -1,5 +1,10 @@
 # Atavachron
 
+> **🇯🇵 日本語ドキュメント · 0.8.0a**<br>
+> [日本語で読む](README_JA.md) · [ユーザーガイド（PDF・29ページ）](https://github.com/neea410-cell/atavachron/releases/download/v0.8.0/Atavachron-User-Guide-JA.pdf) · [アルゴリズム解説](docs/ALGORITHMS_JA.md)
+
+Documentation update only. The plug-in is still **0.8.0**.
+
 Eight-line modulation delay by Arcane Harmonics. VST3 for Windows (64-bit); VST3 and Audio Unit for macOS and VST3 for
 Linux (x86-64), both alpha.
 
@@ -53,7 +58,7 @@ Get the latest build from [Releases](https://github.com/neea410-cell/atavachron/
 - **Linux, alpha** (`Atavachron-<version>-linux-x86_64-alpha.tar.gz`): x86-64 with glibc 2.29 or later (Ubuntu 20.04,
   Debian 11, Fedora 30 and newer) and the system's libX11 and libcairo. Copy `Atavachron.vst3` to `~/.vst3/` and rescan.
 
-Each release also carries the user guide in English and Russian.
+The 0.8.0 archives include English and Russian guides. The [Japanese PDF](https://github.com/neea410-cell/atavachron/releases/download/v0.8.0/Atavachron-User-Guide-JA.pdf) is a separate download.
 
 Your user presets U1-U90 live in one bank, shared by all projects and every instance on the computer:
 `%APPDATA%\Arcane Harmonics\Atavachron\user.bank` on Windows,
@@ -65,6 +70,7 @@ while your hosts are closed.
 
 ## Documentation
 
+- 日本語：[インストールと使い方](README_JA.md) · [ユーザーガイド（PDF・29ページ）](https://github.com/neea410-cell/atavachron/releases/download/v0.8.0/Atavachron-User-Guide-JA.pdf) · [アルゴリズム解説](docs/ALGORITHMS_JA.md)
 - User guide: a PDF in every release; its source is in [`vst3/docs/guide`](vst3/docs/guide).
 - How the engine and the plug-in work: [`docs/ALGORITHMS.md`](docs/ALGORITHMS.md)
   (in Russian: [`docs/ALGORITHMS_RU.md`](docs/ALGORITHMS_RU.md)).

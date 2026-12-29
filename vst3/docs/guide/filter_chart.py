@@ -1,8 +1,9 @@
-"""The Low cut / High cut chart of the user guide (images/filters-en.svg, images/filters-ru.svg).
+"""The Low cut / High cut chart of the user guide (images/filters-en.svg, images/filters-ru.svg, images/filters-ja.svg).
 
 The laws come from the engine (src/ud_scales.h: LowCutToHz, HighCutToHz, CutTangent; src/ud_engine.h: the
 one-pole filters and the shelf that comes with the high cut). Run with Python 3, numpy, scipy and matplotlib:
     python filter_chart.py
+The Japanese chart requires Noto Sans JP. Its glyphs are stored as paths in the SVG.
 """
 import math
 from pathlib import Path
@@ -105,12 +106,29 @@ def filter_chart(lang, path):
             "shelf": "только полка: включается\nс High cut при любом значении",
             "hz": "Гц", "khz": "кГц", "comma": True,
         },
+        "ja": {
+            "left_title": "カットオフ周波数（−3 dB）",
+            "right_title": "周波数特性（44.1 kHz）",
+            "knob": "Low cut / High cut の設定値",
+            "cutoff": "−3 dB となる周波数",
+            "freq": "周波数",
+            "gain": "レベル（dB）",
+            "low": "Low cut",
+            "heard": "High cut（合成）",
+            "filter": "High cut（フィルター単体）",
+            "law": "High cut（目盛り）",
+            "at_min": "0.1：目盛り 19.4 kHz、単体 13.3 kHz、\n合成 7.2 kHz",
+            "meet": "10 で約 1 kHz",
+            "minus3": "−3 dB：カットオフ",
+            "shelf": "固定シェルフのみ\nHigh cut 時に常に有効",
+            "hz": "Hz", "khz": "kHz", "comma": False,
+        },
     }[lang]
 
     plt.rcParams.update({
-        "font.family": "Segoe UI",
+        "font.family": "Noto Sans JP" if lang == "ja" else "Segoe UI",
         "font.size": 7.6,
-        "svg.fonttype": "none",
+        "svg.fonttype": "path" if lang == "ja" else "none",
         "axes.edgecolor": "#b9b3c6",
         "axes.labelcolor": SOFT,
         "xtick.color": SOFT,
@@ -208,5 +226,5 @@ def filter_chart(lang, path):
 
 if __name__ == "__main__":
     images = Path(__file__).resolve().parent / "images"
-    for language in ("en", "ru"):
+    for language in ("en", "ru", "ja"):
         filter_chart(language, images / f"filters-{language}.svg")

@@ -1,5 +1,7 @@
 # How Atavachron works
 
+**English** · [Русский](ALGORITHMS_RU.md) · [日本語](ALGORITHMS_JA.md)
+
 Atavachron is an eight-line modulation delay. Its sound engine is a re-implementation of the eight-band delay of the
 Yamaha UD-Stomp, written from the owner's manual and from measurements of a Yamaha MagicStomp, which has the same
 eight-band delays and the same controls. The engine was written for a hardware pedal (Electrosmith Daisy Seed);

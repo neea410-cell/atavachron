@@ -3,6 +3,12 @@
 What each public version of Atavachron changed, the newest first. The archives and their checksums are in
 [Releases](https://github.com/neea410-cell/atavachron/releases).
 
+## 0.8.0a - Japanese documentation only - 2026-12-29
+
+- 日本語：[README](README_JA.md) · [ユーザーガイド（PDF・29ページ）](https://github.com/neea410-cell/atavachron/releases/download/v0.8.0/Atavachron-User-Guide-JA.pdf) · [アルゴリズム解説](docs/ALGORITHMS_JA.md)
+- Added [Japanese installation and recovery notes](vst3/package/README_JA.txt). The PDF is attached to the 0.8.0 release.
+- No new plug-in build. The version, audio engine, presets and existing downloads are unchanged.
+
 ## 0.8.0 - 2026-12-27
 
 Lines in time with the host, 38 new presets, a MIDI pedal, and Morph as a host parameter. 0.7 was not released; what it

@@ -1,4 +1,4 @@
-/* Atavachron user guide: one stylesheet for the English and Russian editions, printed to A4 by build_guide.ps1. */
+/* Atavachron user guide: one stylesheet for the English, Russian and Japanese editions, printed to A4 by build_guide.ps1. */
 
 @page {
     size: A4;
@@ -473,4 +473,46 @@ table.legend td:first-child {
     margin-top: 10mm;
     font-size: 8.6pt;
     color: var(--faint);
+}
+
+/* Japanese: allow punctuation-aware wrapping in narrow tables and keep the Latin product wordmark. */
+html:lang(ja) {
+    font-family: "Segoe UI", "Noto Sans JP", "Yu Gothic", "Hiragino Kaku Gothic ProN", sans-serif;
+    font-size: 9.6pt;
+    line-height: 1.58;
+    line-break: strict;
+    overflow-wrap: anywhere;
+}
+
+:lang(ja) .flow svg { font-family: inherit; }
+:lang(ja) .contents li { padding: 3mm 0; }
+:lang(ja) .contents .sub, :lang(ja) figcaption { color: #696577; }
+:lang(ja) td:first-child { white-space: normal; min-width: 26mm; }
+:lang(ja) td, :lang(ja) th { font-size: 8.8pt; padding: 1.2mm 1.8mm; }
+:lang(ja) code { white-space: normal; overflow-wrap: anywhere; }
+:lang(ja) .pair img { max-height: 63mm; }
+:lang(ja) .menu-pair img { max-height: 53mm; }
+:lang(ja) .legend { column-fill: balance; }
+:lang(ja) .legend p { font-size: 8.9pt; }
+:lang(ja) h4 { color: #49354c; }
+:lang(ja) .page-start { break-before: page; margin-top: 0; }
+:lang(ja) a:not(.contents a) { color: #a83a26; }
+@media screen {
+    html:lang(ja) body { max-width: 210mm; margin: 0 auto; padding-bottom: 15mm; }
+    :lang(ja) .cover { max-width: 100%; }
+    :lang(ja) h2, :lang(ja) .contents, :lang(ja) .page-start { margin-top: 12mm; }
+}
+
+/* Keep the illustrated spreads together on A4. */
+@media print {
+    .chapter-install, .chapter-editing, .chapter-tempo { line-height: 1.46; }
+    .chapter-install h3, .chapter-editing h3, .chapter-tempo h3 { margin-top: 3mm; }
+    .chapter-install .tip, .chapter-install .note { padding: 2mm 3mm; margin: 2mm 0; }
+    .chapter-install p, .chapter-editing p { margin-bottom: 1.8mm; }
+    .chapter-editing figure { margin-bottom: 2mm; }
+    .chapter-editing td, .chapter-tempo td { padding-top: 0.85mm; padding-bottom: 0.85mm; }
+    .chapter-modern .pair img { max-height: 38mm; }
+    .chapter-modern .menu-pair img { max-height: 47mm; }
+    .chapter-modern .pair figure { margin-bottom: 2.5mm; }
+    .chapter-modern h3:not(.page-start) { margin-top: 3mm; }
 }

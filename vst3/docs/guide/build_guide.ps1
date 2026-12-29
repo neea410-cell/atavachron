@@ -1,8 +1,10 @@
-# Prints the user guide (guide_en.html, guide_ru.html) to PDF with Microsoft Edge in headless mode.
-#   powershell -ExecutionPolicy Bypass -File build_guide.ps1 [-Out <folder>]
+# Prints the user guide (guide_en.html, guide_ru.html, guide_ja.html) to PDF with Microsoft Edge in headless mode.
+#   powershell -ExecutionPolicy Bypass -File build_guide.ps1 [-Out <folder>] [-Language en|ru|ja|all]
 # The PDFs go to ..\..\package by default, beside README.txt, so that the release package carries them.
 param(
-    [string]$Out = (Join-Path $PSScriptRoot '..\..\package')
+    [string]$Out = (Join-Path $PSScriptRoot '..\..\package'),
+    [ValidateSet('all', 'en', 'ru', 'ja')]
+    [string]$Language = 'all'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -16,11 +18,12 @@ if (-not $edge) {
 
 $Out = (New-Item -ItemType Directory -Force -Path $Out).FullName
 $profile = Join-Path $env:TEMP 'atavachron-guide-edge'
-$editions = @{ 'en' = 'Atavachron-User-Guide-EN.pdf'; 'ru' = 'Atavachron-User-Guide-RU.pdf' }
+$editions = @{ 'en' = 'Atavachron-User-Guide-EN.pdf'; 'ru' = 'Atavachron-User-Guide-RU.pdf'; 'ja' = 'Atavachron-User-Guide-JA.pdf' }
 
-foreach ($language in $editions.Keys) {
-    $page = Join-Path $PSScriptRoot "guide_$language.html"
-    $pdf = Join-Path $Out $editions[$language]
+$selected = if ($Language -eq 'all') { $editions.Keys } else { $Language.ToLowerInvariant() }
+foreach ($edition in $selected) {
+    $page = Join-Path $PSScriptRoot "guide_$edition.html"
+    $pdf = Join-Path $Out $editions[$edition]
     $url = 'file:///' + ($page -replace '\\', '/')
     if (Test-Path $pdf) {
         Remove-Item $pdf
