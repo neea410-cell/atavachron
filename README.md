@@ -34,10 +34,11 @@ Get the latest build from [Releases](https://github.com/neea410-cell/atavachron/
 
 > [!NOTE]
 > **The macOS and Linux versions are alpha.** They are the same plug-in as on Windows, with the same sound and presets, and
-> pass automated checks of sound, projects and window on their own systems, on a Mac Apple's `auval` too. What they lack is
-> real use: we have not tried the Mac version by hand in Logic or any other host, and the Linux one only in REAPER, at
-> version 0.5.0. Keep a copy of the projects you use it in, and please tell us what works and what does not in
-> [Issues](https://github.com/neea410-cell/atavachron/issues): the system, the host and what happened.
+> pass automated checks of sound, projects and window on their own systems, on a Mac Apple's `auval` too. Users have
+> reported 0.8.0 working on macOS in Logic Pro and Ableton Live, and in Bitwig Studio 6 and Reason 14 on an Apple
+> Silicon Mac. What they still lack is long use in real sessions: we have no Mac of our own, and tried the Linux one
+> only in REAPER, at version 0.5.0. Keep a copy of the projects you use it in, and please tell us what works and what
+> does not in [Issues](https://github.com/neea410-cell/atavachron/issues): the system, the host and what happened.
 
 - **Windows** (`Atavachron-<version>-win64.zip`): close your host, copy the folder `Atavachron.vst3` to
   `C:\Program Files\Common Files\VST3\` and let the host scan for new plug-ins. Atavachron appears under Arcane
